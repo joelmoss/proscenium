@@ -66,6 +66,9 @@ module Proscenium
 
       attach_function :reset_config, [], :void, blocking: true
 
+      # The live threads Go's runtime owns, which test/idle_threads_test.rb checks are released.
+      attach_function :go_threads, [], :int
+
       attach_function :free_cstr, [:pointer], :void
     end
   end
