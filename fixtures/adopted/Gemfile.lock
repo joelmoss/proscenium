@@ -16,7 +16,7 @@ PATH
 PATH
   remote: ../..
   specs:
-    proscenium (0.28.1)
+    proscenium (0.28.2)
       ffi (~> 1.17.0)
       rails (>= 8.0.0, < 9.0)
 
@@ -298,7 +298,7 @@ CHECKSUMS
   prism (2.2.0-arm64-darwin) sha256=df4b99c09e5e5289c7208ac32fd2fa0b92a86abc921a216993374f21c17696dd
   prism (2.2.0-x64-mingw-ucrt) sha256=588a630a95f764d5deaf1180789c2b2b548c7065b843eb457dfe5109725fd6fb
   prism (2.2.0-x86_64-linux-gnu) sha256=be8d63b7769a6c0fe78a17768f42ac9d1a747cb138dc1ea2440c7216e7969eaf
-  proscenium (0.28.1)
+  proscenium (0.28.2)
   racc (1.8.1) sha256=4a7f6929691dbec8b5209a0b373bc2614882b55fc5d2e447a21aaa691303d62f
   rack (3.2.9) sha256=8235c1d08f0c461bedcff4413bbeba888173e5b09e1332ae951c98f0ee460dcc
   rack-session (2.1.2) sha256=595434f8c0c3473ae7d7ac56ecda6cc6dfd9d37c0b2b5255330aa1576967ffe8
