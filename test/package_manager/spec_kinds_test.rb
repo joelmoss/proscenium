@@ -247,14 +247,22 @@ describe 'dependency spec kinds' do
 
     # C14: an optional dependency that cannot be fetched is left out, natively and from the
     # context alike, and the same dependency, required, still fails the install, naming the gem.
+    # pnpm 12.30.0 fails on an optional dependency a project declares and cannot resolve, and a
+    # context is a project to pnpm, so from there the optional one fails the install too.
     it "skips an unfetchable optional dependency and fails on a required one, on #{manager}" do
       app = app(manager, gem_source('stage_d_optional', 'optionalDependencies' =>
                                                         { 'left-pad' => UNFETCHABLE }))
       _, err, status = install(app, manager)
 
-      assert_predicate status, :success?, err
-      refute_path_exists File.join(app,
-                                   '.proscenium/packages/stage_d_optional/node_modules/left-pad')
+      if manager == 'pnpm' && Gem::Version.new(CLIHelper.pnpm_version) >= Gem::Version.new('12.30.0')
+        assert_equal 6, status.exitstatus, err
+        assert_includes err, 'PSM-E-NATIVE'
+        assert_includes err, 'stage_d_optional'
+      else
+        assert_predicate status, :success?, err
+        refute_path_exists File.join(app,
+                                     '.proscenium/packages/stage_d_optional/node_modules/left-pad')
+      end
 
       FileUtils.rm_rf(Dir.children(@dir).map { File.join(@dir, it) })
       app = app(manager, gem_source('stage_d_required', 'dependencies' =>
