@@ -45,7 +45,8 @@ codaset workflow view "GitHub Issues"   # status names and UUIDs
   check that it is open or unblocked. If it has children it is a spec: take its next child instead.
   Only a claim that prints `saved` or `replayed` is yours. Agents share one sign-in, so seeing
   yourself as the assignee proves nothing. If it is refused, another session has the card: pick
-  another. Give one up, or leave it for another agent to claim, with `codaset card unassign <ref>`.
+  another. To give one up or hand it over, first move it back to Ready for agent if you had started it,
+  since `next` offers only that status, then `codaset card unassign <ref>`.
 - **Close**: `codaset card close <ref> --outcome Done --comment "..."`. The other outcomes are
   `"Won't do"` and `Duplicate`. The card keeps its last status: `(closed)` and the
   outcome show that it worked.
