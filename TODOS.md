@@ -250,7 +250,7 @@ Proscenium pull request.
 
 **What:** A release verify leg that resolves to the platform-less gem and asserts
 `Proscenium::Builder::UnsupportedPlatform`. Every platform gem is now installed and loaded before
-publishing - Linux in containers, Windows and both darwin archs natively - but no leg resolves to
+publishing - Linux in containers, Windows and macOS natively - but no leg resolves to
 the plain gem, because on each of them a platform gem wins.
 
 **Why:** The plain gem is what an unsupported host installs, and what it has to do there is raise

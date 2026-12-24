@@ -194,7 +194,7 @@ arch, or a Windows arch - is a one-line change there, plus a leg in `release.yml
 `verify-native` matrix, which are written by hand. A platform needing a builder that does not
 exist yet needs a build job as well.
 
-- `x86_64-darwin`, `arm64-darwin` (macOS) - built natively, `CGO_ENABLED=1`
+- `arm64-darwin` (macOS) - built natively, `CGO_ENABLED=1`. Intel Macs are not supported
 - `x86_64-linux-gnu`, `aarch64-linux-gnu` (Linux) - cross-compiled with
   [xgo](https://github.com/techknowlogick/xgo): the CLI is pinned in `release.yml`, its image (and so its
   Go) by `-go go-<version>` in the Rakefile. Image tags carry the `go-` prefix; a bare version is a 404
@@ -233,8 +233,7 @@ to exit cleanly, because the Windows exit crash was intermittent. It installs Pr
 `--ignore-dependencies` and then only ffi: the index holds nothing but Proscenium, and resolving
 rails from it fails. `bin/verify-gem` runs it inside a container for `x86_64-linux-gnu`, and
 `aarch64-linux-gnu` under QEMU; `verify-native` runs it directly on the hosts a container cannot
-stand in for - `windows-latest` for `x64-mingw-ucrt`, `macos-latest` for `arm64-darwin`, and
-`macos-15-intel` for `x86_64-darwin`. So every platform gem is installed and loaded before anything
+stand in for - `windows-latest` for `x64-mingw-ucrt` and `macos-latest` for `arm64-darwin`. So every platform gem is installed and loaded before anything
 publishes. No leg resolves to the platform-less gem, because on every leg a platform gem wins;
 that is still a TODO.
 

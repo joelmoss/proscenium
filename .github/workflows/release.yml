@@ -376,9 +376,6 @@ jobs:
             expect: x64-mingw-ucrt
           - runner: macos-latest
             expect: arm64-darwin
-          # Intel, because an arm64 Mac would resolve the arm64 gem.
-          - runner: macos-15-intel
-            expect: x86_64-darwin
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7

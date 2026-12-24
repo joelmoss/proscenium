@@ -92,7 +92,6 @@ Bundler picks the right one for you.
 | Platform | Gem |
 | --- | --- |
 | macOS, Apple silicon | `arm64-darwin` |
-| macOS, Intel | `x86_64-darwin` |
 | Linux glibc, arm64 | `aarch64-linux-gnu` |
 | Linux glibc, x86-64 | `x86_64-linux-gnu` |
 | Windows, x64 ([RubyInstaller](https://rubyinstaller.org/)) | `x64-mingw-ucrt` |
@@ -108,6 +107,9 @@ library, and Proscenium will say so by name on its first build or resolve, rathe
 somewhere inside FFI.
 If your platform should be supported, please [open an
 issue](https://github.com/joelmoss/proscenium/issues).
+
+Intel Macs are no longer supported: 0.28.2 is the last release with a gem for them. On Apple silicon,
+use an arm64 Ruby, because one running under Rosetta counts as Intel.
 
 The Linux gems name their libc. Earlier releases shipped bare `x86_64-linux` and `aarch64-linux`
 names, which RubyGems matches on glibc and musl alike. If your `Gemfile.lock` is pinned to either,

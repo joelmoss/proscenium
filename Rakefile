@@ -27,7 +27,6 @@ end
 # Go target      | Ruby gem platform  | built by
 # ---------------|--------------------|----------------------------------
 # darwin/arm64   | arm64-darwin       | native, CGO_ENABLED=1
-# darwin/amd64   | x86_64-darwin      | native, CGO_ENABLED=1
 # linux/arm64    | aarch64-linux-gnu  | xgo
 # linux/amd64    | x86_64-linux-gnu   | xgo
 # windows/amd64  | x64-mingw-ucrt     | native, CGO_ENABLED=1, on a Windows host
@@ -59,7 +58,6 @@ end
 
 # Ruby => Go
 PLATFORMS = {
-  'x86_64-darwin' => 'darwin/amd64',
   'arm64-darwin' => 'darwin/arm64',
   'aarch64-linux-gnu' => 'linux/arm64',
   'x86_64-linux-gnu' => 'linux/amd64',
