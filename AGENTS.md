@@ -69,7 +69,7 @@ bundle exec rake compile:local
 
 ### Run Ruby tests
 ```bash
-bin/test
+bin/test # if `ruby -v` is not the version in .ruby-version, prefix with `mise exec --`
 ```
 
 ### Run a single Ruby test
@@ -84,6 +84,7 @@ bin/test test/builder_test.rb:12 # line number of the test method definition
 go test ./test -ginkgo.silence-skips # add -ginkgo.focus "<regexp>" for one spec
 go test ./internal/... # plain `testing` packages: a -ginkgo flag fails them
 ```
+A pass prints only `ok`, even when `-ginkgo.focus` matched no spec. Add `-v` to see how many ran.
 
 ### Run every test suite (compile, Go, Ruby with `STAGE_A=1`, Bun; one line each)
 ```bash

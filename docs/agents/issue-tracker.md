@@ -45,7 +45,7 @@ codaset workflow view "GitHub Issues"   # status names and UUIDs
   check that it is open or unblocked. If it has children it is a spec: take its next child instead.
   Only a claim that prints `saved` or `replayed` is yours. Agents share one sign-in, so seeing
   yourself as the assignee proves nothing. If it is refused, another session has the card: pick
-  another. Give one up with `codaset card unassign <ref>`.
+  another. Give one up, or leave it for another agent to claim, with `codaset card unassign <ref>`.
 - **Close**: `codaset card close <ref> --outcome Done --comment "..."`. The other outcomes are
   `"Won't do"` and `Duplicate`. The card keeps its last status: `(closed)` and the
   outcome show that it worked.
@@ -85,6 +85,8 @@ blockers first, then the spec.
 - Whoever merges a pull request closes the cards it names.
 - Close a card once its work is on `master`, never before, with a comment naming the commit there:
   `codaset card close PROS-12 --outcome Done --comment "Done in <sha>."`
+  Local `master` counts only if the user told you to land there without pushing. Then add "not
+  pushed yet" to the comment.
 
 ## Pull requests as a triage surface
 
@@ -95,10 +97,11 @@ A bare `#42` may be a pull request or an old issue: try `gh pr view 42`, then `c
 ## When a skill says "publish to the issue tracker"
 
 Create a card. Give a spec's tickets the spec as their parent, add the blocking links, and only then
-move the tickets to Ready for agent. If the source is itself a child, create the tickets under its
-parent and link each to the source with `card add-related`. Where the skill applies a triage label,
-[move the card](triage-labels.md). Once a spec has tickets, move the spec itself to In progress, so
-that nobody takes it as a ticket.
+move the tickets to Ready for agent. If the work already has a card, make that card the spec instead of
+creating a second one: add the spec to its body, below what is there. If that card is itself a child,
+create the tickets under its parent and link each to it with `card add-related`. Where the skill
+applies a triage label, [move the card](triage-labels.md). Once a spec has tickets, move the spec
+itself to In progress, so that nobody takes it as a ticket.
 
 ## When a skill says "fetch the relevant ticket"
 
