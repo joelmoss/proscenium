@@ -307,11 +307,12 @@ GitHub release is the changelog (the gemspec's `changelog_uri`), written by hand
 
 ### Issue tracker
 
-Issues live in GitHub Issues for joelmoss/proscenium, via the `gh` CLI. PRs are not a triage surface. See `docs/agents/issue-tracker.md`.
+Codaset is the only tracker: cards such as `PROS-12`, through the `codaset` CLI. Before you read, create,
+claim or close one, or name one in a commit or pull request, read `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
-Default five-label vocabulary: needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix. See `docs/agents/triage-labels.md`.
+Statuses and types stand in for labels. See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 

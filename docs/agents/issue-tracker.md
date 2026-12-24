@@ -1,45 +1,108 @@
-# Issue tracker: GitHub
+# Issue tracker: Codaset
 
-Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all operations.
+Codaset is the only tracker for this repo. Tickets, specs and maps are cards in its project, worked
+with the `codaset` CLI. Pull requests, CI and releases stay on GitHub, through `gh`.
+
+You may create, edit, move, comment on, assign and close cards without asking. Open GitHub issues
+from before the switch are cards too: leave the GitHub copies as they are.
+
+## Before the first command
+
+Every writer needs its own session, and every shell it starts needs the same value:
+
+```sh
+export CODASET_SESSION=$(codaset session)
+codaset status                          # names this repo's project
+codaset workflow view "GitHub Issues"   # status names and UUIDs
+```
+
+- Look status UUIDs up each time. `--status` and `--start` take only a UUID; `--to` takes a name.
+- A card is named by its number, such as `PROS-12`. An old GitHub reference (`#42`, `owner/repo#42`)
+  finds the card made from that issue: pass `42` or `owner/repo#42`.
+- View a card before you change it, and its comments before you edit one. Codaset refuses a write
+  over something you haven't read, or that changed since. Read again, then retry.
+- After an uncertain result, view the card before repeating the command.
+- `--body-file -` reads Markdown from stdin. `close` has only `--comment`, so for several lines pass
+  `--comment "$(cat <<'EOF' … EOF)"`, which keeps the shell out of backticks and `$`.
 
 ## Conventions
 
-- **Create an issue**: `gh issue create --title "..." --body "..."`. Use a heredoc for multi-line bodies.
-- **Read an issue**: `gh issue view <number> --json number,title,body,labels,comments`, filtering with `--jq`. Not `--comments`: that prints only the comments, so an issue without any prints nothing.
-- **List issues**: `gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'` with appropriate `--label` and `--state` filters.
-- **Comment on an issue**: `gh issue comment <number> --body "..."`
-- **Apply / remove labels**: `gh issue edit <number> --add-label "..."` / `--remove-label "..."`
-- **Close**: `gh issue close <number> --comment "..."`
+- **Create**: `codaset card create --type feature --title "..." --body-file -`. Types are `bug`,
+  `feature` and `chore`. It starts in Needs triage, unassigned.
+- **Read**: `codaset card view <ref>` and `codaset card comments <ref> --paginate`. Read both.
+- **List**: `codaset card list --paginate` shows this project's open cards. Narrow it with
+  `--status <uuid>`, `--type`, `--unassigned`, `--blocked=false`. `codaset search "..."` finds text.
+- **Edit**: `codaset card edit <ref> --title "..." --body-file -`. The body is replaced whole, so
+  start from `codaset card view <ref> --json | jq -r .data.description`.
+- **Comment**: `codaset card comment <ref> --body-file -`.
+- **Move**: `codaset card move <ref> --to "In progress"`. Use `move`, not `advance`, which picks the
+  destination itself and can skip a status.
+- **Claim one card**: `codaset card assign <ref> me --if-unassigned`.
+- **Close**: `codaset card close <ref> --outcome Done --comment "..."`. The other outcomes are
+  `"Won't do"` and `Duplicate`. The card keeps its last status: `(closed)` and the outcome show it worked.
+- **Parent and children**: `codaset card create-child <parent> --title "..." --body-file -`,
+  `codaset card set-parent <ref> <parent>`, `codaset card children <parent> --paginate`. A child
+  takes its parent's type unless you pass `--type`, and can't have children of its own.
+- **Blocking**: `codaset card add-blocker <ref> <blocker>`, `codaset card blockers <ref>`. A card is
+  unblocked when every blocker is closed.
+- **Context only**: `codaset card add-related <ref> <other>`.
 
-Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
+Only a person can confirm starting a blocked card or closing a parent with open children. The refusal
+gives the page to send them to.
+
+## Work through a parent
+
+```sh
+codaset card next <parent> --status <ready-for-agent-uuid> --start <in-progress-uuid>
+codaset card claim-next <parent> <child> --status <ready-for-agent-uuid> --start <in-progress-uuid>
+codaset card view <child>
+codaset card move <child> --to "In progress"
+```
+
+`next` finds the first open, unassigned, unblocked child in the parent's order and says why it
+skipped others. `claim-next` assigns it to you only if it is still the next. If it isn't, run `next`
+again.
+
+## Commits, pull requests and closing
+
+- Quote the card's number in the commit message and the pull request body, for example
+  "Card: PROS-12". Nothing closes a card for you, so leave GitHub's closing keywords (`Fixes #12`) out.
+- Close a card once its work is on `master`, never before, with a comment naming the commit there:
+  `codaset card close PROS-12 --outcome Done --comment "Done in <sha>."`
 
 ## Pull requests as a triage surface
 
-**PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_
+**PRs as a request surface: no.**
 
-When set to `yes`, PRs run through the same labels and states as issues, using the `gh pr` equivalents:
-
-- **Read a PR**: `gh pr view <number> --comments` and `gh pr diff <number>` for the diff.
-- **List external PRs for triage**: `gh pr list --state open --json number,title,body,labels,author,authorAssociation,comments` then keep only `authorAssociation` of `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`, or `NONE` (drop `OWNER`/`MEMBER`/`COLLABORATOR`).
-- **Comment / label / close**: `gh pr comment`, `gh pr edit --add-label`/`--remove-label`, `gh pr close`.
-
-GitHub shares one number space across issues and PRs, so a bare `#42` may be either: resolve with `gh pr view 42` and fall back to `gh issue view 42`.
+A bare `#42` may be a pull request or an old issue: try `gh pr view 42`, then `codaset card view 42`.
 
 ## When a skill says "publish to the issue tracker"
 
-Create a GitHub issue.
+Create a card. Give a spec's tickets the spec as their parent, blockers first, then add the blocking
+links. Where the skill applies a triage label, [move the card](triage-labels.md). Once a spec has
+tickets, move the spec itself to In progress, so that nobody takes it as a ticket.
 
 ## When a skill says "fetch the relevant ticket"
 
-Run `gh issue view <number> --json number,title,body,labels,comments`.
+Read the card and its comments, and its parent and blockers if it has them.
 
 ## Wayfinding operations
 
-Used by `/wayfinder`. The **map** is a single issue with **child** issues as tickets.
+Used by `/wayfinder`. The **map** is a card and its tickets are that card's children. Codaset has no
+labels, so the title says what each one is.
 
-- **Map**: a single issue labelled `wayfinder:map`, holding the Notes / Decisions-so-far / Fog body. `gh issue create --label wayfinder:map`.
-- **Child ticket**: an issue linked to the map as a GitHub sub-issue (`gh api` on the sub-issues endpoint). Where sub-issues aren't enabled, add the child to a task list in the map body and put `Part of #<map>` at the top of the child body. Labels: `wayfinder:<type>` (`research`/`prototype`/`grilling`/`task`). Once claimed, the ticket is assigned to the driving dev.
-- **Blocking**: GitHub's **native issue dependencies**, the canonical, UI-visible representation. Add an edge with `gh api --method POST repos/<owner>/<repo>/issues/<child>/dependencies/blocked_by -F issue_id=<blocker-db-id>`, where `<blocker-db-id>` is the blocker's numeric **database id** (`gh api repos/<owner>/<repo>/issues/<n> --jq .id`, _not_ the `#number` or `node_id`). GitHub reports `issue_dependencies_summary.blocked_by` (open blockers only, the live gate). Where dependencies aren't available, fall back to a `Blocked by: #<n>, #<n>` line at the top of the child body. A ticket is unblocked when every blocker is closed.
-- **Frontier query**: list the map's open children (`gh issue list --state open`, scoped to the map's sub-issues / task list), drop any with an open blocker (`issue_dependencies_summary.blocked_by > 0`, or an open issue in the `Blocked by` line) or an assignee; first in map order wins.
-- **Claim**: `gh issue edit <n> --add-assignee @me`, the session's first write.
-- **Resolve**: `gh issue comment <n> --body "<answer>"`, then `gh issue close <n>`, then append a context pointer (gist + link) to the map's Decisions-so-far.
+- **Map**: a chore titled `Map: <name>`, holding the map body. Move it to In progress.
+- **Ticket**: `card create-child <map> --type chore --title "Research: <name>"`. The word before the
+  colon is the `wayfinder:<type>` label: `Research`, `Prototype`, `Grilling` or `Task`. Move every
+  ticket to Ready for human, whatever its type, so that agents looking for work to build and triage
+  both pass it by.
+- **Blocking**: `card add-blocker`, in a second pass.
+- **Frontier**: `codaset card next <map> --status <ready-for-human-uuid>`.
+- **Claim**: `codaset card claim-next <map> <ticket> --status <ready-for-human-uuid>`, or
+  `card assign <ticket> me --if-unassigned` for one the user named. It is the session's first write.
+  Leave the ticket in Ready for human: there is no need to start it.
+- **Resolve**: `codaset card close <ticket> --outcome Done --comment "<answer>"`. Then view the map and
+  edit its body, adding a line under `## Decisions so far`:
+  `- [<ticket title>](<url from card view>) (PROS-12): <gist>`.
+- **Rule out of scope**: `codaset card close <ticket> --outcome "Won't do" --comment "<why>"`, with no
+  claim, and add its line under `## Out of scope`.
