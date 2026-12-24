@@ -342,6 +342,72 @@ var _ = Describe("Gem dependency contexts", func() {
 		}
 	})
 
+	// A bare "." and ".." in a gem's file are the directory's index and its parent's, as an explicit
+	// "./index.js" and "../index.js" are (PROS-106). Before, "." was left in the output, ".." went
+	// out as `/node_modules/..` unbundled, and with the map both failed as dependencies the
+	// context could not resolve. Each import is checked against its explicit twin's output.
+	Describe("a gem's file importing bare '.' and '..'", func() {
+		const dots = "vendor/" + gem + "/dots/"
+		const entries = "node_modules/@rubygems/" + gem + "/dots/"
+
+		// The one import statement in an unbundled build of a dots file.
+		importOf := func(code string) string {
+			for line := range strings.SplitSeq(code, "\n") {
+				if strings.HasPrefix(line, "import ") {
+					return line
+				}
+			}
+
+			return ""
+		}
+
+		BeforeEach(func() {
+			write(dots+"index.js", "console.log('dots index')\n")
+			write(dots+"dot.js", "import '.'\n")
+			write(dots+"explicit_dot.js", "import './index.js'\n")
+			write(dots+"sub/dot_dot.js", "import '..'\n")
+			write(dots+"sub/explicit_dot_dot.js", "import '../index.js'\n")
+		})
+
+		cases := []struct{ entry, explicit string }{
+			{"dot.js", "explicit_dot.js"},
+			{"sub/dot_dot.js", "sub/explicit_dot_dot.js"},
+		}
+
+		for _, contexts := range []bool{true, false} {
+			for _, c := range cases {
+				It(fmt.Sprintf("bundles the index for %s (contexts: %v)", c.entry, contexts), func() {
+					if !contexts {
+						testConfig.DependencyContexts = nil
+					}
+
+					ok, code := build(entries + c.entry)
+
+					Expect(ok).To(BeTrue(), code)
+					Expect(code).To(ContainSubstring(`console.log("dots index")`))
+					Expect(code).NotTo(MatchRegexp(`"\.\.?"`))
+				})
+
+				It(fmt.Sprintf("imports the index's URL for %s when unbundling (contexts: %v)", c.entry, contexts), func() {
+					if !contexts {
+						testConfig.DependencyContexts = nil
+					}
+					testConfig.Bundle = false
+
+					ok, code := build(entries + c.entry)
+					okExplicit, explicit := build(entries + c.explicit)
+
+					Expect(ok).To(BeTrue(), code)
+					Expect(okExplicit).To(BeTrue(), explicit)
+					Expect(importOf(explicit)).To(ContainSubstring("/dots/index.js"))
+					Expect(importOf(code)).To(Equal(importOf(explicit)))
+					Expect(code).NotTo(ContainSubstring(`"/node_modules/.`))
+					Expect(code).NotTo(MatchRegexp(`"\.\.?"`))
+				})
+			}
+		}
+	})
+
 	// The gem-root regressions of 683dc375 (innermost nested gem root) and c9cb03c8 (prefix match,
 	// not a pattern), applied to context routing: a file belongs to the innermost gem whose root
 	// holds it, and `vendor/ab` is not a root of `vendor/abc`.
