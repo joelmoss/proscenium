@@ -216,7 +216,7 @@ README's `bun test` section records that.
 
 ### Node and Vitest test adapters
 
-Tracked in [#175](https://github.com/joelmoss/proscenium/issues/175): adapters so `node --test` and
+Tracked in the card for #175 (`codaset card view 175`): adapters so `node --test` and
 Vitest can run app JavaScript through the daemon protocol the Bun plugin uses. Deno is out of
 scope: it has no load hook, so it could only ever do resolution. The runtime server's
 self-announcing socket mode (`announce`, `stdout:`, the `Dir.mktmpdir` socket, the stdin-EOF
@@ -524,7 +524,7 @@ Builds on `inspect`'s existing per-gem projection.
 
 **Why:** Moved out of #154 v1 (UC3, 2026-10-04). v1 keeps real-path URLs, which still carry `.pnpm`/`.bun` segments and change if an app switches manager.
 
-**Context:** The rejected first draft (name, version, path, peer digest) collides for Git, tarball and patched copies of the same version (Eng review, Codex). Open as its own GitHub issue when picked up.
+**Context:** The rejected first draft (name, version, path, peer digest) collides for Git, tarball and patched copies of the same version (Eng review, Codex). Give it its own card when picked up.
 
 **Effort:** L (human) / M (CC)
 **Priority:** P4
