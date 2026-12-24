@@ -122,6 +122,57 @@ var _ = Describe("BuildToString", func() {
 		})
 	})
 
+	// A bare "." and ".." are the importing directory's index and its parent's, never package names
+	// (PROS-106). Unbundled, both used to go out as `/node_modules/.` and `/node_modules/..`. The
+	// output is checked, not success alone: the wrong builds succeeded too.
+	Describe("an app file importing bare '.' and '..'", func() {
+		const entry = "lib/importing/application.js"
+
+		// Quoted, so a `/node_modules/.pnpm/` path does not match.
+		bareSpecifiers := []string{`"."`, `".."`, `"/node_modules/."`, `"/node_modules/.."`}
+
+		contextModes := []struct {
+			name  string
+			setup func()
+		}{
+			{"without dependency contexts", func() {}},
+			{"with dependency contexts", func() {
+				testConfig.DependencyContexts = map[string]string{
+					"gem_npm": utils.JoinFsPath(testConfig.RootPath, ".proscenium", "packages", "gem_npm"),
+				}
+			}},
+		}
+
+		for _, mode := range contextModes {
+			When(mode.name, func() {
+				BeforeEach(mode.setup)
+
+				It("bundles each index module", func() {
+					ok, code, _ := b.BuildToString(entry, testConfig)
+
+					Expect(ok).To(BeTrue(), code)
+					Expect(code).To(ContainCode(`console.log("/lib/index.js");`))
+					Expect(code).To(ContainCode(`console.log("/lib/importing/index.js");`))
+					for _, s := range bareSpecifiers {
+						Expect(code).NotTo(ContainSubstring(s))
+					}
+				})
+
+				It("imports each index module by its URL path when unbundling", func() {
+					testConfig.Bundle = false
+					ok, code, _ := b.BuildToString(entry, testConfig)
+
+					Expect(ok).To(BeTrue(), code)
+					Expect(code).To(ContainCode(`import "/lib/index.js";`))
+					Expect(code).To(ContainCode(`import "/lib/importing/index.js";`))
+					for _, s := range bareSpecifiers {
+						Expect(code).NotTo(ContainSubstring(s))
+					}
+				})
+			})
+		}
+	})
+
 	EntryPoint("lib/importing/url.js", func() {
 		AssertCode(`import "https://proscenium.test/foo.js";`)
 		AssertCode(`import "https://proscenium.test/foo.js";`, Unbundle)

@@ -41,6 +41,13 @@ var _ = Describe("Resolve", func() {
 			_, _, err := r.Resolve("./lib/foo.js", "", testConfig)
 			Expect(err).NotTo(Succeed())
 		})
+
+		It("returns errors for a bare '.' or '..'", func() {
+			for _, bare := range []string{".", ".."} {
+				_, _, err := r.Resolve(bare, "", testConfig)
+				Expect(err).To(MatchError("relative paths are not supported when an importer is not given"))
+			}
+		})
 	})
 
 	When("importer is given", func() {
@@ -65,6 +72,24 @@ var _ = Describe("Resolve", func() {
 			Expect(err).To(MatchError(`"./foo.css" from "index.css" is outside the app root and every bundled gem`))
 			Expect(relPath).To(Equal(""))
 			Expect(absPath).To(Equal(""))
+		})
+
+		// A bare "." and ".." are relative, so they resolve as "./" and "../" do from the same
+		// importer, never as package names (PROS-106).
+		It("resolves bare '.' and '..' as './' and '../'", func() {
+			importer := utils.JoinFsPath(testConfig.RootPath, "lib/importing/application.js")
+
+			for bare, explicit := range map[string]string{".": "./", "..": "../"} {
+				relPath, absPath, err := r.Resolve(bare, importer, testConfig)
+				expectedRel, expectedAbs, _ := r.Resolve(explicit, importer, testConfig)
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(relPath).To(Equal(expectedRel))
+				Expect(absPath).To(Equal(expectedAbs))
+			}
+
+			relPath, _, _ := r.Resolve(".", importer, testConfig)
+			Expect(relPath).To(Equal("/lib/importing"))
 		})
 
 		It("refuses a URL-path importer", func() {

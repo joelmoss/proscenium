@@ -11,7 +11,14 @@ import (
 	esbuild "github.com/joelmoss/esbuild-internal/api"
 )
 
+// A bare "." or ".." names a directory, not a file with the extension ".", which is what path.Ext
+// reads in it. Taken for a file, a bare "." import skipped resolution and went out as the
+// directory's URL, not its index's (PROS-106).
 func HasExtension(name string) (extension string, found bool) {
+	if name == "." || name == ".." {
+		return "", false
+	}
+
 	ext := path.Ext(name)
 	return ext, ext != ""
 }
@@ -74,8 +81,10 @@ func IsUrl(name string) bool {
 	return strings.HasPrefix(name, "http://") || strings.HasPrefix(name, "https://")
 }
 
+// A bare "." or ".." is relative too: the importing directory's index, or its parent's, as Node,
+// Bun and esbuild read it. Left out, both were taken for package names (PROS-106).
 func PathIsRelative(name string) bool {
-	return strings.HasPrefix(name, "./") || strings.HasPrefix(name, "../")
+	return name == "." || name == ".." || strings.HasPrefix(name, "./") || strings.HasPrefix(name, "../")
 }
 
 func PathIsCss(path string) bool {
