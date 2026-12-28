@@ -13,16 +13,16 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// A class name, or the style element id of a module imported from JS, down to its digest.
-var classNameDigest = regexp.MustCompile(`_[0-9a-f]{8}`)
+// What follows the name in a CSS module class name: its digest, and its readable suffix if it has one.
+var classNameEnding = regexp.MustCompile(`_[0-9a-f]{8}[\w-]*`)
 
-// An app and a gem, written under a new directory each time, as a new release is.
-func buildFromNewRoot(entryPoint string) string {
+// Builds an app and a gem written to the given directories, under a new temporary one each time.
+func buildFrom(appDir string, gemDir string, entryPoint string) string {
 	base, err := filepath.EvalSymlinks(GinkgoT().TempDir())
 	Expect(err).NotTo(HaveOccurred())
 
-	app := filepath.ToSlash(filepath.Join(base, "app"))
-	gem := filepath.ToSlash(filepath.Join(base, "gems", "gem1"))
+	app := filepath.ToSlash(filepath.Join(base, appDir))
+	gem := filepath.ToSlash(filepath.Join(base, gemDir))
 	for path, contents := range map[string]string{
 		app + "/lib/x.module.css": ".x { color: red; }",
 		app + "/lib/x.js":         "import s from './x.module.css'; console.log(s.x)",
@@ -52,15 +52,18 @@ var _ = Describe("CSS module class names", func() {
 	} {
 		for _, env := range []types.Environment{types.TestEnv, types.ProdEnv} {
 			It("do not depend on where "+entryPoint+" is on disk, in "+env.String(), func() {
-				names := func() []string {
-					code := buildFromNewRoot(entryPoint)
-					found := classNameDigest.FindAllString(code, -1)
+				names := func(appDir string, gemDir string) []string {
+					code := buildFrom(appDir, gemDir, entryPoint)
+					found := classNameEnding.FindAllString(code, -1)
 					Expect(found).NotTo(BeEmpty(), code)
 
 					return found
 				}
 
-				Expect(names()).To(Equal(names()))
+				original := names("app", "gems/gem1")
+
+				Expect(names("releases/2/app", "gems/gem1")).To(Equal(original))
+				Expect(names("app", "app/vendor/bundle/gem1")).To(Equal(original))
 			})
 		}
 	}

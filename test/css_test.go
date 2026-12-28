@@ -234,7 +234,7 @@ var _ = Describe("BuildToString(css)", func() {
 
 				hsh := ast.CssLocalHash("/node_modules/@rubygems/gem_npm/index.module.css")
 
-				Expect(code).To(ContainCode(".myClass_" + hsh + "_vendor-gem_npm-index-module { color: pink; }"))
+				Expect(code).To(ContainCode(".myClass_" + hsh + "_node_modules-_rubygems-gem_npm-index-module { color: pink; }"))
 			})
 
 			It("builds from file:* npm install", func() {
@@ -242,7 +242,7 @@ var _ = Describe("BuildToString(css)", func() {
 
 				hsh := ast.CssLocalHash("/node_modules/@rubygems/gem_file/index.module.css")
 
-				Expect(code).To(ContainCode(".myClass_" + hsh + "_vendor-gem_file-index-module { color: pink; }"))
+				Expect(code).To(ContainCode(".myClass_" + hsh + "_node_modules-_rubygems-gem_file-index-module { color: pink; }"))
 			})
 		})
 	})
@@ -375,7 +375,7 @@ var _ = Describe("BuildToString(css)", func() {
 
 				Expect(result).To(ContainCode(`const u = "/node_modules/@rubygems/gem1/styles.module.css";`))
 				Expect(result).To(ContainCode(`const es = d.querySelector("#_` + hsh + `");`))
-				Expect(result).To(ContainCode(`.myClass_` + hsh + `_vendor-gem1-styles-module { color: pink; }`))
+				Expect(result).To(ContainCode(`.myClass_` + hsh + `_node_modules-_rubygems-gem1-styles-module { color: pink; }`))
 			})
 		})
 
@@ -391,7 +391,7 @@ var _ = Describe("BuildToString(css)", func() {
 
 				Expect(result).To(ContainCode(`const u = "/node_modules/@rubygems/gem2/styles.module.css";`))
 				Expect(result).To(ContainCode(`const es = d.querySelector("#_` + hsh + `");`))
-				Expect(result).To(ContainCode(`.myClass_` + hsh + `_---external-gem2-styles-module { color: pink; }`))
+				Expect(result).To(ContainCode(`.myClass_` + hsh + `_node_modules-_rubygems-gem2-styles-module { color: pink; }`))
 			})
 		})
 	})

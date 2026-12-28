@@ -63,22 +63,15 @@ func Css(cfg *types.ConfigT) esbuild.Plugin {
 							return esbuild.OnLoadResult{}, fmt.Errorf("expected one output file for %s, got %d", args.Path, len(cssResult.OutputFiles))
 						}
 
-						hash := ast.CssLocalHash(utils.CssModuleIdentity(cfg)(args.Path))
+						identity := utils.CssModuleIdentity(cfg)(args.Path)
+						hash := ast.CssLocalHash(identity)
 						hashIdent := hash
 						if !build.InitialOptions.MinifyIdentifiers {
 							// Proscenium::Utils.css_module_suffix (lib/proscenium/utils.rb) mirrors this in
-							// Ruby, for the class names a view emits. Change them together;
-							// test/css_module/suffix_test.rb checks that they agree.
-							//
-							// Slash-form, because Ruby builds its half from a slash-form path and the fork
-							// folds separators only in Windows absolute paths. A path on another drive
-							// than the app has no relative form, and falls back to itself: that is what
-							// esbuild's MakePrettyPaths does for the stylesheet's own class names.
-							relPath, err := filepath.Rel(build.InitialOptions.AbsWorkingDir, args.Path)
-							if err != nil {
-								relPath = args.Path
-							}
-							hashIdent = hashIdent + "_" + ast.CssLocalAppendice(filepath.ToSlash(relPath))
+							// Ruby, for the class names a view emits, and the fork's linker does the same for
+							// the stylesheet's own. Change them together; test/css_module/suffix_test.rb checks
+							// that they agree.
+							hashIdent = hashIdent + "_" + ast.CssLocalAppendice(strings.TrimPrefix(identity, "/"))
 						}
 
 						contents := strings.TrimSpace(string(cssResult.OutputFiles[0].Contents))

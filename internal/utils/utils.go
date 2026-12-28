@@ -379,11 +379,12 @@ func UrlPathFromFsPath(fsPath string, cfg *types.ConfigT) (urlPath string, ok bo
 	return "", false
 }
 
-// Gives the string a CSS module's class-name digest is taken from: the URL Proscenium serves the
-// file from, so that names do not change with the directory the app or its gems are installed in. A
-// file with no URL, under neither root, is identified by its path. Every esbuild build that names
-// local CSS takes this, and Proscenium::Utils.css_module_identity mirrors it for the class names a
-// view emits; test/css_module_identities.json checks that the two agree.
+// Gives the path a CSS module's class names are built from, both the digest and the readable suffix:
+// the URL Proscenium serves the file from, so that names do not change with the directory the app or
+// its gems are installed in. A file with no URL, under neither root, is identified by its path.
+// Every esbuild build that names local CSS takes this, and Proscenium::Utils.css_module_identity
+// mirrors it for the class names a view emits; test/css_module_identities.json checks that the two
+// agree.
 func CssModuleIdentity(cfg *types.ConfigT) func(string) string {
 	return func(fsPath string) string {
 		if urlPath, ok := UrlPathFromFsPath(filepath.ToSlash(fsPath), cfg); ok {

@@ -27,9 +27,10 @@ module Proscenium
       Digest::SHA1.hexdigest(css_module_identity(value.to_s))[..7]
     end
 
-    # The string a CSS module's digest is taken from: the URL Proscenium serves the file from, so
-    # that class names do not change with the directory the app or its gems are installed in. A
-    # value with no such URL, a remote module or a file under neither root, is its own identity.
+    # The path a CSS module's class names are built from, both the digest and the readable suffix:
+    # the URL Proscenium serves the file from, so that names do not change with the directory the
+    # app or its gems are installed in. A value with no such URL, a remote module or a file under
+    # neither root, is its own identity.
     #
     # This mirrors `CssModuleIdentity` in internal/utils/utils.go, which names the classes in the
     # stylesheet, so change them together (test/css_module_identities.json is checked against both).
@@ -46,22 +47,6 @@ module Proscenium
       end
     end
 
-    # The path a CSS module's class-name suffix is built from: the file's path under the app root.
-    #
-    # Where there is no such path - a gem on another drive than the app, which is RubyInstaller's
-    # default - it is the absolute path itself. relative_path_from raised there, and failed every
-    # view using the module. The absolute path is what esbuild falls back to when it builds the
-    # stylesheet's class names (MakePrettyPaths keeps the path it could not relativise), and
-    # internal/plugin/css.go does the same, so all three agree.
-    #
-    # @param abs_path [String] absolute file system path of the CSS module.
-    # @return [Pathname, String]
-    def css_module_relative_path(abs_path)
-      Pathname.new(abs_path).relative_path_from(Rails.root)
-    rescue ArgumentError
-      abs_path
-    end
-
     # Returns the readable part of a CSS module class name: the given path, made safe to use in a
     # class name.
     #
@@ -75,7 +60,7 @@ module Proscenium
     # ASCII-8BIT, where each byte of a multibyte character would become a `_` of its own. A byte
     # that is not valid UTF-8 becomes one `_`, as it does in Go.
     #
-    # @param path [#to_s] path of the CSS module file, relative to the app root.
+    # @param path [#to_s] `css_module_identity` of the CSS module, without its leading `/`.
     # @return [String]
     def css_module_suffix(path)
       path.to_s

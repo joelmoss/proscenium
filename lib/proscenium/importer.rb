@@ -10,8 +10,7 @@ module Proscenium
 
     # The readable suffix of a CSS module class name, by absolute path - or by URL, for a remote
     # module, which has no file. It is a pure function of that identity, but `import` runs once per
-    # class name a view emits and `relative_path_from` is most of its cost, so it is built once per
-    # file for the life of the process.
+    # class name a view emits, so it is built once per file for the life of the process.
     SUFFIXES = Concurrent::Map.new
 
     # Holds the JS and CSS files to include in the current request.
@@ -52,17 +51,9 @@ module Proscenium
           # Mirrors ConfigT#ShouldMinify - the suffix exists whenever identifiers are not
           # minified, and a class name the stylesheet does not define is worse than a long one.
           if Proscenium.config.debug || !Rails.env.production?
-            # Keyed and built from the file's path under the app, or from the URL when there is
-            # no file: `Pathname.new('').relative_path_from(Rails.root)` raises.
-            identity = abs_path.presence || filepath
-            transformed_path = SUFFIXES.compute_if_absent(identity) do
-              relative = if abs_path.present?
-                           Utils.css_module_relative_path(abs_path)
-                         else
-                           identity
-                         end
-
-              "_#{Utils.css_module_suffix(relative)}"
+            path = abs_path.presence || filepath
+            transformed_path = SUFFIXES.compute_if_absent(path) do
+              "_#{Utils.css_module_suffix(Utils.css_module_identity(path).delete_prefix('/'))}"
             end
           end
 

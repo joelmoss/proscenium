@@ -174,7 +174,7 @@ var _ = Describe("@rubygems scoped paths", func() {
 
 				Expect(code).To(ContainCode(`d.querySelector("#_` + hsh + `")`))
 				Expect(code).To(ContainCode(`e.id = "_` + hsh + `";`))
-				Expect(code).To(ContainCode(`.name_` + hsh + `_---external-gem4-lib-gem4-styles-module`))
+				Expect(code).To(ContainCode(`.name_` + hsh + `_node_modules-_rubygems-gem4-lib-gem4-styles-module`))
 
 				Expect(code).To(ContainCode(`console.log("pkg/index.js")`))
 				Expect(code).To(ContainCode(`console.log("gem4/imported")`))
@@ -200,7 +200,7 @@ var _ = Describe("@rubygems scoped paths", func() {
 
 				Expect(code).To(ContainCode(`d.querySelector("#_` + hsh + `")`))
 				Expect(code).To(ContainCode(`e.id = "_` + hsh + `";`))
-				Expect(code).To(ContainCode(`.name_` + hsh + `_---external-gem4-lib-gem4-styles-module`))
+				Expect(code).To(ContainCode(`.name_` + hsh + `_node_modules-_rubygems-gem4-lib-gem4-styles-module`))
 
 				Expect(code).To(ContainCode(`console.log("pkg/index.js")`))
 				Expect(code).To(ContainCode(`console.log("gem4/imported")`))
