@@ -1,4 +1,4 @@
-# The Proscenium CSS compiler
+# Flyrail's CSS compiler
 
 Proposal for the first part of the [asset compiler](asset-compiler.md). No compiler has been built
 or timed. The first question is how little work a Rails request can do while still giving the

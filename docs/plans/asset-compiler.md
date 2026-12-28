@@ -1,4 +1,4 @@
-# A compiler for Proscenium
+# Flyrail: Proscenium's asset compiler
 
 Design proposal. No implementation language has been chosen. The [options research](asset-engine-options.md)
 records the existing engine, earlier alternatives and measurements. This proposal changes two of those
