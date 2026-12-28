@@ -4,6 +4,18 @@ Design proposal. No implementation language has been chosen. The [options resear
 records the existing engine, earlier alternatives and measurements. This proposal changes two of those
 recommendations. Proscenium would own the compiler, and production would use `assets:precompile`.
 
+## Where the compiler lives
+
+Treat it as a separate project inside this repository. Give it its own source directory, build
+target, conformance suite and benchmarks. Keep the engine independent of Ruby and Rails. The Rails
+adapter supplies the logical roots, package contexts and output policy. The first detailed design
+is the [CSS compiler](css-compiler.md).
+
+One change can then update both sides of the native interface, the Ruby helpers, the dummy app and
+the [platform gem checks](../../.github/workflows/release.yml). A compiler checkout, runtime or
+separate install must never be a prerequisite for an app. Reconsider a separate repository when
+another consumer needs a versioned compiler interface or the two projects have to release separately.
+
 ## The contract
 
 Compiling an entry on its own must produce the same observable behaviour as compiling it among all
@@ -95,9 +107,9 @@ Distinguish three ways to load JavaScript:
    declared entry source or a change at the producer. Report it rather than guessing.
 
 For example, a Rails view can send a component path in a data attribute. The React mount code can
-still call `lazy(() => import(path))`. It receives a URL for the target's public entry, not its raw
-implementation. Both a single mount and a group of mounts use the same URL. A route selected later
-by client code must resolve to that URL too. No `PRECOMPILED` branch in the application is needed.
+still call `lazy(() => import(path))`. It receives the canonical module URL. The compiler turns the
+managed call into a lookup of that target's plan and an import of that same URL. One mount, a group
+of mounts and a route selected by client code all agree. No `PRECOMPILED` branch is needed.
 
 ## Parsing and transformation
 
@@ -169,11 +181,11 @@ when binding and use analysis prove that the lookup cannot be observed or change
 JS bindings must not remove the stylesheet. Ruby can use a class that JS never mentions.
 
 Define the effective scope before printing. A directly loaded CSS Module owns its scope. A module
-included by CSS `@import` into a module root uses that root's scope for that occurrence. A separate
-JS import starts its own root. Plain CSS stays global unless explicitly scoped. Preserve functional
-and bare `:global` and `:local`, scoped keyframes and their animation references. Test a shared
-stylesheet under two roots, then reverse the order in which the roots are built. A scope must never
-change because another root joined a build.
+included by CSS `@import` into a module root uses that root's scope for that occurrence. Under a
+plain CSS root each module keeps its own scope. A separate JS import starts its own root. Plain CSS
+stays global. Preserve functional and bare `:global` and `:local`, scoped keyframes and their
+animation references. Test a shared stylesheet under two roots, then reverse the order in which the
+roots are built. A scope must never change because another root joined a build.
 
 Use the same logical scope key for Ruby, JS and CSS. Keep readable suffix rules paired with the
 [shared examples](../../test/css_module_suffixes.json). Moving the digest from an absolute path to a
@@ -182,7 +194,7 @@ version the naming rule and invalidate incompatible cached output and rendered f
 edit must not change a class name.
 
 Expand [Proscenium mixins](../../README.md#css-mixins) with their existing limits and diagnostics.
-Preserve standard `@mixin --name` syntax separately. Resolve URLs against their defining source
+Preserve the draft CSS `@mixin` block syntax. Follow the [resource base rules](css-compiler.md#resource-urls)
 before assembly. Keep every authored `@import` occurrence with its position, layer, media and
 `supports()` conditions. Follow [CSS Cascade](https://www.w3.org/TR/css-cascade-5/#at-import).
 Do not flatten across an import that must stay first, a namespace conflict or another construct
@@ -228,18 +240,16 @@ its plan. If the second plan arrives first, it cannot claim a shared sheet ahead
 Resolve reservations in request order, without waiting for the sheets to download. Propagate a
 failed plan and release its place. When Rails already knows the order, use its reserved positions.
 
-Put the readiness check on the public target, including targets reached by `import(path)`. Generate
-an entry module that imports its registration module first, then reexports the implementation's live
-exports, including its default when present. Registration starts the stylesheet requests. The entry
-awaits the shared readiness promise before its dynamic import can fulfil. Internal imports always
-refer to canonical implementations, including the members of a cycle. A standalone public target
-must register its plan even if no caller reserved a position.
+Look up CSS by target, not by guessing at the caller. The loader can preload the canonical JS in
+parallel, but must wait for the styles before invoking native `import()` and return that import's
+namespace. An entry that reexports the same bindings would still create a second namespace object.
+A static import and a managed dynamic import of the same target must agree on object identity.
 
-Waiting in the entry alone is too late for code that measures layout during module evaluation.
-Make each JS import of CSS depend on a generated module that awaits the corresponding registration
-before the importer runs. Use the fragment identity, not a particular bundle URL. The registration
-must never wait for the implementation, or a cycle can deadlock. A DOM free test can read class
-names without inserting styles, but cannot establish browser ordering.
+For an eager page, Rails registers the plan before the scripts. Before a module body reads layout,
+it must have passed its stylesheet prerequisites. Use the fragment identities to await existing
+registrations, or start missing ones for a direct module load outside a managed page. Never wait
+for the importing JS to finish before resolving those registrations. That would deadlock a cycle.
+A DOM free test can read class names without inserting styles, but cannot establish browser ordering.
 
 Concurrent mounts share pending loads. A failed link rejects the entry with the URL and importing
 path. Do not mark a failed reservation as loaded or assume that repeating an import of a failed
@@ -289,6 +299,7 @@ observable results, not minified text. These are proposed checks, not measured r
 | Request CSS first, then fetch the JS map on another worker | Either request needs a previous build, an extra process or a warm cache. |
 | Mount a React entry from a Rails path, then a second lazy entry with overlapping CSS | A target is absent, a store runs twice, styles arrive after render, or reversed network timing changes computed styles. |
 | Load two roots in either order, together and alone | Scope depends on the build batch, an authored layer disappears, or a live binding becomes a snapshot. |
+| Use `import * as ns from './x.js'` and `await import('./x.js')` in one module | The two namespace objects are not strictly equal. |
 | Edit a colour, rename a class, add a higher priority file, reinstall a gem and remove a lazy target | Any result stays stale, or a colour change reparses unchanged JS. |
 | Publish, remove sources and disable native loading for serving | A public target needs compilation, a map points at the wrong source, or a failed second publication damages the first. |
 
