@@ -103,6 +103,7 @@ func compile(cfg *types.ConfigT) (bool, string) {
 		MinifyIdentifiers:           minify,
 		MinifySyntax:                minify,
 		DeterministicLocalCSSNaming: true,
+		LocalCSSNamingPath:          utils.CssModuleIdentity(cfg),
 		Bundle:                      true,
 		Conditions:                  []string{cfg.Environment.String(), "proscenium"},
 		Write:                       true,

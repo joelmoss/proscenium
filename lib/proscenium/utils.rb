@@ -22,9 +22,28 @@ module Proscenium
     #
     # @param value [#to_s] The value to create the digest from. This will usually be the absolute
     #   file system file path.
-    # @return [String] digest of the given value.
+    # @return [String] digest of the value's `css_module_identity`.
     def css_module_digest(value)
-      Digest::SHA1.hexdigest(value.to_s)[..7]
+      Digest::SHA1.hexdigest(css_module_identity(value.to_s))[..7]
+    end
+
+    # The string a CSS module's digest is taken from: the URL Proscenium serves the file from, so
+    # that class names do not change with the directory the app or its gems are installed in. A
+    # value with no such URL, a remote module or a file under neither root, is its own identity.
+    #
+    # This mirrors `CssModuleIdentity` in internal/utils/utils.go, which names the classes in the
+    # stylesheet, so change them together (test/css_module_identities.json is checked against both).
+    #
+    # @param path [String] absolute file system path, or URL, of the CSS module.
+    # @return [String]
+    def css_module_identity(path, root: Rails.root.to_s, gems: BundledGems.paths)
+      if (vpath = BundledGems.virtual_path(path, gems))
+        "/node_modules/#{vpath}"
+      elsif path.start_with?("#{root}/")
+        path.delete_prefix(root)
+      else
+        path
+      end
     end
 
     # The path a CSS module's class-name suffix is built from: the file's path under the app root.

@@ -63,7 +63,7 @@ func Css(cfg *types.ConfigT) esbuild.Plugin {
 							return esbuild.OnLoadResult{}, fmt.Errorf("expected one output file for %s, got %d", args.Path, len(cssResult.OutputFiles))
 						}
 
-						hash := ast.CssLocalHash(args.Path)
+						hash := ast.CssLocalHash(utils.CssModuleIdentity(cfg)(args.Path))
 						hashIdent := hash
 						if !build.InitialOptions.MinifyIdentifiers {
 							// Proscenium::Utils.css_module_suffix (lib/proscenium/utils.rb) mirrors this in
@@ -228,6 +228,7 @@ func cssBuild(urlPath string, cfg *types.ConfigT) esbuild.BuildResult {
 		MinifyIdentifiers:           minify,
 		MinifySyntax:                minify,
 		DeterministicLocalCSSNaming: true,
+		LocalCSSNamingPath:          utils.CssModuleIdentity(cfg),
 		Bundle:                      true,
 		External:                    cfg.External,
 		Conditions:                  []string{cfg.Environment.String(), "proscenium"},

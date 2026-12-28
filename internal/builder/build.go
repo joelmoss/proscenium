@@ -69,6 +69,7 @@ func build(entryPoint string, cfg *types.ConfigT) esbuild.BuildResult {
 		MinifyIdentifiers:           minify,
 		MinifySyntax:                minify,
 		DeterministicLocalCSSNaming: true,
+		LocalCSSNamingPath:          utils.CssModuleIdentity(cfg),
 		Bundle:                      true,
 		Conditions:                  []string{cfg.Environment.String(), "proscenium"},
 		Write:                       cfg.ShouldWrite(),

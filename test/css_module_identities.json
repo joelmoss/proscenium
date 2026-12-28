@@ -1,0 +1,19 @@
+{
+  "root": "/srv/release-1/app",
+  "gems": {
+    "gem1": "/srv/gems/gem1-1.2.3",
+    "gem1-ext": "/srv/gems/gem1-1.2.3-ext",
+    "nested": "/srv/gems/gem1-1.2.3/nested",
+    "vendored": "/srv/release-1/app/vendor/vendored"
+  },
+  "cases": [
+    { "path": "/srv/release-1/app/lib/x.module.css", "identity": "/lib/x.module.css" },
+    { "path": "/srv/release-1/app-other/x.module.css", "identity": "/srv/release-1/app-other/x.module.css" },
+    { "path": "/srv/gems/gem1-1.2.3/lib/x.module.css", "identity": "/node_modules/@rubygems/gem1/lib/x.module.css" },
+    { "path": "/srv/gems/gem1-1.2.3-ext/x.module.css", "identity": "/node_modules/@rubygems/gem1-ext/x.module.css" },
+    { "path": "/srv/gems/gem1-1.2.3/nested/x.module.css", "identity": "/node_modules/@rubygems/nested/x.module.css" },
+    { "path": "/srv/release-1/app/vendor/vendored/x.module.css", "identity": "/node_modules/@rubygems/vendored/x.module.css" },
+    { "path": "/opt/shared/x.module.css", "identity": "/opt/shared/x.module.css" },
+    { "path": "https://example.com/x.module.css", "identity": "https://example.com/x.module.css" }
+  ]
+}

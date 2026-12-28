@@ -170,8 +170,7 @@ var _ = Describe("@rubygems scoped paths", func() {
 
 				_, code, _ := b.BuildToString("node_modules/@rubygems/gem4/lib/gem4/gem4.js", testConfig)
 
-				abspath := utils.JoinFsPath(testConfig.RootPath, "../external/gem4/lib/gem4/styles.module.css")
-				hsh := ast.CssLocalHash(abspath)
+				hsh := ast.CssLocalHash("/node_modules/@rubygems/gem4/lib/gem4/styles.module.css")
 
 				Expect(code).To(ContainCode(`d.querySelector("#_` + hsh + `")`))
 				Expect(code).To(ContainCode(`e.id = "_` + hsh + `";`))
@@ -197,8 +196,7 @@ var _ = Describe("@rubygems scoped paths", func() {
 
 				_, code, _ := b.BuildToString("lib/gems/gem4.js", testConfig)
 
-				abspath := utils.JoinFsPath(testConfig.RootPath, "../external/gem4/lib/gem4/styles.module.css")
-				hsh := ast.CssLocalHash(abspath)
+				hsh := ast.CssLocalHash("/node_modules/@rubygems/gem4/lib/gem4/styles.module.css")
 
 				Expect(code).To(ContainCode(`d.querySelector("#_` + hsh + `")`))
 				Expect(code).To(ContainCode(`e.id = "_` + hsh + `";`))

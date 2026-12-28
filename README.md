@@ -623,7 +623,7 @@ export let Button = ({ text }) => {
 
 Proscenium implements a subset of [CSS Modules](https://github.com/css-modules/css-modules). It supports the `:local` and `:global` keywords, but not the `composes` property. (it is recommended that you use mixins instead of `composes`, as they will work everywhere, even in plain CSS files.)
 
-Give any CSS file a `.module.css` extension, and Proscenium will treat it as a CSS Module, transforming all class names with a suffix unique to the file.
+Give any CSS file a `.module.css` extension, and Proscenium will treat it as a CSS Module, transforming all class names with a suffix unique to the file. The suffix comes from the URL path the file is served from, not where it is on disk, so class names stay the same between deploys, even when each release has its own directory.
 
 ```css
 .title {

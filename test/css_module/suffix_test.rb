@@ -61,4 +61,19 @@ class Proscenium::CssModule::SuffixTest < ActiveSupport::TestCase
       end
     end
   end
+
+  describe "a class name emitted for a gem's CSS module that Go builds" do
+    # gem4 is outside the app root, gem1 is vendored inside it.
+    { 'gem1' => 'styles', 'gem4' => 'lib/gem4/styles' }.each do |gem, file|
+      it "is the class the stylesheet defines, for #{gem}" do
+        url = "node_modules/@rubygems/#{gem}/#{file}"
+        build = Proscenium::Builder.new(root: Rails.root, Write: false)
+        css = build.build_to_string("#{url}.module.css")[:response]
+
+        emitted = Proscenium::CssModule::Transformer.class_names("/#{url}", :@name).first
+
+        assert_equal emitted.delete_prefix('name'), css[/\.[A-Za-z]+(_\h{8}[^\s{:,.]*)/, 1]
+      end
+    end
+  end
 end
