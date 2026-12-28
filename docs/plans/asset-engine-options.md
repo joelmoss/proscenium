@@ -2,6 +2,9 @@
 
 Research note, 28 December 2026. No implementation or new measurements.
 
+The [compiler design proposal](asset-compiler.md) supersedes the recommendations below on ownership
+and production builds. The alternatives and measurements here remain the basis for comparison.
+
 ## Development requirement
 
 After installing dependencies, start Rails. Nothing else should be needed. Rails must serve every

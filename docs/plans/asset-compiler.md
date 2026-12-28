@@ -1,0 +1,305 @@
+# A compiler for Proscenium
+
+Design proposal. No implementation language has been chosen. The [options research](asset-engine-options.md)
+records the existing engine, earlier alternatives and measurements. This proposal changes two of those
+recommendations. Proscenium would own the compiler, and production would use `assets:precompile`.
+
+## The contract
+
+Compiling an entry on its own must produce the same observable behaviour as compiling it among all
+entries. In particular, opening a second page must not change which copy of a store the first page
+uses, how often a module runs, or which CSS rule wins. A warm cache must give the same answer as
+an empty one.
+
+Development starts with Rails and installed dependencies. No boot scan, manifest, prebuild, daemon,
+watcher process or compiler subprocess is required. The first request can be for a stylesheet, a
+script or its source map. Another Puma worker with an empty cache must be able to serve the next URL.
+
+Production discovers entries, runs the same compiler and publishes static files and a manifest.
+No asset compiler runs in the serving process. Rails still serves dynamic routes such as `.rjs`.
+The two modes may differ in URL spelling, caching, debug names, maps and minification. Environment
+values and JSX development mode are explicit inputs. Neither mode gets a different resolver, CSS
+order, linker or component loader. Test both ways of delivering the same profile as well as the
+actual development and production profiles.
+
+## The interface Rails needs
+
+Keep the existing [Ruby extension points](../../README.md#extending-proscenium). Rails knows what
+it rendered. The compiler knows what each asset imports. A view should never have to name a bundle.
+
+| Operation | What the caller supplies | What the caller gets |
+| --- | --- | --- |
+| Resolve | Importer, specifier, import kind and settings | A logical identity, an external reference or a diagnostic. No build to find a path. |
+| Plan | A logical entry and settings | Its public target, ordered styles, static dependencies and ways to reach lazy targets. No printing is required. |
+| Emit | An output named by a plan | Bytes, type, validator, source map and diagnostics from one consistent set of inputs. |
+
+These are responsibilities, not three mandatory FFI calls. Batch work at the [native interface](../../main.go).
+An asset request can resolve, plan and emit in one call. A validated `304` needs no output buffer.
+The production publisher consumes plans in batches. A production Rails helper reads the published
+index instead of calling the compiler. Keep the existing return shapes of [Resolver](../../lib/proscenium/resolver.rb)
+and [Importer](../../lib/proscenium/importer.rb) at the Ruby seam. Replace their reliance on an
+[esbuild metafile](../../lib/proscenium/manifest.rb) inside that seam.
+
+## What to remember about a file
+
+Keep separate records for things that change for different reasons.
+
+| Record | Identity or inputs | What it contains |
+| --- | --- | --- |
+| Source | Contents and grammar | Immutable bytes, line starts and syntax facts with source spans. |
+| Resolved module | Logical path, owning package instance, peer context, loader and relevant conditions | Bindings, ordered dependencies, resolution decisions and the inputs used to make them. |
+| Entry plan | Root, relevant module facts and compiler policy | What must execute, what can wait, CSS occurrences in order and output groups. |
+| Output | Plan, transformed contents, referenced URLs, compiler version and output settings | Code or CSS, map, diagnostics and validator. |
+
+Two identical files can share syntax facts without sharing relative imports, CSS scope or runtime
+state. Conversely, two import spellings that resolve to the same installed instance must share one
+runtime identity. Use logical app paths and `@rubygems/` paths, never an installation directory, as
+public names. Keep filesystem paths private. Preserve the [gem dependency context](../../lib/proscenium/contexts/)
+when resolving bare imports. An app and a gem using the same peer must agree on the same instance.
+Two versions of the same package must not collapse into one.
+
+Record each dependency at its source location, with its kind and original order. A static import,
+a lazy import, a CSS `@import`, a mixin read and a URL reference require different work. A mixin can
+invalidate the output without becoming a browser request. The same sheet can occur twice under
+different conditions. A set of filenames cannot represent either case.
+
+## Starting an entry without scanning the app
+
+Define one public entry rule with two operations. Given a logical path, decide whether it is an
+entry. Given the installed app and gems, enumerate all paths that pass the same rule. The first is
+for a development request. The second is for publication. Neither operation requires developers to
+partition their code into bundles.
+
+Start with assets beside Rails views, layouts, partials and component sources, including inherited
+assets. Include standalone CSS Modules, conventional `*.entry.js` and `*.entry.jsx` targets, and
+public assets exposed by participating gems. Keep explicit imports and existing
+[precompile declarations](../../README.md#pre-compilation) as additional roots for nonstandard
+locations. An arbitrary Ruby expression is not statically discoverable. A public lookup outside the
+rules must give the same actionable error in development as a missing manifest entry in production.
+Do not publish every file under a gem or `node_modules` to make this work.
+
+Distinguish three ways to load JavaScript:
+
+1. A literal import resolves relative to its importer. A literal dynamic import names another plan,
+   not work that the browser must fetch now.
+2. A bounded pattern such as `./answers/${type}/index.jsx` defines a family of allowed targets.
+   Keep the fixed directory and suffix. Validate a concrete member on demand. Enumerate the same
+   family for publication. Reject traversal and ambiguous matches. Track directory membership for
+   new and removed files. Do not expand the entire family when compiling the development caller.
+3. With `import(path)` the compiler cannot infer the target from the expression. When Rails provides
+   the path, its helper returns the public entry URL. When JS computes a logical app path, use the
+   same entry lookup through a generated index scoped to the relevant family. In development a
+   lookup can resolve one key. In production the index maps allowed keys to fingerprinted URLs.
+   Load the index on demand, not a list of every component in every page. Already resolved external
+   URLs keep native import semantics. An unbounded local expression with no known family needs a
+   declared entry source or a change at the producer. Report it rather than guessing.
+
+For example, a Rails view can send a component path in a data attribute. The React mount code can
+still call `lazy(() => import(path))`. It receives a URL for the target's public entry, not its raw
+implementation. Both a single mount and a group of mounts use the same URL. A route selected later
+by client code must resolve to that URL too. No `PRECOMPILED` branch in the application is needed.
+
+## Parsing and transformation
+
+Build a compiler for modern browsers with ESM output. Do not build a general plugin interface,
+legacy output variants or a separate browser development server. The proposed minimum for native
+nesting is in the [browser analysis](asset-engine-options.md#browsers). Keeping TypeScript and TSX
+is a compatibility decision, not a consequence of choosing a language. They are
+[public inputs today](../../README.md#side-loading). Do not silently treat them as JavaScript or
+remove them because a sample of apps does not use them.
+
+**JavaScript and JSX.** Parse the grammar once per source revision. Record imports, reexports,
+scopes, references, effects and spans as part of parsing and binding. Start independent resolution
+as facts become available. A token search cannot distinguish every regular expression, template,
+shadowed `require` or JSX expression. Only schedule dependencies that survive applicable constant
+folding. Do not visit a dead import pattern just to discard its results.
+
+Keep original bytes for regions that need no change. Print edits against source spans for simple
+URL substitutions. Build and use a full syntax tree when binding, JSX lowering, linking or
+minification requires it. Keep compact facts after printing and evict large trees under memory
+pressure. Preserve JSX import source directives, JSON, SVG components, translations, `__filename`,
+`__dirname` and explicitly allowed environment substitutions. Carry source locations through every
+edit, including generated code and mixin expansion. Emit code and map together.
+
+**CSS.** Tokenise according to [CSS Syntax](https://www.w3.org/TR/css-syntax-3/). Parse selectors,
+blocks, declarations, imports and the values the compiler changes. Copy untouched value ranges,
+including unfamiliar functions and custom properties. Respect escapes, strings, comments and
+whitespace that separates tokens. Never infer that a dot in a string, URL or decimal starts a class.
+Preserve native nesting in authored order. Minify only when the result has equivalent tokens and
+cascade behaviour. A future property need not wait for a compiler release.
+
+## Linking and automatic splitting
+
+The unit of compilation is a source revision. The unit of delivery is a group chosen by the linker.
+Do not decide whether a module is private by counting consumers seen so far. A future independent
+entry can import it. Adding a second root during precompilation must not change the first root's
+execution semantics.
+
+Use browser ESM as the reference for [module evaluation](https://tc39.es/ecma262/#sec-modules).
+Give each independently addressable module one canonical implementation URL. Keep stateful modules,
+externals, lazy targets and modules with uncertain ownership separate. Preserve live bindings,
+namespace identity, side effects, cycles and top level `await`. An entry must not inline a second
+copy of a shared store. Native ESM handles cycles that remain separate. Analyse each cycle as a group
+when linking and naming files. Never wait recursively on an unfinished copy of the same module.
+
+Start with conservative automatic grouping. Fold local declarations and remove unused, effect free
+code within a module. Inline a helper across modules only when its use is proven equivalent, such as
+a primitive constant with no observable initialisation. Preserve the import for side effects when
+needed. Retain public exports, computed namespace reads and unknown effects. Bundle statically known
+CommonJS dependencies as factories with one record per resolved identity. Register before executing,
+evaluate on first `require` and expose partial exports during cycles. Preserve conditional requires.
+A dynamic require that cannot be bounded or externalised is a diagnostic. A browser import map
+external stays external, including its JSX runtime subpaths.
+
+For instance, if two entries import the same stateful store, both refer to the same output even
+when built separately. If the first also imports a pure constant, it may contain the value directly.
+If it opens an editor on click, the editor is another entry, never part of the initial evaluation.
+
+The cost of this choice is more JS requests than whole application packing might need. Measure the
+waterfall and use the plan to preload critical dependencies. Do not assume one request per file is
+fast. More aggressive grouping has to beat this baseline without duplicating state or depending on
+which request ran first. Do not add a second JavaScript module runtime just to reduce request count.
+
+## CSS Modules and delivery
+
+An import of `./button.module.css` produces a class lookup and a stylesheet dependency. It never
+starts a nested compilation. Preserve the [current dynamic lookup behaviour](../../internal/plugin/css.go)
+for `styles[variant]`, including access without a DOM. Substitute a literal for `styles.button` only
+when binding and use analysis prove that the lookup cannot be observed or changed. Removing unused
+JS bindings must not remove the stylesheet. Ruby can use a class that JS never mentions.
+
+Define the effective scope before printing. A directly loaded CSS Module owns its scope. A module
+included by CSS `@import` into a module root uses that root's scope for that occurrence. A separate
+JS import starts its own root. Plain CSS stays global unless explicitly scoped. Preserve functional
+and bare `:global` and `:local`, scoped keyframes and their animation references. Test a shared
+stylesheet under two roots, then reverse the order in which the roots are built. A scope must never
+change because another root joined a build.
+
+Use the same logical scope key for Ruby, JS and CSS. Keep readable suffix rules paired with the
+[shared examples](../../test/css_module_suffixes.json). Moving the digest from an absolute path to a
+logical key changes [existing names](../../lib/proscenium/utils.rb). Change all producers together,
+version the naming rule and invalidate incompatible cached output and rendered fragments. A colour
+edit must not change a class name.
+
+Expand [Proscenium mixins](../../README.md#css-mixins) with their existing limits and diagnostics.
+Preserve standard `@mixin --name` syntax separately. Resolve URLs against their defining source
+before assembly. Keep every authored `@import` occurrence with its position, layer, media and
+`supports()` conditions. Follow [CSS Cascade](https://www.w3.org/TR/css-cascade-5/#at-import).
+Do not flatten across an import that must stay first, a namespace conflict or another construct
+whose meaning would change. Split there instead.
+
+### Fewer requests without a bundle configuration
+
+For each JS entry, walk static dependencies in source evaluation order. Record the first occurrence
+of each JS stylesheet dependency in that walk. Do not apply this rule to authored CSS `@import`.
+Keep Rails' [side load order](../../lib/proscenium/side_load.rb) and options for independent sheets.
+Expand the styles for a script at its registration position. Lazy entries contribute nothing until
+ requested. Never sort by filesystem traversal, compiler completion or response time.
+
+Compile each stylesheet root to a reusable fragment. Emit a combined file for each compatible
+contiguous run in an entry plan, plus individual fallbacks for overlaps. Reuse identical runs across
+entries. A direct stylesheet request needs no JS. An isolated development request for the combined
+file names the entry and run, so a fresh worker can derive the plan. Production writes the same
+choices ahead of time. No arbitrary per page combination needs a new URL.
+
+Suppose booking needs `[button, calendar, booking]` and payment needs `[button, payment]`. With
+neither entry loaded, booking needs one stylesheet request. If payment opens next, load just
+`payment` because `button` already has a position. If payment came first, booking can use the
+individual `calendar` and `booking` files. Do not append another copy of `button` after `payment`.
+The fallback can cost more requests. Measure overlap, compressed bytes and the extra published
+files before introducing further combinations.
+
+Reserve positions before fetching styles. Reuse a registration only when scope, conditions and link
+options match. Check that existing positions respect the incoming order. Insert missing sheets in
+the gaps between those positions. If a combined link would prevent insertion, replace it with the
+equivalent individual links once they are ready, keeping its place until then. If two plans require
+opposite orders for the same sheets, report both paths. Do not silently reorder live styles or
+invent a cascade layer to resolve the conflict.
+
+### When styles are ready
+
+Rails writes stylesheet links for known eager entries. A cold development render can request a plan
+without printing JS. Count that work in page latency. Include the covered fragment identities on
+managed links so the loader recognises what Rails already supplied. Use external links under the
+app's content security policy. A fragment response uses the same registration rules.
+
+For a managed dynamic import, reserve a position when the caller requests the entry, before loading
+its plan. If the second plan arrives first, it cannot claim a shared sheet ahead of the first plan.
+Resolve reservations in request order, without waiting for the sheets to download. Propagate a
+failed plan and release its place. When Rails already knows the order, use its reserved positions.
+
+Put the readiness check on the public target, including targets reached by `import(path)`. Generate
+an entry module that imports its registration module first, then reexports the implementation's live
+exports, including its default when present. Registration starts the stylesheet requests. The entry
+awaits the shared readiness promise before its dynamic import can fulfil. Internal imports always
+refer to canonical implementations, including the members of a cycle. A standalone public target
+must register its plan even if no caller reserved a position.
+
+Waiting in the entry alone is too late for code that measures layout during module evaluation.
+Make each JS import of CSS depend on a generated module that awaits the corresponding registration
+before the importer runs. Use the fragment identity, not a particular bundle URL. The registration
+must never wait for the implementation, or a cycle can deadlock. A DOM free test can read class
+names without inserting styles, but cannot establish browser ordering.
+
+Concurrent mounts share pending loads. A failed link rejects the entry with the URL and importing
+path. Do not mark a failed reservation as loaded or assume that repeating an import of a failed
+ES module will reexecute it. Test both a top level layout read and the first React render.
+
+## Reuse and publication
+
+The cache is bounded by bytes per worker and initialises after fork. Combine simultaneous requests
+for the same output, including its map, without locking unrelated entries. Release temporary memory
+after each job. Keep stable dependency facts ahead of disposable syntax trees. A persistent cache
+for precompilation is optional and must never be needed for correctness.
+
+Check the [dependency context generation](../../lib/proscenium/contexts/mapping_generation.rb) and
+stale install rules before accepting a hit. Record file contents, paths tried but absent, relevant
+directory membership, package metadata, aliases, locale inputs, environment and compiler settings.
+Use reliable change notifications where available. Without them, validate recorded inputs on demand,
+including contents when metadata cannot establish freshness. An unresolved remote input without a
+freshness guarantee prevents reuse. A failed lookup must recover when a file appears. If inputs
+change during a build, discard the affected result before publication.
+
+For a button colour edit, reuse JS facts, resolution and class bindings. Reprint the CSS fragment,
+its map and containing runs. A stable development URL needs a new validator. A production URL that
+contains a fingerprint can require rewriting references, even when no JS needs parsing. If the
+class, import list or scope changes, reconsider binding and ordering too. An unchanged request should
+reach the conditional response check without a compiler call. [Today the build comes first](../../lib/proscenium/middleware/esbuild.rb).
+
+On `assets:precompile`, enumerate entries, follow static and lazy edges and emit each required output
+once. Name cyclic groups from their ordered logical members, transformed contents and outgoing group
+identities before substituting internal URLs. Include the member key to distinguish files. Do not
+try to hash a file containing its own final hash. Record validators from final bytes separately.
+
+Publish a versioned manifest mapping logical entries to JS, ordered CSS runs, fallback sheets,
+allowed lazy targets, maps and output URLs. Include the lookup data needed by Ruby helpers without
+opening a native library or probing `node_modules`. Validate every internal reference in staging and
+publish the manifest last. A failed build must leave the previous release usable. Missing production
+entries are errors, never a request to compile or a fallback to a source URL. Publish new assets
+before new HTML and retain old assets for the supported lifetime of open pages. A CDN cache miss
+must still have an origin. Deployment retention is separate from compiler caching.
+
+## How to decide whether to ship it
+
+Use the same cases against an empty Rails worker, a warm worker and the published files. Compare
+observable results, not minified text. These are proposed checks, not measured results.
+
+| Case | Failure that rules out the design |
+| --- | --- |
+| Request CSS first, then fetch the JS map on another worker | Either request needs a previous build, an extra process or a warm cache. |
+| Mount a React entry from a Rails path, then a second lazy entry with overlapping CSS | A target is absent, a store runs twice, styles arrive after render, or reversed network timing changes computed styles. |
+| Load two roots in either order, together and alone | Scope depends on the build batch, an authored layer disappears, or a live binding becomes a snapshot. |
+| Edit a colour, rename a class, add a higher priority file, reinstall a gem and remove a lazy target | Any result stays stale, or a colour change reparses unchanged JS. |
+| Publish, remove sources and disable native loading for serving | A public target needs compilation, a map points at the wrong source, or a failed second publication damages the first. |
+
+Compare original Go, Rust and Blood implementations against the existing fork with equal cache
+rules and browser targets. First compare the CSS path, the resolver and a JSX entry through the Ruby
+interface. Measure cold and warm page latency, p95 edit latency, requests, transferred bytes, peak
+and idle memory, threads and full and incremental precompile time. Include the cost of checking
+freshness. Use the [measurement protocol](asset-engine-options.md#fair-measurements). No speedup is
+assumed. A faster tokenizer does not justify a slower page or an unreliable shared library.
+
+The current compiler remains the comparison during development. A new JS parser can run separately
+for comparison, but switch the parser and linker together. Feeding printed JS back through esbuild
+would parse it again. Choose the language after measuring the same work and checking library loading,
+concurrent calls, fork and shutdown on every supported gem platform.
