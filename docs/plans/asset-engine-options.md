@@ -2,6 +2,17 @@
 
 Research note, 28 December 2026. No implementation or new measurements.
 
+## Development requirement
+
+After installing dependencies, start Rails. Nothing else should be needed. Rails must serve every
+asset on demand, even the first request with an empty cache and no build manifest. Run the engine
+inside the Rails process. No separate asset server, watcher process, daemon or compiler subprocess
+is allowed, even if Rails starts it automatically.
+
+Do not compile assets or prebundle dependencies at install time or boot. Build only what a request
+needs. Caches can speed up later requests, but deleting them must never require a setup step.
+Precompilation remains optional for production only.
+
 ## Recommendation
 
 Proscenium should own the dependency graph, CSS behaviour and decisions about what to build for
@@ -236,10 +247,12 @@ mode](../../internal/plugin/bundless.go) still [calls the bundler](../../interna
 and handles some assets inside the build. It is a useful baseline, not the same as skipping linking.
 
 Proposal: in development serve app files as ES modules with resolved URLs. Transform TS and JSX
-on demand. Bundle CommonJS and packages with hundreds of imports once per dependency version,
-peer context and build configuration, as opposed to once per component. Treat editable linked
-packages as source. [Vite's dependency strategy](https://vite.dev/guide/dep-pre-bundling) explains
-both the CommonJS problem and the browser cost of too many requests. Keep a single URL for a shared
+on demand. When a request first needs a CommonJS package or one with hundreds of imports, bundle
+it inside Rails. Reuse the result across components with the same dependency version, peer context
+and build configuration. Treat editable linked packages as source.
+[Vite's dependency strategy](https://vite.dev/guide/dep-pre-bundling) explains the CommonJS problem
+and the browser cost of too many requests. Borrow the grouping, not the startup scan or prebundle.
+Keep a single URL for a shared
 peer, but never merge genuinely different versions ([existing identity problem](../../TODOS.md#one-url-for-an-apps-own-package-that-a-gem-also-peers-on)).
 
 Compare this with [Turbopack's approach](https://nextjs.org/docs/app/api-reference/turbopack#why-turbopack)
@@ -262,7 +275,7 @@ scope and position. In development, give the CSS a stable URL and keep the class
 small JS module. Changing only a colour changes the CSS and its ETag. No JS bytes need change.
 A class rename, changed import or new layer requires checking the affected consumers.
 
-For precompilation, extend the [manifest](../../lib/proscenium/manifest.rb) to associate each entry
+For optional production precompilation, extend the [manifest](../../lib/proscenium/manifest.rb) to associate each entry
 and lazy chunk with its ordered styles, as in [Vite's backend integration](https://vite.dev/guide/backend-integration).
 Let Rails link known styles without waiting for JS. On a cold miss or dynamic import, load any
 missing CSS before revealing the component. Keep the existing [injection behaviour](../../internal/plugin/css.go)
@@ -280,11 +293,10 @@ stylesheet. Ruby and Go calculate the same suffix separately
 ([utils.rb](../../lib/proscenium/utils.rb), [css.go](../../internal/plugin/css.go)). Any new engine must
 do the following.
 
-- Use the served URL for both the digest and the readable suffix on app and gem files. See
-  [the identity cases](../../test/css_module_identities.json) and [suffix cases](../../test/css_module_suffixes.json).
-  The [Ruby importer](../../lib/proscenium/importer.rb) and [Go identity function](../../internal/utils/utils.go)
-  reflect the change to URL naming. The [earlier fork snapshot](https://github.com/joelmoss/esbuild/blob/9b682755/internal/linker/linker.go#L479-L513)
-  predates that change. Benchmark only a matching engine and gem.
+- Use the served URL for both the digest and the readable suffix on app and gem files so that a
+  change of install directory does not rename classes. Test the [Ruby importer](../../lib/proscenium/importer.rb)
+  and the engine against the same app and gem paths and [suffix cases](../../test/css_module_suffixes.json).
+  Keep the naming rule computable without a build manifest.
 - Keep CSS usable without JS. Keep the [JS proxy](../../internal/plugin/css.go) for dynamic lookups.
   Do not remove selectors merely because JS never reads them. Rails can emit them. Leave
   [`composes`](../../README.md#css-modules) out unless Ruby can look up all composed names.
@@ -365,8 +377,8 @@ external and bypass reuse for remote inputs without reliable freshness informati
 Start with one bounded cache per Puma worker after fork. Combine concurrent requests for the same
 work, including code and map, without serializing unrelated entries. When a request validates an
 ETag, return only the status and metadata across the Ruby boundary. A shared disk cache needs
-atomic publication, a size limit and keys that isolate app roots. Consider a separate process only
-if duplicate work or memory across workers outweighs communication and lifecycle costs.
+atomic publication, a size limit and keys that isolate app roots. Each Rails worker must be able
+to handle a cache miss independently.
 
 ## Packaging
 
@@ -403,6 +415,12 @@ Check output before timing it. Different engines won't match byte for byte, so c
 style order, module execution order and browser test results.
 
 ## Decision gates
+
+Reject any design that fails this development check, regardless of speed. Start Rails alone with
+empty caches and no compiled assets. Request a stylesheet directly before visiting any page, then
+load a page that uses a gem, a CSS Module and a lazy JS import. Edit a dependency and add a new
+entry while Rails is running. The next request must serve each change without a restart, a build
+command or another process. Include all work on the first request in the cold timing.
 
 1. **Can we avoid the build?** Require zero compiler calls for a validated unchanged request and
    no stale results after edits, deletions, newly resolvable imports or installs. Compare this first
