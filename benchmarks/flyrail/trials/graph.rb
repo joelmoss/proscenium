@@ -49,7 +49,7 @@ module Flyrail
 
     def discover(path, seen)
       linker = Linker.new { |target| document(target, seen) }
-      source = linker.link(path)
+      source = linker.source(path)
       Entry.new(Versions.input(path, source, linker.definitions), linker.dependencies)
     end
 
@@ -67,6 +67,18 @@ module Flyrail
         @active = []
         @visits = 0
       end
+
+      # Keep the fast path for a module without imports. Otherwise an ordered list of
+      # (owner, CSS) pairs survives until the CSS request, including repeated imports.
+      def source(path)
+        tail = link(path)
+        return tail unless @parts
+
+        append(path, tail)
+        @parts.freeze
+      end
+
+      private
 
       def link(path, name = nil)
         key = name ? "#{path}##{name}" : path
@@ -92,7 +104,14 @@ module Flyrail
         result
       end
 
-      private
+      def append(path, text)
+        return if text.empty?
+
+        @size += text.bytesize
+        raise Error, "expanded CSS limit at #{path}" if @size > 4 << 20
+
+        @parts << [path, text.freeze].freeze
+      end
 
       def render(path, doc, cursor, finish)
         return doc.bytes if doc.records.empty?
@@ -105,7 +124,14 @@ module Flyrail
           output << doc.bytes.byteslice(cursor...record.start)
           case record.kind
           when :import
-            output << link(resolve(path, record.url))
+            @parts ||= []
+            @size ||= 0
+            append(path, output)
+            target = resolve(path, record.url)
+            append(target, link(target))
+            output = String.new(encoding: Encoding::BINARY)
+          when :asset
+            output << asset_url(path, record.url)
           when :call
             target = record.url ? resolve(path, record.url) : path
             output << "@mixin #{link(target, record.name)};"
@@ -115,6 +141,16 @@ module Flyrail
           raise Error, "expanded CSS limit at #{path}" if output.bytesize > 4 << 20
         end
         output << doc.bytes.byteslice(cursor...finish)
+      end
+
+      # Resolve the path only. Query strings and SVG fragments belong to the asset, not the
+      # file system. A URL in a mixin is relative to the definition, not its caller.
+      def asset_url(owner, url)
+        relative, separator, rest = url.partition(/[?#]/)
+        return owner + url if relative.empty?
+
+        resolved = File.absolute_path(relative, File.dirname(owner))
+        resolved.gsub(/[\s"'()]/) { |char| format('%%%02X', char.ord) } + separator + rest
       end
 
       def resolve(importer, url)

@@ -8,8 +8,17 @@ module Flyrail
     # the digest so an edit cannot change what a request for an earlier version compiles.
     def self.input(path, source, definitions)
       digest = Digest::SHA256.new
-      digest << [path.bytesize, source.bytesize, definitions.bytesize].pack('Q>3')
-      digest << path << source << definitions
+      if source.is_a?(Array)
+        # The same bytes in another module produce different scoped selectors.
+        digest << 'parts' << [source.size].pack('Q>')
+        source.each do |owner, text|
+          digest << [owner.bytesize, text.bytesize].pack('Q>2') << owner << text
+        end
+        digest << definitions
+      else
+        digest << [path.bytesize, source.bytesize, definitions.bytesize].pack('Q>3')
+        digest << path << source << definitions
+      end
       [path, source, definitions, digest.digest].freeze
     end
 

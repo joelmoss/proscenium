@@ -3,14 +3,16 @@
 require 'ffi'
 
 module Flyrail
-  # Benchmark only. Lists the imports, mixin calls and root mixin definitions in a stylesheet.
-  # Offsets are in bytes, so slice the source with `byteslice`. Resolving is up to the caller.
+  # Benchmark only. Lists the imports, mixin calls, root mixin definitions and relative asset URLs
+  # in a stylesheet. Offsets are in bytes, so slice the source with `byteslice`. Resolving is up to
+  # the caller. An asset starts and finishes at its URL, inside any quotes. Those in a definition's
+  # body come after the definition.
   class Scanner
     class Error < StandardError; end
     Record = Data.define(:kind, :start, :finish, :name, :url, :body_start, :body_finish)
 
-    KINDS = %i[import call definition].freeze
-    ERRORS = { -2 => 'malformed CSS', -5 => 'unsupported directive' }.freeze
+    KINDS = %i[import call definition asset].freeze
+    ERRORS = { -2 => 'malformed CSS', -5 => 'unsupported directive or URL' }.freeze
     FIELDS = 9
     CAPACITY = 64
 

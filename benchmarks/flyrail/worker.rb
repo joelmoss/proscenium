@@ -40,11 +40,15 @@ module Flyrail
     PagesController::SESSIONS.each_with_index do |session, i|
       root.join("app/roster/#{session}.module.css").write(template.gsub('210', (i * 30).to_s))
     end
+    if ARGV.first == 'identity'
+      require_relative 'trials/identity'
+      Identity::Engine.config.root = root.join('engines/catalog').tap(&:mkpath)
+    end
     Application.config.root = root
     Application.initialize!
     Application.routes.draw do
       get '/:page', to: 'flyrail/pages#index',
-                    constraints: { page: /disclosure|catalog|counter|board|roster/ }
+                    constraints: { page: /disclosure|catalog|counter|board|roster|identity/ }
     end
   end
 
@@ -85,17 +89,15 @@ module Flyrail
   def self.serve(root)
     prepare(root)
     pipe = IO.new(3, 'w')
-    if ARGV.first == 'graph'
+    case ARGV.first
+    when 'graph'
       require_relative 'trials/graph_trial'
       Proscenium::Utils.singleton_class.prepend(Delivery::Scope)
       pipe.puts({ graph: GraphTrial.run(ARGV.fetch(1)) }.to_json)
-      pipe.close
-      return
-    end
-    if ARGV.first == 'native'
+      return pipe.close
+    when 'native'
       pipe.puts({ native: native }.to_json)
-      pipe.close
-      return
+      return pipe.close
     end
     build = publish(root) if Rails.env.production?
     app = Application.instance
@@ -103,6 +105,10 @@ module Flyrail
     when 'trial'
       require_relative 'trials/sheets'
       app = Sheets.new(app, ARGV.fetch(1), PagesController::SESSIONS)
+    when 'identity'
+      PagesController.prepend(Identity::Page)
+      Proscenium::Utils.singleton_class.prepend(Identity::Scope, Delivery::Scope)
+      app = Identity.new(app, ARGV.fetch(1), ARGV.fetch(2) == 'combined', ARGV.fetch(3))
     when 'scale'
       require_relative 'trials/scale'
       PagesController.prepend(Scale::Page)

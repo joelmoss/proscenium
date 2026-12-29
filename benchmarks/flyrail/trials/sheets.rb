@@ -39,10 +39,22 @@ module Flyrail
       entry = @cache[path]
       hit = entry && entry[0] == source && entry[1] == definitions
       unless hit
-        css = @native.value!.compile(source, definitions, suffix(path))
+        css = compile_sheet(path, source, definitions)
         entry = @cache[path] = [source, definitions, css]
       end
       [entry.last, hit]
+    end
+
+    def compile_sheet(path, source, definitions)
+      native = @native.value!
+      return native.compile(source, definitions, suffix(path)) unless source.is_a?(Array)
+
+      output = String.new(encoding: Encoding::BINARY)
+      source.each do |owner, text|
+        scope = owner.end_with?('.module.css') ? suffix(owner) : ''
+        output << native.compile(text, definitions, scope)
+      end
+      output
     end
   end
 end

@@ -926,3 +926,74 @@ name, reach them through both CSS and React, and check that each reference match
 definition. Repeat after reordering imports and moving a dependency across an engine boundary.
 Check relative asset URLs at the same time. A link must keep the meaning it had in the source
 file, even if the browser downloads the CSS as part of another file.
+
+## Module identity across CSS, React and Rails
+
+An imported CSS Module owns its selectors. The entry that happens to include it does not.
+An asset URL belongs to the file that wrote the declaration. In a mixin that can be a
+different file from the one that owns the selector.
+
+The [linker](../../benchmarks/flyrail/trials/graph.rb) now keeps an ordered list of source
+paths and CSS fragments when it encounters an import. The [compiler bridge](../../benchmarks/flyrail/trials/sheets.rb)
+scopes each fragment with its own path before joining the outputs. Plain CSS does not get a
+module suffix. The [version](../../benchmarks/flyrail/trials/versions.rb) includes the ordered
+source paths. Moving a module can change its selectors even when its bytes do not change.
+
+The [scanner](../../benchmarks/flyrail/trials/rust/scan.rs) reports relative `url()` values
+in declarations. The linker resolves the path against the owner before moving the declaration,
+keeping the query string and fragment. It leaves absolute URLs, data URLs and references such
+as `url(#icon)` alone. This is not a general CSS URL parser. The trial excludes escaped relative
+URLs and does not rewrite bare strings in `image-set()`.
+
+### Browser comparison
+
+```sh
+bundle exec ruby bench.rb flyrail --identity --samples 4 --json tmp/flyrail-identity.json
+```
+
+The [temporary fixture](../../benchmarks/flyrail/trials/identity_fixture.rb) has two files
+called `Card.module.css`, each defining `.card`. Both import a shared stylesheet. Each card
+uses its own relative font URL and a relative SVG URL in a mixin in another directory.
+The font comes from the installed Playwright package, not the network. The app contains a
+temporary Rails engine whose directory has the public name `@rubygems/catalog`.
+
+The [Rails worker](../../benchmarks/flyrail/trials/identity.rb) uses `css_module` for two
+server rendered spans. React imports the same modules for two buttons. Explicit CSS imports
+control the cascade. The trial checks that the two CSS entries already cover every module
+registered by Rails and React. Those registrations do not add more links. The JS adapter
+supports the fixture's static default imports. It is not a general JS dependency resolver.
+
+The [browser driver](../../benchmarks/flyrail/trials/identity.mjs) compares two separate
+stylesheets with one combined stylesheet. Each sequence keeps the browser cache and worker
+alive through six states:
+
+1. Import left then right. The two cards have different classes and colors. Each button
+   matches its Rails counterpart.
+2. Reverse the imports. The final global declaration changes, but neither class changes.
+3. Import left, right, left. The repeated left declaration must win. A global deduplication
+   pass would incorrectly leave right last.
+4. Move the right directory into the engine. Only the right class and its asset paths change.
+5. Edit the right module in the engine and the shared radius in the app. Only the right color
+   changes, but the new radius applies to both cards.
+6. Move the directory back and restore the inputs. Both the class names and CSS bytes must
+   match the initial state.
+
+Each CSS request also builds from a fresh graph and compares the compiled bytes. The driver
+downloads each link independently of the browser cache, joins the separate responses in
+document order and compares them with the combined response. It checks the parsed rules,
+computed styles, loaded fonts, decoded images and actual resource URLs. The extra builds,
+file moves and JS bundling make this a correctness comparison, not a compiler speed test.
+
+### Result and limits
+
+All 48 navigations passed in Chromium 161.0.8219.4 with Rails 8.1.4.1. Four runs of each
+delivery mode covered all six states. The separate responses joined with a newline matched
+the combined response byte for byte. Each mode agreed with a fresh build. Two stylesheet
+links became one without changing the cascade, the class names or the four asset URLs.
+
+This establishes that grouping can be a delivery choice for these inputs. It does not
+establish parity with a production build. The same experimental compiler produced both
+outputs. The worker supplies the engine mapping, serves the original asset files and has
+no production fingerprint manifest. The next comparison should publish fingerprinted images
+and fonts, then serve the same page from a fresh worker with no source tree. Change only an
+image or a font and check that the right URLs change all the way back to the HTML.

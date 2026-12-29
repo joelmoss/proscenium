@@ -6,10 +6,10 @@ module Flyrail
   # Benchmark only. The fixtures use explicit, same-directory imports and one default binding
   # per CSS Module. This is not a JavaScript parser or a general CSS concatenator.
   class Delivery < Sheets
-    IMPORT = %r{^import (.+?) from ["']\./([\w.]+)["'];?}
+    IMPORT = %r{^import (.+?) from ["']((?:\./|@rubygems/)[\w./-]+)["'];?}
     LAZY = %r{import\(["']\./([\w.]+)["']\)}
-    SCRIPT = %r{\A/app/(board|roster)/index\.jsx?\z}
-    GROUP = %r{\A/app/(board|roster)/([\w-]+(?:,[\w-]+)+)\.flyrail\.css\z}
+    SCRIPT = %r{\A/app/(board|roster|identity)/index\.jsx?\z}
+    GROUP = %r{\A/app/(board|roster|identity)/([\w-]+(?:,[\w-]+)+)\.flyrail\.css\z}
 
     # This isolated worker uses one public identity for the Ruby helper, JS proxy and CSS.
     # The same URL must return the same class names under another installation directory.
@@ -42,13 +42,17 @@ module Flyrail
       end
     end
 
+    def self.import_path(folder, name)
+      name.start_with?('@rubygems/') ? "/#{name}" : File.absolute_path(name, folder)
+    end
+
     def self.styles(path, visited = Set.new)
       return [] unless visited.add?(path)
       return [path] if path.end_with?('.module.css')
 
       file = Rails.root.join(path.delete_prefix('/'))
       file.read.scan(IMPORT).flat_map do |_, name|
-        styles(File.join(File.dirname(path), name), visited)
+        styles(import_path(File.dirname(path), name), visited)
       end
     end
 
@@ -147,8 +151,9 @@ module Flyrail
         name, file = Regexp.last_match.captures
         next line unless file.end_with?('.module.css')
 
-        path = File.join(folder, file)
-        "import { classes } from './loader.js'; const #{name} = classes(#{suffix(path).to_json});"
+        path = Delivery.import_path(folder, file)
+        "import { classes as #{name}Classes } from './loader.js'; " \
+          "const #{name} = #{name}Classes(#{suffix(path).to_json});"
       end
       return source unless source.match?(LAZY)
 

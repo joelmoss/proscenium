@@ -20,6 +20,7 @@ const { values } = parseArgs({ options: {
   versioned: { type: 'boolean' },
   incremental: { type: 'boolean' },
   graph: { type: 'boolean' },
+  identity: { type: 'boolean' },
   modules: { type: 'string' },
   latency: { type: 'string' },
   mbps: { type: 'string' },
@@ -28,8 +29,9 @@ const { values } = parseArgs({ options: {
 const compareVersions = values.versioned || values.incremental || values.graph
 const scale = values.adaptive || values['page-local'] || compareVersions
 const experiments = [values.trials, values.aggregate, values.adaptive, values['page-local'],
-  values.versioned, values.incremental, values.graph].filter(Boolean)
-assert.ok(experiments.length <= 1 && (!(scale || values.aggregate) || !values.idle), 'Run each experiment separately')
+  values.versioned, values.incremental, values.graph, values.identity].filter(Boolean)
+assert.ok(experiments.length <= 1 && (!(scale || values.aggregate || values.identity) || !values.idle),
+  'Run each experiment separately')
 assert.ok(scale || !(values.modules || values.latency || values.mbps), 'Network and module options require a scale experiment')
 const samples = Number(values.samples)
 assert.ok(Number.isSafeInteger(samples) && samples > 0, '--samples must be a positive integer')
@@ -181,6 +183,10 @@ try {
   if (values.aggregate) {
     const { aggregate } = await import('./trials/aggregate.mjs')
     environment.aggregate = await aggregate(browser, samples, withWorker, navigate, record)
+  }
+  if (values.identity) {
+    const { identity } = await import('./trials/identity.mjs')
+    environment.identity = await identity(browser, samples, withWorker, record)
   }
   if (scale) {
     const { adaptive } = await import('./trials/adaptive.mjs')
