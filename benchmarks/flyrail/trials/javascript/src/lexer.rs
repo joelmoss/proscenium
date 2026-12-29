@@ -4,10 +4,88 @@ use crate::emit::{Plan, Text};
 use oxc_allocator::Allocator;
 use oxc_regular_expression::LiteralParser;
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 pub type Result<T, E = String> = std::result::Result<T, E>;
 
 pub const LINE_ENDS: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
+
+macro_rules! reserved_words {
+    ($($word:literal)*) => {
+        const RESERVED: &[&str] = &[$($word),*];
+
+        // These are legal property names but not bindings in an ES module.
+        pub fn reserved(name: &str) -> bool {
+            matches!(name, $($word)|*)
+        }
+    };
+}
+
+reserved_words! {
+    "arguments" "await" "break" "case" "catch" "class" "const" "continue" "debugger" "default"
+    "delete" "do" "else" "enum" "eval" "export" "extends" "false" "finally" "for" "function" "if"
+    "implements" "import" "in" "instanceof" "interface" "let" "new" "null" "package" "private"
+    "protected" "public" "return" "static" "super" "switch" "this" "throw" "true" "try" "typeof"
+    "var" "void" "while" "with" "yield"
+}
+
+const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+// Escaped and plain spellings share one borrowed name. Prefer a plain spelling from the
+// source; without one, the first escaped spelling can stand for the name. The index costs
+// nothing until the parser compares a name containing an escape.
+pub struct Names<'a> {
+    source: &'a str,
+    escaped: bool,
+    known: HashMap<Cow<'a, str>, &'a str>,
+}
+
+impl<'a> Names<'a> {
+    // Only identifier tokens belong here. The lexer has already validated their escapes.
+    #[inline]
+    pub fn get(&mut self, raw: &'a str) -> &'a str {
+        if self.escaped && raw.contains('\\') {
+            self.intern(raw)
+        } else {
+            raw
+        }
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.known.contains_key(name)
+    }
+
+    pub fn escaped(&self) -> bool {
+        self.escaped
+    }
+
+    #[cold]
+    fn intern(&mut self, raw: &'a str) -> &'a str {
+        if self.known.is_empty() {
+            // The parser and resolver compare names with these, even if the source never
+            // spells them without an escape.
+            let fixed = RESERVED.iter().copied().chain(["constructor", "require"]);
+            let letters = (0..LETTERS.len()).map(|i| &LETTERS[i..=i]);
+            let words = self
+                .source
+                .split(|c: char| !identifier_part(c))
+                .filter(|word| !word.is_empty());
+            self.known.extend(
+                fixed
+                    .chain(letters)
+                    .chain(words)
+                    .map(|word| (Cow::Borrowed(word), word)),
+            );
+        }
+        if let Some(&name) = self.known.get(raw) {
+            return name;
+        }
+        let cooked = cook(raw).expect("validated identifier escapes");
+        let name = *self.known.entry(cooked).or_insert(raw);
+        self.known.insert(Cow::Borrowed(raw), name);
+        name
+    }
+}
 
 pub struct Lexer<'a> {
     pub source: &'a str,
@@ -17,12 +95,14 @@ pub struct Lexer<'a> {
     pub line_break: bool,
     pub rest: &'a str,
     pub size: usize,
+    pub names: Names<'a>,
     pattern_arena: Allocator,
 }
 
+// A token starting with a backslash is always an escaped identifier.
 pub fn identifier(s: &str) -> bool {
     match s.as_bytes().first() {
-        Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$') => true,
+        Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'\\') => true,
         Some(128..) => unicode_id_start::is_id_start_unicode(s.chars().next().unwrap()),
         _ => false,
     }
@@ -32,9 +112,18 @@ fn word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
+fn identifier_part(c: char) -> bool {
+    if c.is_ascii() {
+        word(c as u8)
+    } else {
+        matches!(c, '\u{200c}' | '\u{200d}') || unicode_id_start::is_id_continue_unicode(c)
+    }
+}
+
 // Both lexical goals use IdentifierPart. Only JSX admits a hyphen after the first character.
+// JSX names cannot contain escapes, so stop at a backslash.
 pub fn identifier_len(s: &str, jsx: bool) -> usize {
-    if !identifier(s) {
+    if s.starts_with('\\') || !identifier(s) {
         return 0;
     }
     identifier_end(s, s.chars().next().unwrap().len_utf8(), jsx)
@@ -46,8 +135,7 @@ fn identifier_end(s: &str, mut i: usize, jsx: bool) -> usize {
             i += 1;
         } else if !b.is_ascii() {
             let c = s[i..].chars().next().unwrap();
-            if !matches!(c, '\u{200c}' | '\u{200d}') && !unicode_id_start::is_id_continue_unicode(c)
-            {
+            if !identifier_part(c) {
                 break;
             }
             i += c.len_utf8();
@@ -56,6 +144,30 @@ fn identifier_end(s: &str, mut i: usize, jsx: bool) -> usize {
         }
     }
     i
+}
+
+// Continue from the first backslash. An escape must name a character that is legal there
+// when written directly; it cannot smuggle in punctuation or half of a surrogate pair.
+#[cold]
+fn escaped_identifier_end(s: &str, mut i: usize) -> Result<usize, &'static str> {
+    while s[i..].starts_with('\\') {
+        let mut rest = s[i..]
+            .strip_prefix("\\u")
+            .ok_or("expected Unicode escape")?;
+        let code = escaped_code(&mut rest, true)?;
+        let valid = char::from_u32(code).is_some_and(|c| {
+            if i == 0 {
+                matches!(c, '$' | '_') || unicode_id_start::is_id_start(c)
+            } else {
+                identifier_part(c)
+            }
+        });
+        if !valid {
+            return Err("invalid escaped identifier character");
+        }
+        i = identifier_end(s, s.len() - rest.len(), false);
+    }
+    Ok(i)
 }
 
 // Every run, including the one after a separator, needs a digit of the same radix.
@@ -110,7 +222,7 @@ fn number(source: &str) -> Result<usize, &'static str> {
         }
     }
     // The same boundary applies to BigInts: `1n in obj` cannot lose the first space.
-    if matches!(bytes.get(i), Some(b'0'..=b'9' | b'\\')) || identifier(&source[i..]) {
+    if matches!(bytes.get(i), Some(b'0'..=b'9')) || identifier(&source[i..]) {
         return Err("invalid numeric suffix");
     }
     Ok(i)
@@ -139,6 +251,11 @@ impl<'a> Lexer<'a> {
             token: "",
             rest: source,
             size: source.len(),
+            names: Names {
+                source,
+                escaped: false,
+                known: HashMap::new(),
+            },
             pattern_arena: Allocator::default(),
             line_break: false,
         };
@@ -192,8 +309,13 @@ impl<'a> Lexer<'a> {
             return Ok(old);
         };
         let len = match first {
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 128.. => {
-                let n = identifier_len(s, false);
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'\\' | 128.. => {
+                let mut n = identifier_len(s, false);
+                if bytes.get(n) == Some(&b'\\') {
+                    n = escaped_identifier_end(s, n)
+                        .map_err(|reason| format!("{reason} at byte {}", self.size - s.len()))?;
+                    self.names.escaped = true;
+                }
                 if n == 0 {
                     return Err(format!(
                         "unsupported non-ASCII token at byte {}",
@@ -282,42 +404,29 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    // Compare identifiers by this name, not by the token. The token keeps its spelling so
+    // that an escaped word never matches a keyword and both printers can preserve it.
+    pub fn canonical(&mut self, raw: &'a str) -> &'a str {
+        self.names.get(raw)
+    }
+
+    pub fn binding_name(&mut self) -> Result<&'a str> {
+        if identifier(self.token) {
+            let name = self.names.get(self.token);
+            if !reserved(name) {
+                self.advance()?;
+                return Ok(name);
+            }
+        }
+        Err(self.error("binding identifier"))
+    }
+
     pub fn name(&mut self) -> Result<&'a str> {
         if identifier(self.token) {
             self.advance()
         } else {
             Err(self.error("identifier"))
         }
-    }
-
-    // A property key is not a binding. Keep the spelling for printing, even when
-    // Unicode escapes split the identifier across several ordinary lexer tokens.
-    pub fn escaped_property(&mut self) -> Result<&'a str> {
-        let source = &self.source[self.offset()..];
-        let mut i = if self.token == "\\" {
-            0
-        } else {
-            self.token.len()
-        };
-        while source[i..].starts_with('\\') {
-            let mut rest = source[i..]
-                .strip_prefix("\\u")
-                .ok_or("expected Unicode escape")?;
-            let code = escaped_code(&mut rest, true)?;
-            let c = char::from_u32(code).ok_or("invalid property name")?;
-            let valid = match c {
-                '$' | '_' => true,
-                _ if i == 0 => unicode_id_start::is_id_start(c),
-                '\u{200c}' | '\u{200d}' => true,
-                _ => unicode_id_start::is_id_continue(c),
-            };
-            if !valid {
-                return Err(self.error("identifier character"));
-            }
-            i = identifier_end(source, source.len() - rest.len(), false);
-        }
-        self.extend(&source[i..]);
-        self.advance()
     }
 
     pub fn regexp(&mut self) -> Result<()> {

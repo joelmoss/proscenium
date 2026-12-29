@@ -313,6 +313,10 @@ function* contextualNames() {
     `const o = { if: 1, new: 2, typeof: 3, null: 4, true: 5 }; export default o.if + o.new * o.typeof - o.null / o.true;`,
     `const o = { in: 1, of: 2, instanceof: 3 }; export default ['in' in o, o.in in [0, 1], o.instanceof instanceof Object];`,
     raw`class C { #\u{61} = 1; read() { return this.#a; } } export default new C().read();`,
+    raw`const \u{61} = 'x'; export default \u{61} in { x: 1 };`,
+    raw`const run = (value, key) => { const \u{62}cd = value; return [bcd in key, typeof \u0061, typeof \u{62}]; }; export default run('x', { x: 1 });`,
+    raw`const run = __pr\u006fto__ => ({ __pr\u006fto__ }); export default Object.keys(run(null));`,
+    raw`const run = value => { l\u006fop: for (;;) { for (;;) { value += 1; break loop; } } return value; }; export default run(1);`,
     `const undefined_ = void 0, NaN_ = 0 / 0; export default [undefined_ === undefined, NaN_ !== NaN_, 1 / 0 === Infinity];`,
     `export default ((undefined, NaN, Infinity) => [undefined, NaN, Infinity, void 0 === undefined, 1 / 0 === Infinity])(1, 2, 3);`,
     `const read = (Object) => ({ Object, plain: {} }); export default read('shadow');`,
@@ -1164,7 +1168,7 @@ function* invalidTokens() {
   for (const [kind, list] of Object.entries(tokens)) {
     for (const token of list) yield invalid(`token-${kind}`, `const value = ${token};`)
   }
-  for (const token of ['--> closed', '\n--> closed', '/* a\n */ --> closed', ' #!/bin/node\n1;', 'var \\u{76}ar;', raw`v\u0061r a;`, raw`l\u0065t\na`, raw`({ g\u0065t x() {} });`, raw`export { a \u0061s b }; let a;`]) yield invalid('token-position', token)
+  for (const token of ['--> closed', '\n--> closed', '/* a\n */ --> closed', ' #!/bin/node\n1;', 'var \\u{76}ar;', raw`v\u0061r a;`, raw`l\u0065t\na`, raw`let a, \u0061;`, raw`(a, \u{61}) => 1;`, raw`class C { #a; #\u0061; }`, raw`class C { #constr\u0075ctor; }`, raw`class C { x = () => \u0061rguments; }`, raw`let a; export { a, a as '\x61' };`, raw`let \ud835\udc9c;`, raw`({ g\u0065t x() {} });`, raw`export { a \u0061s b }; let a;`]) yield invalid('token-position', token)
 }
 
 function* invalidGrammar() {

@@ -1,6 +1,6 @@
 // Trial only. Tokens borrow the input. The parser annotates identifier roles, so the printer
 // never has to infer a declaration from the spelling of a word or parse JavaScript again.
-use crate::lexer::LINE_ENDS;
+use crate::lexer::{LINE_ENDS, Names, matches_key};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -226,14 +226,24 @@ impl<'a> Plan<'a> {
 
     // Top-level names, named functions, and all names in an eval-using file stay intact.
     // Use a distinct short name per binding across the module, never capturing a free read.
-    pub fn resolve(&mut self) -> Result<(), String> {
+    pub fn resolve(&mut self, identifiers: &mut Names<'a>) -> Result<(), String> {
+        if identifiers.escaped() {
+            let preserved = std::mem::take(&mut self.preserved);
+            self.preserved = preserved.into_iter().map(|n| identifiers.get(n)).collect();
+        }
         let mut names = HashMap::new();
         let mut taken = [false; 128];
         for t in &self.tokens {
             if let Text::Runtime(h) = t.text {
                 self.used[h as usize] = true;
             }
-            let Text::Source(name) = t.text else { continue };
+            let Text::Source(mut name) = t.text else {
+                continue;
+            };
+            // A plain token can also be a string, which has different escapes.
+            if t.role != Role::Plain {
+                name = identifiers.get(name);
+            }
             if name.len() == 1 {
                 taken[name.as_bytes()[0] as usize] = true;
             }
@@ -248,7 +258,7 @@ impl<'a> Plan<'a> {
             if !self.used[i] {
                 continue;
             }
-            while self.source.contains(name.as_ref()) {
+            while self.source.contains(name.as_ref()) || identifiers.contains(name) {
                 name.to_mut().push('$');
             }
             if !self.direct_eval {
@@ -260,6 +270,7 @@ impl<'a> Plan<'a> {
                 continue;
             }
             let Text::Source(name) = t.text else { continue };
+            let name = identifiers.get(name);
             let mut target = t.scope as usize;
             while t.role == Role::Var && !self.scopes[target].function {
                 target = self.scopes[target].parent;
@@ -307,6 +318,7 @@ impl<'a> Plan<'a> {
                 continue;
             }
             let Text::Source(name) = t.text else { continue };
+            let name = identifiers.get(name);
             let mut scope = t.scope as usize;
             while scope > 0 {
                 if let Some((role, replacement)) = names.get(&(scope, name)) {
@@ -357,7 +369,7 @@ impl<'a> Plan<'a> {
                 "} from \"react/jsx-runtime\";\n"
             });
         }
-        for t in &self.tokens {
+        for (i, t) in self.tokens.iter().enumerate() {
             if let Text::Layout(indent) = t.text {
                 if !compact {
                     if out.ends_with(' ') {
@@ -395,7 +407,14 @@ impl<'a> Plan<'a> {
                     Text::Quoted(_) => b'"',
                     Text::Layout(_) => unreachable!(),
                 };
-                if separate(*out.as_bytes().last().unwrap(), next) {
+                let mut last = *out.as_bytes().last().unwrap();
+                // Only an escaped identifier is longer than its final brace: in
+                // `\u{61} in x` that brace is part of a word.
+                if last == b'}' && matches!(self.tokens[i - 1].text, Text::Source(s) if s.len() > 1)
+                {
+                    last = b'a';
+                }
+                if separate(last, next) {
                     out.push(' ');
                 }
             }
@@ -412,7 +431,7 @@ impl<'a> Plan<'a> {
                     if compact && t.replacement != 0 {
                         if t.flags & SHORTHAND != 0 {
                             // A colon after a plain __proto__ would set the prototype.
-                            if *s == "__proto__" {
+                            if matches_key(s, "__proto__") == Ok(true) {
                                 out.push_str("[\"__proto__\"]:");
                             } else {
                                 out.push_str(s);

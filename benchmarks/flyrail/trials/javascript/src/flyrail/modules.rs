@@ -99,7 +99,8 @@ impl<'a> Module<'a> {
             return Err(format!("duplicate module binding {name} at byte {at}"));
         }
         if decl == Declaration::Exported {
-            self.export(Cow::Borrowed(name), at)?;
+            // An exported string can spell the same name with different escapes.
+            self.export(cook(name)?, at)?;
         }
         Ok(())
     }
@@ -115,11 +116,11 @@ impl<'a> Module<'a> {
 }
 
 fn spelling(token: &str) -> Result<Cow<'_, str>> {
-    if quoted(token) {
-        cook(&token[1..token.len() - 1])
+    cook(if quoted(token) {
+        &token[1..token.len() - 1]
     } else {
-        Ok(Cow::Borrowed(token))
-    }
+        token
+    })
 }
 
 impl<'a> Parser<'a> {
@@ -151,8 +152,13 @@ impl<'a> Parser<'a> {
     }
 
     fn bind_import(&mut self, name: &'a str, at: usize) -> Result<()> {
-        if quoted(name) || reserved(name) {
-            return Err(format!("expected import alias at byte {at}"));
+        let expected = || format!("expected import alias at byte {at}");
+        if quoted(name) {
+            return Err(expected());
+        }
+        let name = self.lex.canonical(name);
+        if reserved(name) {
+            return Err(expected());
         }
         self.module.declare(name, Declaration::Local, false, at)?;
         self.shadowed |= name == "require";
@@ -203,7 +209,12 @@ impl<'a> Parser<'a> {
         while !self.lex.eat("}")? {
             let at = self.lex.offset();
             let name = self.external_name()?;
-            self.module.pending.push((name, at));
+            let local = if quoted(name) {
+                name
+            } else {
+                self.lex.canonical(name)
+            };
+            self.module.pending.push((local, at));
             let public = if self.lex.eat("as")? {
                 spelling(name)?;
                 self.external_name()?

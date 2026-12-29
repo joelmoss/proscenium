@@ -1812,3 +1812,42 @@ modules transformed.
 **Next experiment:** support escaped identifiers in declarations, property names
 and private fields. Three of the nine remaining valid generated JavaScript
 rejections involve escaped names. The other six use `using` or `await using`.
+
+## Escaped identifiers and resource declarations
+
+Flyrail now compares the decoded names of identifiers while retaining the
+source spelling for printing. A parameter named `r\u0065quire` hides calls to
+`require` in its scope. Escaping a reserved word does not make it a legal
+variable name. Property names and private fields follow their own rules.
+
+The parser accepts `using` and `await using` declarations and leaves disposal
+to the runtime. The [generated examples](../../benchmarks/flyrail/trials/javascript/js-cases.mjs)
+check disposal order, async disposal, loop iterations, returns and exceptions.
+The [additional probes](../../benchmarks/flyrail/trials/javascript/differential.mjs#L634)
+also check `using` as an ordinary variable, line breaks, invalid declarations,
+escaped names and dependency shadowing.
+
+Both outputs matched the reference on all 1,941 valid generated JavaScript
+and 2,096 valid generated JSX programs. Flyrail rejected all 1,040 invalid
+JavaScript and 483 invalid JSX programs. The trial now requires those outcomes
+for every generated family. All 1,425 valid Rails modules transformed. The
+48 dependency probes, 90 scope probes and 12 Chromium checks passed.
+
+The 10,387 inputs include eleven new identifier cases. All 15 previously
+rejected TC39 examples with escaped identifiers now parse. The only input V8
+parsed that Flyrail rejected was `func() = 4`. A call result is not a
+[valid assignment target](https://tc39.es/ecma262/#sec-assignment-operators-static-semantics-early-errors).
+The report now records that disagreement alongside the four in the opposite
+direction. No other TC39 acceptance differences remain in this corpus.
+
+Median paired native time increased against `ac87b90978` over 21 rounds with
+three passes per round. Positive numbers mean slower.
+
+| Sample | Discovery | Compact |
+| --- | ---: | ---: |
+| 64 Rails JavaScript files | +7.2% | +5.0% |
+| 64 Rails JSX files | +8.5% | +3.9% |
+
+**Next experiment:** isolate the extra cost of checking ordinary identifiers
+in files without escapes. Keep the complete generated execution checks and
+compare the same Rails files before and after each change.

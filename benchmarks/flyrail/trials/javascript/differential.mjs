@@ -22,6 +22,7 @@ const reviewedModules = new Map([
   ['pass/47094fe8a994b7de.js', 'module operators'],
   ['pass/8c56cf12f007a392.js', 'module operators'],
   ['fail/c060a3014ad24dfd.js', 'Unicode 18 identifier'],
+  ['fail/a8beb1480f385441.js', 'invalid assignment target'],
 ])
 const compatibility = []
 
@@ -167,7 +168,8 @@ async function compare(group, files, executable = false) {
       const readable = accepted ? parses(pair.readable) : null
       const compact = accepted ? parses(pair.compact) : null
       if (basis) {
-        compatibility.push({ path: file.path, basis, standardValid: true, flyrailAccepted: accepted,
+        const standardValid = basis !== 'invalid assignment target'
+        compatibility.push({ path: file.path, basis, standardValid, flyrailAccepted: accepted,
           v8Input: valid, v8Readable: readable, v8Compact: compact })
         // A runtime with older tables cannot read the original identifier in either output.
         if (!accepted || (!valid && basis === 'Unicode 18 identifier')) continue
@@ -495,7 +497,7 @@ async function checkPrototypeSetters(cases) {
 }
 
 function suspensionFamily(name) {
-  return /^suspend\/(await|top-level-await|yield|async-yield|details)$/.test(name)
+  return name.startsWith('suspend/')
 }
 
 async function checkSuspension(cases) {
@@ -629,6 +631,61 @@ async function checkOperatorSpacing() {
   ])
 }
 
+async function checkNamesAndResources(cases) {
+  const raw = String.raw
+  const sources = [
+    raw`function read(\u0061bc) { return [abc, { \u{61}bc }.abc] } export default read(3)`,
+    raw`function read(abc) { const \u0064 = \u0061bc; return d } export default read(4)`,
+    raw`const \u{10400} = 2; export default 𐐀`,
+    `const a\\u200d = 5; export default a\u200d`,
+    raw`class C { #x = 2; read() { return this.#\u0078 } } export default new C().read()`,
+    raw`const o = { \u0069f: 2, g\u0065t: 3 }; export default [o.if, o.get]`,
+    raw`const a = 1, \u0061 = 2`,
+    raw`const \u0069f = 1`,
+    raw`const x = \u0074rue`,
+    raw`const \u0030x = 0`,
+    raw`let x\u002d`,
+    raw`let \u{110000}`,
+    raw`let \uD800`,
+    raw`let \u{}`,
+    'const using = x => x; export default using(3)',
+    'let using = 0; using++; export default using',
+    'using x = null; export default x',
+    'await using x = null; export default x',
+    'for (using x = null; false;) {} export default 1',
+    'const a = []; for (await using x of [null, undefined]) a.push(x); export default a',
+    'using x;',
+    'using {x} = {}',
+    'for (using x in {}) {}',
+    'function f() { await using x = null }',
+    'if (true) using x = null',
+    '{ using x = null; let x }',
+    raw`using \u0061 = null; export default a`,
+    'let using; for (using of [1]) {} export default using',
+    'for await (await using x of [null]) {} export default 2',
+    'let using = [0]; using[0] = 1; export default await using[0]',
+    'let using, x; using\nx = 2; export default x',
+    'switch (1) { case 1: { using x = null; } } export default 1',
+    'switch (1) { case 1: using x = null; }',
+    'for (using x = null of []) {}',
+    'for (using x, y of []) {}',
+    'l: using x = null;',
+    'await\nusing x = null;',
+    'class A { static { await using x = null; } }',
+    'for (using x of []) { var x; }',
+    'export using x = null;',
+  ]
+  const files = sources.map((source, i) => ({ source, path: `bindings-${i}.js` }))
+  await checkValues(files)
+  checkDiscovery(files.concat(cases.filter(({ family }) => family === 'names/identifiers')))
+
+  const source = raw`{ using require = null; require('resource') }
+    function f(r\u0065quire) { require('parameter') }
+    requ\u0069re('visible')`
+  const [result] = run('flyrail', JSON.stringify([{ path: 'dependencies.js', source }]))
+  assert.deepEqual(result.edges, [{ kind: 'require', path: 'visible' }])
+}
+
 async function checkValues(files) {
   const output = run('flyrail', JSON.stringify(files), 0, 'differential')
   for (const [i, { source }] of files.entries()) {
@@ -665,6 +722,7 @@ await checkStrictMode(programs.js)
 await checkPrototypeSetters(programs.js)
 await checkSuspension(programs.js)
 await checkDeclarations(programs.js)
+await checkNamesAndResources(programs.js)
 for (const [name, files] of Object.entries(programs)) comparable[name] = await compare(name, files, true)
 const rows = Object.entries(results).map(([group, { counts }]) => ({ group, ...counts }))
 console.log('Reference verdicts (V8 modules for JS, Oxc and esbuild for JSX)')
@@ -688,20 +746,18 @@ if (destination) await writeFile(destination, JSON.stringify({ environment, resu
 assert.equal(compatibility.length, reviewedModules.size)
 for (const row of compatibility) assert.equal(row.flyrailAccepted, row.standardValid, row.path)
 
-// Reject every invalid generated module. Some valid JS families still contain
-// unsupported syntax, so require execution only where the parser covers them.
-const covered = /^(class|destructuring|chain|module|slash|literal|print|control|throws|object|scope)\//
+// Require every valid generated module to run, and every invalid one to fail.
 for (const group of ['js', 'jsx']) {
   for (const [name, family] of Object.entries(results[group].families)) {
     assert.equal(family.acceptedInvalid, 0, name)
-    if (group === 'jsx' || suspensionFamily(name) || covered.test(name)) {
-      assert.equal(family.executed, family.valid, name)
-    }
+    assert.equal(family.executed, family.valid, name)
   }
 }
+for (const { kind, path } of results.tc39.issues) {
+  if (kind === 'rejected' || kind === 'acceptedInvalid') assert.ok(reviewedModules.has(path), path)
+}
 
-// This is a coverage experiment, not yet a parser acceptance gate. But a successful transform
-// must produce executable code with the same observations, or the run fails with the report.
+// A successful transform must produce executable code with the same observations.
 for (const row of rows) {
   for (const key of ['badReadable', 'badCompact', 'readableMismatch', 'compactMismatch', 'modesDiffer']) {
     assert.equal(row[key], 0, `${row.group}: ${row[key]} ${key}`)

@@ -5,7 +5,7 @@ mod jsx;
 mod members;
 mod modules;
 mod targets;
-use crate::lexer::{Lexer, Result, cook, identifier};
+use crate::lexer::{Lexer, Result, cook, identifier, reserved};
 use members::{Context, Kind, Owner, PrivateScope};
 use modules::{Blocks, Declaration, Module};
 use targets::{Shape, Shape::*};
@@ -29,8 +29,9 @@ impl<'a> Batch<'a> {
         emit: impl FnOnce(&Plan<'a>) -> T,
     ) -> Result<T> {
         let tokens = std::mem::take(&mut self.tokens);
-        let mut plan = program(source, jsx, Some(tokens))?.lex.plan.unwrap();
-        plan.resolve()?;
+        let mut lex = program(source, jsx, Some(tokens))?.lex;
+        let mut plan = lex.plan.take().unwrap();
+        plan.resolve(&mut lex.names)?;
         let output = emit(&plan);
         self.tokens = plan.into_buffer();
         Ok(output)
@@ -81,61 +82,6 @@ struct Parser<'a> {
 
 fn quoted(token: &str) -> bool {
     token.starts_with(['\'', '"'])
-}
-
-// These are legal property names but not bindings in an ES module.
-fn reserved(name: &str) -> bool {
-    matches!(
-        name,
-        "arguments"
-            | "await"
-            | "break"
-            | "case"
-            | "catch"
-            | "class"
-            | "const"
-            | "continue"
-            | "debugger"
-            | "default"
-            | "delete"
-            | "do"
-            | "else"
-            | "enum"
-            | "eval"
-            | "export"
-            | "extends"
-            | "false"
-            | "finally"
-            | "for"
-            | "function"
-            | "if"
-            | "implements"
-            | "import"
-            | "in"
-            | "instanceof"
-            | "interface"
-            | "let"
-            | "new"
-            | "null"
-            | "package"
-            | "private"
-            | "protected"
-            | "public"
-            | "return"
-            | "static"
-            | "super"
-            | "switch"
-            | "this"
-            | "throw"
-            | "true"
-            | "try"
-            | "typeof"
-            | "var"
-            | "void"
-            | "while"
-            | "with"
-            | "yield"
-    )
 }
 
 impl<'a> Parser<'a> {
@@ -240,6 +186,7 @@ impl<'a> Parser<'a> {
     fn single_statement(&mut self) -> Result<()> {
         if matches!(self.lex.token, "class" | "let" | "const" | "function")
             || (self.lex.token == "async" && self.async_declaration()?)
+            || self.using_declaration(false)?
         {
             return Err(self.lex.error("statement, not declaration"));
         }
@@ -256,6 +203,32 @@ impl<'a> Parser<'a> {
     fn async_declaration(&self) -> Result<bool> {
         let next = Lexer::new(self.lex.rest)?;
         Ok(!next.line_break && next.token == "function")
+    }
+
+    // Both words are also ordinary expressions. Only a binding name on the same line makes
+    // this a declaration; `using [x]` is always a property access.
+    fn using_declaration(&self, in_loop: bool) -> Result<bool> {
+        let asynchronous = self.lex.token == "await";
+        if !asynchronous && self.lex.token != "using" {
+            return Ok(false);
+        }
+        let mut next = Lexer::new(self.lex.rest)?;
+        if asynchronous {
+            if next.line_break || next.token != "using" {
+                return Ok(false);
+            }
+            next.advance()?;
+        }
+        if next.line_break || !identifier(next.token) || matches!(next.token, "in" | "instanceof") {
+            return Ok(false);
+        }
+        // `for (using of xs)` assigns to a variable called using, but
+        // `for (using of = x;;)` declares one called of.
+        if in_loop && !asynchronous && next.token == "of" {
+            next.advance()?;
+            return Ok(next.token == "=");
+        }
+        Ok(true)
     }
 
     fn condition(&mut self) -> Result<()> {
@@ -305,6 +278,9 @@ impl<'a> Parser<'a> {
                 return self.function(decl, true);
             }
             "const" | "let" | "var" => self.declarations(false, decl)?,
+            "using" | "await" if self.using_declaration(false)? => {
+                self.declarations(false, decl)?;
+            }
             "if" | "while" => {
                 let branch = self.lex.advance()? == "if";
                 self.condition()?;
@@ -328,7 +304,7 @@ impl<'a> Parser<'a> {
             label if identifier(label) && self.lex.rest.trim_start().starts_with(':') => {
                 let start = self.targets.len();
                 while identifier(self.lex.token) && self.lex.rest.trim_start().starts_with(':') {
-                    let label = self.lex.token;
+                    let label = self.lex.canonical(self.lex.token);
                     if reserved(label) && !matches!(label, "eval" | "arguments") {
                         return Err(self.lex.error("label identifier"));
                     }
@@ -358,7 +334,11 @@ impl<'a> Parser<'a> {
                 return self.block_scope(|p| {
                     // Only the outer expression excludes `in`. Parentheses, computed keys
                     // and defaults nested inside a pattern still allow the operator.
-                    let head = if matches!(p.lex.token, "let" | "var" | "const") {
+                    // Only the unescaped spelling is forbidden before `of`.
+                    let bare_async = p.lex.token == "async";
+                    let head = if matches!(p.lex.token, "let" | "var" | "const")
+                        || p.using_declaration(true)?
+                    {
                         p.declarations(true, Declaration::Nested)?;
                         None
                     } else if p.lex.token == ";" {
@@ -370,7 +350,7 @@ impl<'a> Parser<'a> {
                     if of || (!asynchronous && p.lex.token == "in") {
                         if let Some(target) = head
                             && (!target.assignable()
-                                || (of && !asynchronous && target == Name("async")))
+                                || (of && !asynchronous && bare_async && target == Name("async")))
                         {
                             return Err(p.lex.error("loop assignment target"));
                         }
@@ -414,6 +394,10 @@ impl<'a> Parser<'a> {
                         }
                         p.lex.expect(":")?;
                         while !matches!(p.lex.token, "case" | "default" | "}") {
+                            // A clause has no scope of its own to dispose the resource.
+                            if p.using_declaration(false)? {
+                                return Err(p.lex.error("block around using declaration"));
+                            }
                             p.statement(false)?;
                         }
                     }
@@ -462,7 +446,12 @@ impl<'a> Parser<'a> {
                     return Err(self.lex.error("throw argument"));
                 }
                 if matches!(keyword, "break" | "continue") {
-                    let label = if argument { self.lex.name()? } else { "" };
+                    let label = if argument {
+                        let raw = self.lex.name()?;
+                        self.lex.canonical(raw)
+                    } else {
+                        ""
+                    };
                     if !self.targets[self.target_base..]
                         .iter()
                         .rev()
@@ -484,7 +473,14 @@ impl<'a> Parser<'a> {
     }
 
     fn declarations(&mut self, in_loop: bool, mut decl: Declaration) -> Result<()> {
+        if self.lex.token == "await" {
+            if !self.context.asynchronous() {
+                return Err(self.lex.error("async context"));
+            }
+            self.lex.advance()?;
+        }
         let keyword = self.lex.advance()?;
+        let using = keyword == "using";
         let role = if keyword == "var" {
             Role::Var
         } else {
@@ -501,6 +497,9 @@ impl<'a> Parser<'a> {
         let mut first = true;
         loop {
             let pattern = matches!(self.lex.token, "[" | "{");
+            if using && pattern {
+                return Err(self.lex.error("resource name"));
+            }
             let binds = self.binding(role, decl)?;
             if keyword == "var" {
                 self.var_require |= binds;
@@ -512,12 +511,15 @@ impl<'a> Parser<'a> {
                 self.value(1, !in_loop)?;
             }
             if in_loop && matches!(self.lex.token, "of" | "in") {
+                if using && self.lex.token == "in" {
+                    return Err(self.lex.error("of"));
+                }
                 if initialized || !first {
                     return Err(self.lex.error("single uninitialized loop binding"));
                 }
                 return Ok(());
             }
-            if !initialized && (pattern || keyword == "const") {
+            if !initialized && (pattern || using || keyword == "const") {
                 return Err(self.lex.error("initializer"));
             }
             if !self.lex.eat(",")? {
@@ -529,12 +531,9 @@ impl<'a> Parser<'a> {
 
     fn function(&mut self, decl: Declaration, asynchronous: bool) -> Result<()> {
         let kind = Kind::method(asynchronous, self.lex.eat("*")?);
-        if reserved(self.lex.token) {
-            return Err(self.lex.error("function name"));
-        }
         if decl == Declaration::Expression && identifier(self.lex.token) {
             return self.scope(false, false, |p| {
-                let binds = p.lex.name()? == "require";
+                let binds = p.lex.binding_name()? == "require";
                 if let Some(plan) = &mut p.lex.plan {
                     plan.role(Role::Fixed);
                 }
@@ -547,7 +546,7 @@ impl<'a> Parser<'a> {
             return self.callable(Owner::Function, kind, false);
         }
         let at = self.lex.offset();
-        let name = self.lex.name()?;
+        let name = self.lex.binding_name()?;
         self.declare(name, decl, Role::Fixed, at)?;
         if let Some(plan) = &mut self.lex.plan {
             plan.role(Role::Fixed);
@@ -592,6 +591,22 @@ impl<'a> Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    // Unlike a binding, a read may name eval or arguments. A class initializer has no
+    // arguments object, including inside its arrow functions.
+    fn reference(&mut self, raw: &'a str) -> Result<&'a str> {
+        let name = self.lex.canonical(raw);
+        let allowed = match name {
+            "arguments" => self.context.owner != Owner::Initializer,
+            "eval" => true,
+            _ => !reserved(name),
+        };
+        if allowed {
+            Ok(name)
+        } else {
+            Err(self.lex.error("identifier reference"))
+        }
+    }
+
     fn expression(&mut self, min: u8) -> Result<Shape<'a>> {
         self.value(min, true)
     }
@@ -654,8 +669,8 @@ impl<'a> Parser<'a> {
                     && !matches!(self.lex.token, "in" | "instanceof")
                     && (self.lex.token != "of" || self.lex.rest.trim_start().starts_with("=>"))
                 {
-                    let name = self.lex.name()?;
-                    if reserved(name) || self.lex.token != "=>" {
+                    let name = self.lex.binding_name()?;
+                    if self.lex.token != "=>" {
                         return Err(self.lex.error("async arrow parameter"));
                     }
                     shape = Parameters {
@@ -710,9 +725,6 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            "arguments" if self.context.owner == Owner::Initializer => {
-                return Err(self.lex.error("class initializer expression"));
-            }
             "await" if !self.context.asynchronous() => return Err(self.lex.error("async context")),
             "!" | "~" | "+" | "-" | "++" | "--" | "typeof" | "void" | "delete" | "await" => {
                 if min == 16 {
@@ -762,24 +774,21 @@ impl<'a> Parser<'a> {
             "this" | "true" | "false" | "null" => {
                 self.lex.advance()?;
             }
-            s if reserved(s) && !matches!(s, "eval" | "arguments") => {
-                return Err(self.lex.error("expression"));
-            }
             s if quoted(s) => {
                 shape = Literal(&s[1..s.len() - 1]);
                 self.lex.advance()?;
             }
-            s if identifier(s)
-                || s.starts_with(|c: char| c.is_ascii_digit())
+            s if identifier(s) => {
+                shape = Name(self.reference(s)?);
+                self.lex.advance()?;
+                if let Some(plan) = &mut self.lex.plan {
+                    plan.role(Role::Reference);
+                }
+            }
+            s if s.starts_with(|c: char| c.is_ascii_digit())
                 || s.starts_with('.') && s.len() > 1 && s != "..." =>
             {
                 self.lex.advance()?;
-                if identifier(s) {
-                    shape = Name(s);
-                    if let Some(plan) = &mut self.lex.plan {
-                        plan.role(Role::Reference);
-                    }
-                }
             }
             _ => return Err(self.lex.error("expression")),
         }

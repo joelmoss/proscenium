@@ -111,7 +111,8 @@ impl<'a> Parser<'a> {
         if !self.lex.gap.is_empty() {
             return Err(self.lex.error("adjacent private name"));
         }
-        self.lex.name()
+        let name = self.lex.name()?;
+        Ok(self.lex.canonical(name))
     }
 
     pub(super) fn private_use(&mut self) -> Result<()> {
@@ -133,13 +134,11 @@ impl<'a> Parser<'a> {
         if !named && declaration && decl != Declaration::Default {
             return Err(self.lex.error("class name"));
         }
-        if named && super::reserved(self.lex.token) {
-            return Err(self.lex.error("class name"));
-        }
-        let binds = self.lex.token == "require";
+        let mut binds = false;
         if declaration && named {
             let at = self.lex.offset();
-            let name = self.lex.name()?;
+            let name = self.lex.binding_name()?;
+            binds = name == "require";
             self.declare(name, decl, Role::Class, at)?;
             if let Some(plan) = &mut self.lex.plan {
                 plan.role(Role::Class);
@@ -148,7 +147,7 @@ impl<'a> Parser<'a> {
         }
         self.scope(false, binds, |p| {
             if !declaration && named {
-                p.lex.name()?;
+                p.shadowed = p.lex.binding_name()? == "require";
                 if let Some(plan) = &mut p.lex.plan {
                     plan.role(Role::Class);
                 }
@@ -198,7 +197,7 @@ impl<'a> Parser<'a> {
 
     fn class_element(&mut self, derived: bool, constructor: &mut bool) -> Result<()> {
         let mut is_static = false;
-        let member = if !self.lex.rest.starts_with('\\') && self.lex.eat("static")? {
+        let member = if self.lex.eat("static")? {
             if self.lex.token == "{" {
                 let previous = self.context;
                 self.context = Context::INITIALIZER;
@@ -261,7 +260,7 @@ impl<'a> Parser<'a> {
         let token = self.lex.token;
         identifier(token)
             || quoted(token)
-            || matches!(token, "[" | "#" | "\\")
+            || matches!(token, "[" | "#")
             || token.starts_with(|c: char| c.is_ascii_digit())
             || (token.starts_with('.') && token.len() > 1 && token != "...")
     }
@@ -269,7 +268,7 @@ impl<'a> Parser<'a> {
     // Contextual modifiers are ordinary property names when followed by `(`, `=` or `:`.
     fn member(&mut self, class: bool) -> Result<Member<'a>> {
         let mut kind = Kind::Plain;
-        if matches!(self.lex.token, "get" | "set" | "async") && !self.lex.rest.starts_with('\\') {
+        if matches!(self.lex.token, "get" | "set" | "async") {
             let first = self.lex.advance()?;
             if first == "async" && self.lex.line_break
                 || !(self.key_start() || first == "async" && self.lex.token == "*")
@@ -305,14 +304,6 @@ impl<'a> Parser<'a> {
             }
             self.lex.expect("]")?;
             ""
-        } else if self.lex.token == "\\"
-            || (self.lex.rest.starts_with('\\') && identifier(self.lex.token))
-        {
-            let name = self.lex.escaped_property()?;
-            if !class && !matches!(self.lex.token, ":" | "(") {
-                return Err(self.lex.error("explicit property name"));
-            }
-            name
         } else {
             self.lex.advance()?
         };
@@ -382,8 +373,13 @@ impl<'a> Parser<'a> {
         decl: Declaration,
         at: usize,
     ) -> Result<bool> {
-        if !identifier(name) || reserved(name) {
-            return Err(format!("expected binding identifier at byte {at}"));
+        let expected = || format!("expected binding identifier at byte {at}");
+        if !identifier(name) {
+            return Err(expected());
+        }
+        let name = self.lex.canonical(name);
+        if reserved(name) {
+            return Err(expected());
         }
         self.declare(name, decl, role, at)?;
         if let Some(plan) = &mut self.lex.plan {
@@ -406,9 +402,10 @@ impl<'a> Parser<'a> {
             }
             return Ok(item);
         }
-        if !identifier(name) || (reserved(name) && !matches!(name, "arguments" | "eval")) {
+        if !identifier(name) {
             return Err(self.lex.error("property value"));
         }
+        let name = self.reference(name)?;
         if let Some(plan) = &mut self.lex.plan {
             plan.shorthand();
         }
