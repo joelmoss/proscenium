@@ -13,6 +13,7 @@ import { assetMeasurements } from './assets.mjs'
 const { values } = parseArgs({ options: {
   samples: { type: 'string', default: '5' },
   idle: { type: 'boolean' },
+  trials: { type: 'boolean' },
   json: { type: 'string' },
 } })
 const samples = Number(values.samples)
@@ -30,8 +31,8 @@ const environment = {
 }
 
 // Use a separate pipe for startup details so that server logs cannot corrupt the results.
-async function withWorker(mode, measure) {
-  const worker = spawn(process.env.RUBY, [join(import.meta.dirname, 'worker.rb'), mode], {
+async function withWorker(mode, measure, ...args) {
+  const worker = spawn(process.env.RUBY, [join(import.meta.dirname, 'worker.rb'), mode, ...args], {
     env: { ...process.env, RAILS_ENV: mode === 'production' ? 'production' : 'development' },
     stdio: ['pipe', 'inherit', 'inherit', 'pipe'],
   })
@@ -102,19 +103,45 @@ function record(label, result) {
   (timings[label] ??= []).push(result)
 }
 
+function median(sorted) {
+  const middle = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+}
+
 function report() {
   console.log(environment)
   const rows = {}
+  const native = {}
+  const processes = {}
   for (const [name, results] of Object.entries(timings)) {
-    const times = results.map(r => r.ready ?? r.ms).sort((a, b) => a - b)
-    const middle = Math.floor(times.length / 2)
-    const median = times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2
+    const ordered = read => results.map(read).sort((a, b) => a - b)
+    if (results[0].after) {
+      processes[name] = {
+        'load + first sheet ms': (median(ordered(r => r.first.ns)) / 1e6).toFixed(3),
+        'load RSS KiB': median(ordered(r => r.loaded.rss_kib - r.before.rss_kib)),
+        'batch RSS KiB': median(ordered(r => r.after.rss_kib - r.before.rss_kib)),
+        'extra threads': median(ordered(r => r.after.threads - r.before.threads)),
+      }
+      continue
+    }
+    if (results[0].ns != null) {
+      const ns = ordered(r => r.ns)
+      native[name] = { bytes: results[0].bytes, 'median ns': median(ns).toFixed(0),
+        'p95 ns': ns[Math.ceil(ns.length * 0.95) - 1].toFixed(0),
+        'Ruby objects': median(ordered(r => r.ruby_objects)).toFixed(2) }
+      continue
+    }
+    const times = ordered(r => r.ready ?? r.ms)
     rows[name] = {
-      n: times.length, 'median ms': median.toFixed(2),
+      n: times.length, 'median ms': median(times).toFixed(2),
       'p95 ms': times[Math.ceil(times.length * 0.95) - 1].toFixed(2),
       'min ms': times[0].toFixed(2), 'max ms': times.at(-1).toFixed(2),
       'requests (first)': results[0].requests ?? '', 'bytes (first)': results[0].bytes ?? '',
     }
+  }
+  if (values.trials) {
+    console.table(native)
+    console.table(processes)
   }
   console.table(rows)
 }
@@ -123,7 +150,11 @@ const browser = await chromium.launch()
 environment.chromium = browser.version()
 let memory
 try {
-  for (let i = 0; i < samples; i++) {
+  if (values.trials) {
+    const { trials } = await import('./trials/run.mjs')
+    environment.trials = await trials(browser, samples, withWorker, navigate, record)
+  }
+  for (let i = 0; !values.trials && i < samples; i++) {
     console.log(`Sample ${i + 1}/${samples}`)
     for (const name of i % 2 ? pages.toReversed() : pages) {
       await withWorker('development', async ({ origin, root }) => {

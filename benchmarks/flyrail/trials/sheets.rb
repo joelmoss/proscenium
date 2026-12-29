@@ -1,0 +1,40 @@
+# frozen_string_literal: true
+
+require_relative 'native'
+
+module Flyrail
+  # Only the roster's known CSS roots participate. Its dependency graph is fixed: one gem
+  # definition for the shared session style, and one app definition for all twelve controls.
+  # Proscenium still builds the JavaScript, including its import of session.module.css.
+  class Sheets
+    def initialize(app, library, sessions)
+      @app = app
+      @native = Concurrent::Delay.new { Native.new(library) }
+      shared = Rails.root.join('app/shared.css')
+      gem = Pathname(Proscenium::BundledGems.paths.fetch('gem1')).join('lib/colors.mixin.css')
+      @sheets = sessions.to_h { |name| ["/app/roster/#{name}.module.css", shared] }
+      @sheets['/app/roster/session.module.css'] = gem
+      @cache = Concurrent::Map.new
+    end
+
+    def call(env)
+      path = env['PATH_INFO']
+      dependency = @sheets[path] or return @app.call(env)
+      file = path.delete_prefix('/')
+      absolute = Rails.root.join(file)
+      source = absolute.binread
+      definitions = dependency.binread
+      # Content validation counts in every request. No timestamps, invalidation hints or watcher.
+      entry = @cache[path]
+      hit = entry && entry[0] == source && entry[1] == definitions
+      unless hit
+        suffix = "_#{Proscenium::Utils.css_module_digest(absolute)}_" \
+                 "#{Proscenium::Utils.css_module_suffix(file)}"
+        css = @native.value!.compile(source, definitions, suffix)
+        entry = @cache[path] = [source, definitions, css]
+      end
+      status = hit ? 'hit' : 'miss'
+      [200, { 'content-type' => 'text/css', 'x-flyrail-cache' => status }, [entry.last]]
+    end
+  end
+end

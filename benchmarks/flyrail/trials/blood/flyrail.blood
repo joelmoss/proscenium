@@ -1,0 +1,312 @@
+/// Benchmark experiment only, not shipping code: scopes class names and expands mixins in a small
+/// subset of CSS. The source is copied in the longest runs possible, broken only where an edit falls,
+/// and nothing is allocated on the heap.
+namespace flyrail_blood
+
+const MALFORMED: i64 = -2
+const MAX_CALLS: u64 = 32
+
+/// Why a stylesheet was refused, as the negative number the C caller sees.
+@derive(Copy)
+priv struct Refusal {
+    code: i64
+}
+
+/// Where a mixin's body starts and ends in the definitions.
+@derive(Copy)
+priv struct Body {
+    from: u64
+    to: u64
+}
+
+@export("flyrail_compile")
+pub fn flyrail_compile(source: [u8], definitions: [u8], suffix: [u8], mut output: [u8]) -> i64 {
+    let written: u64 = 0
+    let open: [u64; 32] = [0; 32]
+    let expansions: u64 = 0
+    try {
+        transform(source, definitions, suffix, mut output, mut written, mut open, 0, mut expansions)?
+        written.to_i64()
+    } catch {
+        Refusal { code } => code
+    }
+}
+
+/// Writes `css` to `out`, edited. `open[..calls]` holds the start of each mixin body being expanded.
+priv fn transform(
+    css: [u8],
+    definitions: [u8],
+    suffix: [u8],
+    mut out: [u8],
+    mut written: u64,
+    mut open: [u64],
+    calls: u64,
+    mut expansions: u64,
+) fails { Refusal } {
+    let kept: u64 = 0
+    let depth: u64 = 0
+    let at = skip_space(css, 0)?
+    while at < css.len() {
+        let end = statement_end(css, at)?
+        let stop: u8 = if end < css.len() { css[end] } else { 0 }
+        if css[at] == '@' {
+            if has_keyword(css, at, b"@mixin") {
+                if stop != ';' { fail Refusal { code: MALFORMED } }
+                let body = find_body(definitions, call_name(css, at + 6, end)?)?
+                expansions += 1
+                if calls == MAX_CALLS || expansions > 4096 { fail Refusal { code: -4 } }
+                for i in 0..calls {
+                    if open[i] == body.from { fail Refusal { code: -4 } }
+                }
+                open[calls] = body.from
+                put(css[kept..at], mut out, mut written)?
+                transform(definitions[body.from..body.to], definitions, suffix, mut out, mut written,
+                          mut open, calls + 1, mut expansions)?
+                kept = end + 1
+            }
+        } else if stop == '{' && suffix.len() > 0 {
+            scope_selector(css, at, end, suffix, mut out, mut written, mut kept)?
+        }
+        if stop == '{' {
+            depth += 1
+        } else if stop == '}' {
+            if depth == 0 { fail Refusal { code: MALFORMED } }
+            depth -= 1
+        }
+        at = if end < css.len() { skip_space(css, end + 1)? } else { end }
+    }
+    if depth != 0 { fail Refusal { code: MALFORMED } }
+    put(css[kept..css.len()], mut out, mut written)?
+}
+
+/// Adds the suffix to each class in `css[from..to]` and unwraps `:global(...)`.
+priv fn scope_selector(
+    css: [u8],
+    from: u64,
+    to: u64,
+    suffix: [u8],
+    mut out: [u8],
+    mut written: u64,
+    mut kept: u64,
+) fails { Refusal } {
+    let at = from
+    while at < to {
+        let c = css[at]
+        if c == '.' && starts_name(css, at + 1) {
+            at = name_end(css, at + 1)
+            put(css[kept..at], mut out, mut written)?
+            put(suffix, mut out, mut written)?
+            kept = at
+        } else if c == ':' {
+            let end = name_end(css, at + 1)
+            if end < to && css[end] == '(' {
+                let name = css[at + 1..end]
+                if name.eq(b"global") {
+                    let close = group_end(css, end, '(', ')')?
+                    put(css[kept..at], mut out, mut written)?
+                    put(css[end + 1..close - 1], mut out, mut written)?
+                    kept = close
+                    at = close
+                } else if name.eq(b"is") || name.eq(b"not") || name.eq(b"where") || name.eq(b"has") {
+                    at = end + 1
+                } else {
+                    at = group_end(css, end, '(', ')')?
+                }
+            } else {
+                at = end
+            }
+        } else if c == '[' {
+            at = group_end(css, at, '[', ']')?
+        } else {
+            at = token_end(css, at)?
+        }
+    }
+}
+
+/// The name in ` NAME` or ` NAME from ...`, the part of a call after `@mixin`.
+priv fn call_name(css: [u8], from: u64, to: u64) -> [u8] from { css } fails { Refusal } {
+    let start = skip_space(css, from)?
+    let end = name_end(css, start)
+    if end == start || (end < to && !is_space(css[end])) { fail Refusal { code: MALFORMED } }
+    css[start..end]
+}
+
+/// The last definition of `name` wins, so this always reads to the end.
+priv fn find_body(definitions: [u8], name: [u8]) -> Body fails { Refusal } {
+    let found: Option<Body> = .None
+    let at = skip_space(definitions, 0)?
+    while at < definitions.len() {
+        let end = statement_end(definitions, at)?
+        if end == definitions.len() { break }
+        if definitions[end] == '}' { fail Refusal { code: MALFORMED } }
+        let next = end + 1
+        if definitions[end] == '{' {
+            next = group_end(definitions, end, '{', '}')?
+            if has_keyword(definitions, at, b"@define-mixin") {
+                let start = skip_space(definitions, at + 13)?
+                let stop = name_end(definitions, start)
+                if definitions[start..stop].eq(name) && skip_space(definitions, stop)? == end {
+                    found = .Some(Body { from: end + 1, to: next - 1 })
+                }
+            }
+        }
+        at = skip_space(definitions, next)?
+    }
+    let .Some(body) = found else { fail Refusal { code: -3 } }
+    body
+}
+
+/// The `{`, `}` or `;` that ends the statement at `from`, or the end of the text. A custom property
+/// may hold braces in its value.
+priv fn statement_end(css: [u8], from: u64) -> u64 fails { Refusal } {
+    let custom = from + 1 < css.len() && css[from] == '-' && css[from + 1] == '-'
+    let at = from
+    while at < css.len() {
+        let c = css[at]
+        if c == ';' || c == '}' || (c == '{' && !custom) { return at }
+        if c == ')' || c == ']' { fail Refusal { code: MALFORMED } }
+        let next = token_end(css, at)?
+        if next == at + 1 {
+            if c == '(' {
+                next = group_end(css, at, '(', ')')?
+            } else if c == '[' {
+                next = group_end(css, at, '[', ']')?
+            } else if c == '{' {
+                next = group_end(css, at, '{', '}')?
+            }
+        }
+        at = next
+    }
+    at
+}
+
+/// Just past the `close` that matches the `open` at `from`.
+priv fn group_end(css: [u8], from: u64, open: u8, close: u8) -> u64 fails { Refusal } {
+    let nested: u64 = 1
+    let at = from + 1
+    while at < css.len() {
+        let c = css[at]
+        let next = token_end(css, at)?
+        if c == close {
+            nested -= 1
+            if nested == 0 { return next }
+        } else if c == open && next == at + 1 {
+            nested += 1
+        }
+        at = next
+    }
+    fail Refusal { code: MALFORMED }
+}
+
+/// Just past a whole string, comment, escape or unquoted `url(...)`, or past any other single byte.
+@inline
+priv fn token_end(css: [u8], at: u64) -> u64 fails { Refusal } {
+    match css[at] {
+        '"' | '\'' => string_end(css, at)?,
+        '/' => if at + 1 < css.len() && css[at + 1] == '*' { comment_end(css, at)? } else { at + 1 },
+        '(' => if opens_raw_url(css, at) { raw_url_end(css, at)? } else { at + 1 },
+        '\\' => {
+            if at + 1 == css.len() { fail Refusal { code: MALFORMED } }
+            at + 2
+        }
+        _ => at + 1
+    }
+}
+
+priv fn string_end(css: [u8], from: u64) -> u64 fails { Refusal } {
+    let at = from + 1
+    while at < css.len() {
+        let c = css[at]
+        if c == css[from] { return at + 1 }
+        if c == '\n' { fail Refusal { code: MALFORMED } }
+        at += if c == '\\' { 2 } else { 1 }
+    }
+    fail Refusal { code: MALFORMED }
+}
+
+priv fn comment_end(css: [u8], from: u64) -> u64 fails { Refusal } {
+    let at = from + 2
+    while at + 1 < css.len() {
+        if css[at] == '*' && css[at + 1] == '/' { return at + 2 }
+        at += 1
+    }
+    fail Refusal { code: MALFORMED }
+}
+
+/// Whether the `(` at `at` belongs to a `url(` whose address isn't quoted.
+priv fn opens_raw_url(css: [u8], at: u64) -> bool {
+    if at < 3 || (css[at - 3] | 32) != 'u' || (css[at - 2] | 32) != 'r' || (css[at - 1] | 32) != 'l' {
+        return false
+    }
+    if at > 3 && is_name_byte(css[at - 4]) { return false }
+    let next = at + 1
+    while next < css.len() && is_space(css[next]) { next += 1 }
+    next < css.len() && css[next] != '"' && css[next] != '\''
+}
+
+priv fn raw_url_end(css: [u8], from: u64) -> u64 fails { Refusal } {
+    let at = from + 1
+    while at < css.len() {
+        if css[at] == ')' { return at + 1 }
+        at += if css[at] == '\\' { 2 } else { 1 }
+    }
+    fail Refusal { code: MALFORMED }
+}
+
+/// Skips whitespace and comments.
+priv fn skip_space(css: [u8], from: u64) -> u64 fails { Refusal } {
+    let at = from
+    while at < css.len() {
+        if is_space(css[at]) {
+            at += 1
+        } else if css[at] == '/' && at + 1 < css.len() && css[at + 1] == '*' {
+            at = comment_end(css, at)?
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn has_keyword(css: [u8], at: u64, keyword: [u8]) -> bool {
+    let end = at + keyword.len()
+    end < css.len() && css[at..end].eq(keyword) && !is_name_byte(css[end])
+}
+
+/// Whether a class name can start here, which a digit (as in `.5`) can't.
+priv fn starts_name(css: [u8], at: u64) -> bool {
+    if at >= css.len() { return false }
+    let c = css[at]
+    if c == '-' { return at + 1 < css.len() && is_name_byte(css[at + 1]) && !is_digit(css[at + 1]) }
+    is_name_byte(c) && !is_digit(c)
+}
+
+priv fn name_end(css: [u8], from: u64) -> u64 {
+    let at = from
+    while at < css.len() && is_name_byte(css[at]) {
+        at += if css[at] == '\\' && at + 1 < css.len() { 2 } else { 1 }
+    }
+    at
+}
+
+/// Letters, digits, `-`, `_`, anything outside ASCII, and the backslash that starts an escape.
+@inline
+priv fn is_name_byte(c: u8) -> bool {
+    let lower = c | 32
+    (lower >= 'a' && lower <= 'z') || is_digit(c) || c == '-' || c == '_' || c == '\\' || c >= 128
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13 && c != 11) }
+
+/// Appends `bytes` to `out`, refusing before anything is written past its end.
+@inline
+priv fn put(bytes: [u8], mut out: [u8], mut written: u64) fails { Refusal } {
+    if bytes.len() > out.len() - written { fail Refusal { code: -1 } }
+    let end = written + bytes.len()
+    std.slice.copy_from(mut out[written..end], bytes)
+    written = end
+}

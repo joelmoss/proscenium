@@ -1,8 +1,8 @@
 # Flyrail's CSS compiler
 
-Proposal for the first part of the [asset compiler](asset-compiler.md). No compiler has been built
-or timed. The first question is how little work a Rails request can do while still giving the
-browser the right styles.
+Proposal for the first part of the [asset compiler](asset-compiler.md). The [first language
+trial](#first-language-trial) covers a small part of this design. The question is how little work a
+Rails request can do while still giving the browser the right styles.
 
 ## Start with a page, not a parser benchmark
 
@@ -262,3 +262,122 @@ Apply the same [platform checks](asset-engine-options.md#packaging) to all three
 calls, worker fork and clean exit. Report an unavailable platform as a failed shipping requirement,
 not a performance result. Choose on end to end latency, correctness and maintenance cost. No speedup
 is assumed.
+
+## First language trial
+
+**Try Rust for the next experiment. Keep Go as the comparison.** Rust compiled the sheets fastest
+and added no resident threads in the measured worker. The difference between Rust and Go for one
+small sheet was a fraction of a microsecond. It did not translate into a clear page load advantage.
+Blood produced the smallest library and worked through Ruby, including on several threads. It did
+not beat Rust on the three nonempty inputs.
+
+The question for the next trial is whether we can cut the number of requests without changing the
+cascade. Compare separate sheets with one ordered response for the roster. Hold the Rails middleware,
+cache validation and source map policy constant. Check the mixed Ruby and React case, including
+a lazy component and a changed shared mixin, before choosing a language for the rest of Flyrail.
+
+### What ran
+
+The [Go](../../benchmarks/flyrail/trials/go/main.go),
+[Rust](../../benchmarks/flyrail/trials/rust/lib.rs) and
+[Blood](../../benchmarks/flyrail/trials/blood/flyrail.blood) implementations use no parser library.
+Each scans statements, identifies selector ranges, scopes local classes, unwraps `:global(...)`
+and recursively expands mixins from one supplied file. They preserve native nesting, comments,
+spacing and the rest of the source. They copy unchanged ranges directly into a caller supplied
+buffer. They look up each mixin by scanning its definition file. None retains a syntax tree.
+
+The [Ruby checks](../../benchmarks/flyrail/trials/measure.rb) compare exact output on small
+examples, then compare the digest of all three outputs on the same collection of modules, including
+the React board. They check short buffers, malformed input, missing and cyclic mixins, a limit of
+32 open calls and a limit of 4,096 expansions. Four Ruby threads also compile the same source with
+different class names. Each measured worker forks **before** loading the library, never after.
+
+The [Rails trial](../../benchmarks/flyrail/trials/sheets.rb) handles the roster's 13 stylesheet
+URLs inside the Puma process. There is no asset build at boot, watcher or compiler service. The
+adapter knows the two dependencies in advance. It reads the source and its mixin file on every
+request, compares their bytes with the last successful inputs and recompiles a whole sheet only on
+a miss. This tests incremental work across files, not incremental parsing within one file. A change
+to an unused definition in the same file would still cause a miss.
+
+[Chromium](../../benchmarks/flyrail/app/roster/check.mjs) checks the twelve distinct button
+classes, computed radius, green heading from a gem mixin, slot count and filter. The existing
+Proscenium compiler still builds JavaScript, including the class lookup for the session module.
+The new compilers do not resolve imports, bundle JavaScript or implement the full CSS Modules
+grammar, source maps, diagnostics, validators or production publication.
+
+### Results
+
+Six samples per implementation on one Apple M5 Pro, Darwin 27.3 arm64, Ruby 3.4.12 with YJIT,
+Rails 8.1.4.1, Puma 8.1.2 and Chromium 161. The [driver](../../benchmarks/flyrail/trials/run.mjs)
+rotated the three candidates. These are medians, not estimates for other machines.
+
+| Time per sheet, microseconds | Go 1.27.5 | Rust 1.100.1 | Blood 0.0.23 |
+| --- | ---: | ---: | ---: |
+| Empty input, native call | 0.054 | 0.008 | 0.014 |
+| Slot, 427 bytes, native | 0.939 | 0.658 | 0.866 |
+| Card, 622 bytes, native | 1.158 | 0.859 | 1.058 |
+| Six copies of Card, 3,732 bytes, native | 6.560 | 5.142 | 6.474 |
+| Card, Ruby FFI with buffers ready | 1.582 | 1.272 | 1.464 |
+| Card, Ruby FFI returning a Ruby string | 1.953 | 1.626 | 1.849 |
+
+Each sample is the mean of 2,000 calls. The [native loop](../../benchmarks/flyrail/trials/repeat.c)
+calls the exported function, so it includes the C ABI and any runtime entry cost. The [Ruby
+adapter](../../benchmarks/flyrail/trials/native.rb) releases the GVL, borrows frozen input strings
+and copies the result. The full call allocated three Ruby objects per sheet. The prepared call
+allocated fewer than 0.01 per sheet. Separate probes during development counted zero native heap
+allocations for representative mixin transforms using Go's `AllocsPerRun`, a Rust counting
+allocator and Blood's `std.perf.heap_allocs()`. These probes did not measure runtime startup,
+thread setup or every error path.
+
+| Cost in a fresh Ruby worker | Go | Rust | Blood |
+| --- | ---: | ---: | ---: |
+| Load and compile first slot, ms | 0.929 | 0.547 | 0.468 |
+| Increase in resident memory after first slot, KiB | 3,712 | 992 | 968 |
+| Increase after all timed batches, KiB | 16,328 | 13,600 | 13,584 |
+| Extra threads after batches | 6 | 0 | 0 |
+| Shared library, bytes | 1,213,826 | 318,672 | 118,296 |
+| Compiler source lines, including comments | 466 | 384 | 312 |
+
+Resident memory covers the whole Ruby process after collection, not just the compiler heap. The
+measurements precede the parallel check. The line counts exclude the common driver and Blood's
+package manifest. They describe these implementations, not the complexity of maintaining a complete
+compiler. Go and Rust use unsafe code to borrow the caller's buffers. Blood exposes checked slices
+[directly through its C ABI](https://github.com/anomalyco/blood/blob/v0.0.23/docs/guide/ffi.md).
+
+| Roster, milliseconds | Go | Rust | Blood | Current Proscenium |
+| --- | ---: | ---: | ---: | ---: |
+| First navigation, fresh worker | 92.05 | 91.05 | 91.70 | 146.50 |
+| Second navigation, fresh browser cache | 55.60 | 55.35 | 56.20 | 70.95 |
+| Fetch all sheets unchanged, 0 compiles | 3.86 | 4.06 | 4.65 | Not measured |
+| Fetch all after one edit, 1 compile | 2.37 | 2.13 | 2.31 | Not measured |
+| Fetch all after shared edit, 12 compiles | 2.06 | 2.04 | 1.95 | Not measured |
+
+Navigation ends at the page's `ready` mark. The ranges overlap: first loads took 88.8 to 93.7 ms
+in Go, 89.8 to 94.3 ms in Rust and 90.2 to 102.6 ms in Blood. All made 14 resource requests.
+The edit rows are separate groups of 13 concurrent HTTP requests in a fixed order, with the first
+group opening connections. The driver checks which files missed and checks the changed bytes.
+The first group's longer time does not mean that rebuilding is cheaper than a cache hit.
+
+**This is not a speedup over esbuild.** The trial serves CSS before the normal middleware stack,
+uses fixed dependencies and returns less data. The current engine has more work to do. The control
+shows the size of the opportunity on this page, not how much of it comes from parsing.
+
+### Reproduce
+
+Use the [Flyrail benchmark](../../benchmarks/flyrail/run.mjs) dependencies plus a C compiler, Go,
+`rustc` and Blood. Set `BLOOD` to the compiler path if it is not `~/.blood/bin/blood`. From the
+repository root, with the bundle installed:
+
+```sh
+GOWORK=off bundle exec rake compile:local
+pnpm --dir benchmarks/flyrail install --frozen-lockfile
+pnpm --dir benchmarks/flyrail exec playwright install chromium
+bundle exec ruby bench.rb flyrail --trials --samples 6 --json tmp/flyrail-trials.json
+```
+
+Use a new JSON filename for each run. The driver builds shared libraries in a temporary directory
+and removes it afterwards. Only macOS arm64 passed this trial here. Linux and Windows loading,
+threading and shutdown remain unverified. The driver uses Unix `fork` and does not run on Windows.
+Blood's [target table](https://github.com/anomalyco/blood/blob/v0.0.23/docs/targets.md) lists
+Windows MSVC as experimental and no shared library for musl. A compiler target is not evidence that
+the packaged library works in Ruby. None of the three has passed the shipping checks above.

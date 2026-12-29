@@ -90,7 +90,12 @@ module Flyrail
       return
     end
     build = publish(root) if Rails.env.production?
-    server = Puma::Server.new(Application.instance, nil, { min_threads: 1, max_threads: 6 })
+    app = Application.instance
+    if ARGV.first == 'trial'
+      require_relative 'trials/sheets'
+      app = Sheets.new(app, ARGV.fetch(1), PagesController::SESSIONS)
+    end
+    server = Puma::Server.new(app, nil, { min_threads: 1, max_threads: 6 })
     server.add_tcp_listener('127.0.0.1', 0)
     server.run
     info = { port: server.connected_ports.fetch(0), root:, build:, rails: Rails.version,
