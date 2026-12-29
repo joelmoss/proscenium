@@ -14,8 +14,10 @@ const { values } = parseArgs({ options: {
   samples: { type: 'string', default: '5' },
   idle: { type: 'boolean' },
   trials: { type: 'boolean' },
+  aggregate: { type: 'boolean' },
   json: { type: 'string' },
 } })
+assert.ok(!values.aggregate || (!values.trials && !values.idle), 'Run --aggregate separately')
 const samples = Number(values.samples)
 assert.ok(Number.isSafeInteger(samples) && samples > 0, '--samples must be a positive integer')
 const pages = ['disclosure', 'catalog', 'counter', 'board', 'roster']
@@ -52,7 +54,7 @@ async function withWorker(mode, measure, ...args) {
 }
 
 // Always start with a new browser cache. Only the server is warm on the second navigation.
-async function navigate(browser, origin, name, published = false) {
+async function navigate(browser, origin, name, published = false, observe) {
   const { default: check } = await import(`./app/${name}/check.mjs`)
   const page = await browser.newPage()
   page.setDefaultTimeout(8000)
@@ -66,6 +68,7 @@ async function navigate(browser, origin, name, published = false) {
     }
   })
   try {
+    const inspect = await observe?.(page)
     const response = await page.goto(`${origin}/${name}`)
     assert.equal(response.status(), 200)
     await page.waitForFunction(() => performance.getEntriesByName('ready').length > 0)
@@ -80,6 +83,7 @@ async function navigate(browser, origin, name, published = false) {
       }
     })
     await check(page)
+    if (inspect) Object.assign(metrics, await inspect())
     assert.deepEqual(errors, [])
     return metrics
   } catch (error) {
@@ -154,7 +158,11 @@ try {
     const { trials } = await import('./trials/run.mjs')
     environment.trials = await trials(browser, samples, withWorker, navigate, record)
   }
-  for (let i = 0; !values.trials && i < samples; i++) {
+  if (values.aggregate) {
+    const { aggregate } = await import('./trials/aggregate.mjs')
+    environment.aggregate = await aggregate(browser, samples, withWorker, navigate, record)
+  }
+  for (let i = 0; !values.trials && !values.aggregate && i < samples; i++) {
     console.log(`Sample ${i + 1}/${samples}`)
     for (const name of i % 2 ? pages.toReversed() : pages) {
       await withWorker('development', async ({ origin, root }) => {

@@ -91,9 +91,19 @@ module Flyrail
     end
     build = publish(root) if Rails.env.production?
     app = Application.instance
-    if ARGV.first == 'trial'
+    case ARGV.first
+    when 'trial'
       require_relative 'trials/sheets'
       app = Sheets.new(app, ARGV.fetch(1), PagesController::SESSIONS)
+    when 'separate', 'combined'
+      require_relative 'trials/delivery'
+      PagesController.prepend(Delivery::Page)
+      Proscenium::Utils.singleton_class.prepend(Delivery::Scope)
+      # Equal specificity across files makes the browser expose any change to the order.
+      root.glob('app/{roster,board}/*.module.css').each do |file|
+        File.open(file, 'a') { it.puts "\n:root { --winner: #{file.basename('.module.css')}; }" }
+      end
+      app = Delivery.new(app, ARGV.fetch(1), PagesController::SESSIONS, ARGV.first == 'combined')
     end
     server = Puma::Server.new(app, nil, { min_threads: 1, max_threads: 6 })
     server.add_tcp_listener('127.0.0.1', 0)

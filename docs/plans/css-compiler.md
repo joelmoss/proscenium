@@ -271,10 +271,8 @@ small sheet was a fraction of a microsecond. It did not translate into a clear p
 Blood produced the smallest library and worked through Ruby, including on several threads. It did
 not beat Rust on the three nonempty inputs.
 
-The question for the next trial is whether we can cut the number of requests without changing the
-cascade. Compare separate sheets with one ordered response for the roster. Hold the Rails middleware,
-cache validation and source map policy constant. Check the mixed Ruby and React case, including
-a lazy component and a changed shared mixin, before choosing a language for the rest of Flyrail.
+The [stylesheet delivery trial](#automatic-stylesheet-delivery) compares separate sheets with one
+ordered response. It keeps the compiler, Rails middleware, validation and source map policy the same.
 
 ### What ran
 
@@ -381,3 +379,80 @@ threading and shutdown remain unverified. The driver uses Unix `fork` and does n
 Blood's [target table](https://github.com/anomalyco/blood/blob/v0.0.23/docs/targets.md) lists
 Windows MSVC as experimental and no shared library for musl. A compiler target is not evidence that
 the packaged library works in Ruby. None of the three has passed the shipping checks above.
+
+## Automatic stylesheet delivery
+
+Combine small sheets that belong together on the initial page. Keep a compiled fragment for each
+module, and fetch only missing styles when a lazy component opens. The roster benefited most. A
+single edit also showed the cost of a large group. The server rebuilt one fragment in both modes,
+but the browser had to download the entire combined response.
+
+### Results
+
+The [driver](../../benchmarks/flyrail/trials/aggregate.mjs) alternated the order for six pairs on
+the same Mac as the language trial. Both modes used Rust, Puma on localhost and headless Chromium.
+Each page started in its own Rails worker. The second navigation used that worker again but had an
+empty browser cache. Times are medians from navigation start to the page's `ready` mark.
+
+| Page | Initial stylesheet requests, separate | Combined | Separate, ms | Combined, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Roster, first navigation | 13 | 1 | 96.80 | 85.85 |
+| Roster, second navigation | 13 | 1 | 30.25 | 19.60 |
+| React board, first navigation | 5 | 1 | 122.05 | 119.20 |
+| React board, second navigation | 5 | 1 | 70.65 | 65.10 |
+
+On the second roster navigation, the median time to receive the HTML fell from 11.35 to 6.80 ms.
+The last eager stylesheet arrived at 20.50 and 12.65 ms respectively. Generating fewer Rails tags
+contributed to the difference before the first stylesheet request. The first separate roster run
+took 311.30 ms, so the median is more informative than the maximum here.
+
+The board's first navigation ranges overlapped. Opening the panel still required one additional
+stylesheet in both modes. Median time from click to first mount on that navigation was 8.25 ms
+separate and 10.25 ms combined. An earlier run reused the roster worker for the board. The second
+board navigation then took 66.55 ms separate and 90.25 ms combined. Most of that difference was
+already present at HTML receipt. The results depend on worker history. They do not establish a
+general React speedup.
+
+The driver also revalidated every roster link with `If-None-Match` after warming the connections.
+Times cover all concurrent requests in a round. Bytes are uncompressed response bodies, excluding
+headers. Both modes rebuilt the same files.
+
+| Change | Files compiled | Separate, ms | Combined, ms | Separate bytes | Combined bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 0 | 3.36 | 0.69 | 0 | 0 |
+| One button width | 1 | 2.01 | 1.36 | 488 | 6,166 |
+| Shared mixin radius | 12 | 2.41 | 1.55 | 5,914 | 6,178 |
+
+### What the experiment proves
+
+The [Rails adapter](../../benchmarks/flyrail/trials/delivery.rb) walks the view's registrations
+in order. It expands static JS imports at the script's position and keeps the first registration of
+each module. No one specifies a bundle. Both modes use the same class names and content checks.
+The combined mode joins adjacent modules from one directory in that order. It reads each shared
+definition file once per response. ETags cover the actual bytes.
+
+The URL contains the ordered module names. A fresh worker in a different installation directory
+returned identical CSS without first rendering HTML or sharing a cache. Only the trial uses paths
+relative to the application for the class digest. The driver also compares the combined roster
+with all separate responses in order. Equal specificity rules in each temporary sheet expose the
+winner in Chromium. The board checks layer priority, compact mode and the shared mixin.
+
+The [loader](../../benchmarks/flyrail/trials/loader.js) recognises that the eager board already
+covers Badge. It waits for the Details stylesheet before evaluating the lazy import. The browser
+checks the panel's first mounted style and holds the response back in a separate check. The panel
+stays unmounted while the response is blocked. Reopening it adds no duplicate link. After a shared
+edit the card, toolbar and panel all show the new radius.
+
+This is a development experiment, not a production bundler. It recognises the fixtures' explicit
+local JS imports and default CSS bindings. Proscenium still builds JS on demand from temporary
+sources with style injection removed. The trial defers CSS and component evaluation, not the
+download of a separate JS chunk. It does not handle arbitrary CSS imports, different link options,
+conflicting registrations or long group URLs. It uses neither CSS source maps nor an asset server
+outside Rails. Test larger groups, real network latency and partial overlaps before choosing a
+group size or a production publication strategy.
+
+Use the setup above with Rust and the existing Proscenium library. Blood is not needed for this run.
+
+```sh
+bundle exec ruby bench.rb flyrail --aggregate --samples 6 --json tmp/flyrail-aggregate.json
+```

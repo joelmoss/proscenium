@@ -20,21 +20,29 @@ module Flyrail
     def call(env)
       path = env['PATH_INFO']
       dependency = @sheets[path] or return @app.call(env)
+      source = Rails.root.join(path.delete_prefix('/')).binread
+      css, hit = fragment(path, source, dependency.binread)
+      status = hit ? 'hit' : 'miss'
+      [200, { 'content-type' => 'text/css', 'x-flyrail-cache' => status }, [css]]
+    end
+
+    private
+
+    def suffix(path)
       file = path.delete_prefix('/')
-      absolute = Rails.root.join(file)
-      source = absolute.binread
-      definitions = dependency.binread
+      "_#{Proscenium::Utils.css_module_digest(Rails.root.join(file))}_" \
+        "#{Proscenium::Utils.css_module_suffix(file)}"
+    end
+
+    def fragment(path, source, definitions)
       # Content validation counts in every request. No timestamps, invalidation hints or watcher.
       entry = @cache[path]
       hit = entry && entry[0] == source && entry[1] == definitions
       unless hit
-        suffix = "_#{Proscenium::Utils.css_module_digest(absolute)}_" \
-                 "#{Proscenium::Utils.css_module_suffix(file)}"
-        css = @native.value!.compile(source, definitions, suffix)
+        css = @native.value!.compile(source, definitions, suffix(path))
         entry = @cache[path] = [source, definitions, css]
       end
-      status = hit ? 'hit' : 'miss'
-      [200, { 'content-type' => 'text/css', 'x-flyrail-cache' => status }, [entry.last]]
+      [entry.last, hit]
     end
   end
 end

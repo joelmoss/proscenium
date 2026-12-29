@@ -9,16 +9,21 @@ const extension = platform() === 'darwin' ? 'dylib' : 'so'
 const blood = process.env.BLOOD ?? join(homedir(), '.blood/bin/blood')
 const run = (cmd, args, options) => execFileSync(cmd, args, { encoding: 'utf8', ...options }).trim()
 
+export function buildRust(dir) {
+  const rust = join(dir, `rust.${extension}`)
+  run('rustc', ['--edition', '2024', '--crate-type', 'cdylib', '-O', '-C', 'strip=symbols',
+    join(root, 'rust/lib.rs'), '-o', rust])
+  return rust
+}
+
 async function build(dir) {
   const driver = join(dir, `repeat.${extension}`)
   const go = join(dir, `go.${extension}`)
-  const rust = join(dir, `rust.${extension}`)
+  const rust = buildRust(dir)
   const lib = join(dir, `blood.${extension}`)
   run('cc', ['-O3', '-shared', '-fPIC', join(root, 'repeat.c'), '-o', driver])
   run('go', ['build', '-buildmode=c-shared', '-trimpath', '-ldflags=-s -w', '-o', go, './go'],
     { cwd: root, env: { ...process.env, GOWORK: 'off' } })
-  run('rustc', ['--edition', '2024', '--crate-type', 'cdylib', '-O', '-C', 'strip=symbols',
-    join(root, 'rust/lib.rs'), '-o', rust])
   run(blood, ['--db', join(dir, 'db'), 'build', 'flyrail_blood', '--emit', 'cdylib', '--release', '-o', lib],
     { cwd: join(root, 'blood') })
   return { driver, libraries: { go, rust, blood: lib } }
