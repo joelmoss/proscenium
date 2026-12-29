@@ -51,6 +51,12 @@ struct Scope {
     body: bool,
 }
 
+// Limit the allocation kept between files, not the size of a file we can transform.
+const MAX_RETAINED_BYTES: usize = 128 * 1024;
+
+#[derive(Default)]
+pub struct TokenBuffer<'a>(Vec<Token<'a>>);
+
 pub struct Plan<'a> {
     source: &'a str,
     tokens: Vec<Token<'a>>,
@@ -66,14 +72,16 @@ pub struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    pub fn new(source: &'a str) -> Result<Self, String> {
+    pub fn new(source: &'a str, buffer: TokenBuffer<'a>) -> Result<Self, String> {
         // Every token offset and gap length is bounded by the input's byte length.
         if source.len() > u32::MAX as usize {
             return Err("module exceeds the 32-bit source map range".into());
         }
+        let TokenBuffer(mut tokens) = buffer;
+        tokens.reserve_exact(source.len() / 4);
         Ok(Self {
             source,
-            tokens: Vec::with_capacity(source.len() / 4),
+            tokens,
             scopes: vec![Scope {
                 parent: 0,
                 function: true,
@@ -88,6 +96,14 @@ impl<'a> Plan<'a> {
             bindings: 0,
             references: 0,
         })
+    }
+
+    pub fn into_buffer(mut self) -> TokenBuffer<'a> {
+        if self.tokens.capacity() > MAX_RETAINED_BYTES / size_of::<Token>() {
+            return TokenBuffer::default();
+        }
+        self.tokens.clear();
+        TokenBuffer(self.tokens)
     }
 
     pub fn len(&self) -> usize {

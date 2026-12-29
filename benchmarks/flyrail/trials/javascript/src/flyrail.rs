@@ -1,6 +1,6 @@
 // Parser trial: can we discover dependencies in one pass without retaining an AST?
 use crate::Edge;
-use crate::emit::{Plan, Role};
+use crate::emit::{Plan, Role, TokenBuffer};
 mod jsx;
 mod members;
 mod modules;
@@ -11,16 +11,33 @@ use modules::{Declaration, Module};
 use targets::{Shape, Shape::*};
 
 pub fn parse(source: &str, jsx: bool) -> Result<Vec<Edge<'_>>> {
-    Ok(program(source, jsx, false)?.edges)
+    Ok(program(source, jsx, None)?.edges)
 }
 
-pub fn transform(source: &str, jsx: bool) -> Result<Box<Plan<'_>>> {
-    let mut plan = program(source, jsx, true)?.lex.plan.unwrap();
-    plan.resolve()?;
-    Ok(plan)
+// Only the empty allocation crosses files. Each module gets fresh scopes and bindings.
+// A parse or resolution error drops the unfinished plan and leaves the batch empty.
+#[derive(Default)]
+pub struct Batch<'a> {
+    tokens: TokenBuffer<'a>,
 }
 
-fn program(source: &str, jsx: bool, emit: bool) -> Result<Parser<'_>> {
+impl<'a> Batch<'a> {
+    pub fn transform<T>(
+        &mut self,
+        source: &'a str,
+        jsx: bool,
+        emit: impl FnOnce(&Plan<'a>) -> T,
+    ) -> Result<T> {
+        let tokens = std::mem::take(&mut self.tokens);
+        let mut plan = program(source, jsx, Some(tokens))?.lex.plan.unwrap();
+        plan.resolve()?;
+        let output = emit(&plan);
+        self.tokens = plan.into_buffer();
+        Ok(output)
+    }
+}
+
+fn program<'a>(source: &'a str, jsx: bool, tokens: Option<TokenBuffer<'a>>) -> Result<Parser<'a>> {
     let mut parser = Parser {
         lex: Lexer::new(source)?,
         jsx,
@@ -33,8 +50,8 @@ fn program(source: &str, jsx: bool, emit: bool) -> Result<Parser<'_>> {
         target_base: 0,
         module: Module::default(),
     };
-    if emit {
-        parser.lex.plan = Some(Box::new(Plan::new(source)?));
+    if let Some(tokens) = tokens {
+        parser.lex.plan = Some(Box::new(Plan::new(source, tokens)?));
     }
     parser.scope(true, false, |p| {
         while !p.lex.token.is_empty() {

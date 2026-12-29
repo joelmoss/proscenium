@@ -50,6 +50,7 @@ fn emit(
     let mut pass = |inspect: bool| -> Result<usize, String> {
         let mut count = 0;
         let mut outputs = Vec::new();
+        let mut batch = flyrail::Batch::default();
         for input in inputs {
             let compact = mode == "compact";
             if oxc {
@@ -61,30 +62,32 @@ fn emit(
                 }
                 continue;
             }
-            let plan = flyrail::transform(&input.source, input.path.ends_with(".jsx"))
+            batch
+                .transform(&input.source, input.path.ends_with(".jsx"), |plan| {
+                    if mode == "plan" {
+                        count += black_box(plan).bindings + plan.references;
+                    } else if mode == "both" {
+                        let mut readable_map = Vec::new();
+                        let mut compact_map = Vec::new();
+                        let readable = plan.print(false, inspect.then_some(&mut readable_map));
+                        let compact = plan.print(true, inspect.then_some(&mut compact_map));
+                        count += black_box(&readable).len() + black_box(&compact).len();
+                        if inspect {
+                            outputs.push(serde_json::json!({
+                                "readable": readable, "compact": compact,
+                                "readableMap": readable_map, "compactMap": compact_map,
+                                "bindings": plan.bindings, "references": plan.references,
+                            }));
+                        }
+                    } else {
+                        let code = plan.print(compact, None);
+                        count += black_box(&code).len();
+                        if inspect {
+                            outputs.push(serde_json::Value::String(code));
+                        }
+                    }
+                })
                 .map_err(|error| format!("{}: {error}", input.path))?;
-            if mode == "plan" {
-                count += black_box(&plan).bindings + plan.references;
-            } else if mode == "both" {
-                let mut readable_map = Vec::new();
-                let mut compact_map = Vec::new();
-                let readable = plan.print(false, inspect.then_some(&mut readable_map));
-                let compact = plan.print(true, inspect.then_some(&mut compact_map));
-                count += black_box(&readable).len() + black_box(&compact).len();
-                if inspect {
-                    outputs.push(serde_json::json!({
-                        "readable": readable, "compact": compact,
-                        "readableMap": readable_map, "compactMap": compact_map,
-                        "bindings": plan.bindings, "references": plan.references,
-                    }));
-                }
-            } else {
-                let code = plan.print(compact, None);
-                count += black_box(&code).len();
-                if inspect {
-                    outputs.push(serde_json::Value::String(code));
-                }
-            }
         }
         if inspect {
             serde_json::to_writer(io::stdout().lock(), &outputs).map_err(|e| e.to_string())?;
@@ -108,13 +111,19 @@ fn emit(
 }
 
 // Malformed input is part of the corpus. Keep one result per module, including rejections.
-fn differential(input: &Input, arena: &mut Allocator, oxc: bool) -> serde_json::Value {
+fn differential<'a>(
+    input: &'a Input,
+    arena: &mut Allocator,
+    oxc: bool,
+    batch: &mut flyrail::Batch<'a>,
+) -> serde_json::Value {
     let pair = if oxc {
         arena.reset();
         oxc_emit::transform(arena, &input.source, &input.path, false).map(|code| (code, None))
     } else {
-        flyrail::transform(&input.source, input.path.ends_with(".jsx"))
-            .map(|plan| (plan.print(false, None), Some(plan.print(true, None))))
+        batch.transform(&input.source, input.path.ends_with(".jsx"), |plan| {
+            (plan.print(false, None), Some(plan.print(true, None)))
+        })
     };
     match pair {
         Ok((readable, compact)) => serde_json::json!({"readable": readable, "compact": compact}),
@@ -134,9 +143,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arena = Allocator::default();
     if let Some(mode) = args.next() {
         if mode == "differential" && iterations == 0 {
+            let mut batch = flyrail::Batch::default();
             let results: Vec<_> = inputs
                 .iter()
-                .map(|input| differential(input, &mut arena, use_oxc))
+                .map(|input| differential(input, &mut arena, use_oxc, &mut batch))
                 .collect();
             serde_json::to_writer(io::stdout().lock(), &results)?;
             return Ok(());

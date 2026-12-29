@@ -1149,3 +1149,79 @@ The fixture runs passed 40 dependency probes, 90 scope probes and 12 Chromium ch
 file against reusing storage within one batch. Include a single file and a large
 file followed by small files. A large allocation retained for the rest of a batch
 can raise peak memory even if the allocator receives fewer requests.
+
+## Reusing token storage within a batch
+
+Keep one empty token buffer of at most 128 KiB between files in the Flyrail trial.
+Reusing storage reduced allocation traffic on every group of files measured. The
+time saving was smaller and depended on the input. A single file gets no benefit.
+
+The [runner](../../benchmarks/flyrail/trials/javascript/src/main.rs) starts each
+pass with an empty [batch](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs).
+After printing, the [plan](../../benchmarks/flyrail/trials/javascript/src/emit.rs)
+drops the tokens and returns only the storage. Each module gets fresh scopes,
+bindings, helpers and diagnostics. A failed parse or failed name resolution drops
+the unfinished plan. Discovery never requests a token buffer. Nothing survives
+the batch or needs a separate process.
+
+### Cost on the existing samples
+
+The table compares fresh allocation with capped reuse for compact output. Requested
+bytes include the full new size of each reallocation. The last column is the median
+time change within paired rounds. Negative means faster.
+
+| Input | Calls before | Calls after | Bytes before | Bytes after | Time change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Single JS file | 11 | 11 | 16,942 | 16,942 | +0.6% |
+| Single JSX file | 16 | 16 | 18,772 | 18,772 | +0.8% |
+| 11 fixture JS files | 135 | 127 | 123,606 | 74,926 | +0.6% |
+| 10 fixture JSX files | 128 | 119 | 169,978 | 87,258 | 0.0% |
+| 64 Rails JS files | 946 | 899 | 10,215,145 | 9,502,465 | −0.8% |
+| 64 Rails JSX files | 1,057 | 999 | 1,375,522 | 588,282 | −2.9% |
+
+The Rails JSX batch was faster in 18 of 21 compact rounds. Readable output took
+3.8% less time on Rails JSX and 0.8% more on Rails JS. Across eight more shuffled
+batches of 64 application files, requested bytes fell by 22.8% to 61.7%. Six had
+faster compact medians. Changes ranged from 4.4% faster to 0.7% slower.
+
+### Why cap the buffer
+
+With the largest sampled JS file first (225,314 bytes), followed by the 21 fixtures,
+all three policies peaked at 4,979,704 live bytes. Moving the large file to the end
+gave the same overall peak. The difference was how much storage stayed live during
+the small files when the large one came first.
+
+| Policy | Peak live bytes after the large file | Total requested bytes for the batch |
+| --- | ---: | ---: |
+| Fresh allocation | 31,325 | 7,972,826 |
+| Unlimited reuse | 4,508,437 | 7,739,226 |
+| Reuse up to 128 KiB | 32,396 | 7,812,346 |
+
+The cap limits capacity carried into the next file. It does not limit the file size
+or guarantee a lower peak. For example, peak live bytes on the JSX fixtures rose
+from 31,325 to 31,516. At 40 bytes per token, the cap admits 3,276 slots and rejects
+3,277. The trial checked both sides of that boundary. It did not tune the threshold.
+
+### Method and checks
+
+The isolated release builds used the preceding trial's machine and settings.
+Each timed pass started empty and dropped its buffer before the next pass. The
+single files and fixtures used 32 randomised rounds of 64 passes. Rails and file
+order comparisons used 21 rounds of three passes. The eight additional batches
+used 15 rounds of three passes. A separate counting build measured live requested
+bytes after each allocation, resize and free. It excluded decoded input and dropped
+each output after counting its bytes. It did not measure process memory or the
+allocator's internal copies. Live bytes returned to zero at the end of each batch.
+
+Both reuse policies matched fresh allocation on all 10,376 inputs, including
+dependency lists, output strings, byte location maps, diagnostics and binding
+counts. The integrated runner also matched on empty input and on valid modules
+mixed with syntax, export and scope errors in both orders. The regular checks
+passed all 4,024 execution comparisons, 40 dependency probes, 90 scope probes
+and 12 Chromium checks. The 27 valid inputs rejected and 242 invalid inputs
+accepted were unchanged. Private application files were not executed.
+
+**Next experiment:** return to parser correctness. The generated JavaScript
+corpus still has 26 invalid regular expression cases that Flyrail accepts.
+Separate errors in finding the end of a literal from errors in the pattern
+or flags before deciding how much validation belongs in the compiler.
