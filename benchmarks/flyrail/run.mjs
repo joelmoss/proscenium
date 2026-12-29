@@ -16,6 +16,7 @@ const { values } = parseArgs({ options: {
   trials: { type: 'boolean' },
   javascript: { type: 'boolean' },
   jsx: { type: 'boolean' },
+  parallel: { type: 'boolean' },
   differential: { type: 'boolean' },
   minify: { type: 'boolean' },
   aggregate: { type: 'boolean' },
@@ -34,7 +35,7 @@ const { values } = parseArgs({ options: {
 } })
 const compareVersions = values.versioned || values.incremental || values.graph
 const scale = values.adaptive || values['page-local'] || compareVersions
-const experiments = [values.differential, values.jsx, values.minify, values.javascript, values.trials, values.aggregate, values.adaptive, values['page-local'],
+const experiments = [values.differential, values.parallel, values.jsx, values.minify, values.javascript, values.trials, values.aggregate, values.adaptive, values['page-local'],
   values.versioned, values.incremental, values.graph, values.identity, values.parity, values.rollout].filter(Boolean)
 const standalone = experiments.length && !values.trials
 assert.ok(experiments.length <= 1 && !(standalone && values.idle),
@@ -47,6 +48,11 @@ if (values.differential) {
   const args = ['--experimental-vm-modules', script, String(samples)]
   if (values.json) args.push(values.json)
   execFileSync(process.execPath, args, { stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production' } })
+  process.exit(0)
+}
+if (values.parallel) {
+  const { compareParallel } = await import('./trials/javascript/parallel.mjs')
+  await compareParallel(samples, values.json)
   process.exit(0)
 }
 if (values.javascript) {

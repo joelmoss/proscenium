@@ -31,11 +31,12 @@ function binary(name) {
   return join(target, 'release', name + (platform() === 'win32' ? '.exe' : ''))
 }
 
-export function run(engine, input, iterations = 0, mode) {
+export function run(engine, input, iterations = 0, mode, workers) {
   const [name, ...args] = commands[engine]
   args.push(String(iterations))
-  if (mode) args.push(mode)
-  return JSON.parse(execFileSync(binary(name), args, { input, maxBuffer: 8 * 1024 * 1024 }))
+  if (mode || workers !== undefined) args.push(mode ?? 'discovery')
+  if (workers !== undefined) args.push(String(workers))
+  return JSON.parse(execFileSync(binary(name), args, { input, maxBuffer: 64 * 1024 * 1024 }))
 }
 
 async function load(directory, paths) {

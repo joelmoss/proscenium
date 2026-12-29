@@ -2161,3 +2161,64 @@ source offsets across 1,586,846 map entries. The
 [differential trial](../../benchmarks/flyrail/trials/javascript/differential.mjs)
 kept the same classifications on 10,387 inputs. All 4,037 generated execution
 comparisons, 48 dependency probes, 96 scope probes and 12 Chromium checks passed.
+
+## Parallel module compilation
+
+On the M5 Pro, a warm pool of 18 threads transformed the 736 Rails JSX files
+in 1.013 ms, down from 7.231 ms with one thread. The same pool took slightly
+longer than one thread for the 21 small public fixtures. Four workers did
+best there. One file always runs on the calling thread.
+
+The [native trial](../../benchmarks/flyrail/trials/javascript/src/main.rs)
+splits each batch into contiguous groups of files. Rayon lets idle workers
+take pending groups. Each job owns its parser scratch space. The caller
+collects results in input order, so a later file that fails quickly cannot
+hide an earlier error. No extra process or server is involved. This is a
+compiler experiment, not a change to the Rails engine.
+
+### Warm compact time
+
+Median milliseconds per batch. Speedup compares one thread with 18. The
+Three.js rows cover one library copy and all ten copies plus the synthetic
+entry from the FAQ. These are **independent transforms**, not linking,
+tree shaking, bundling or source map generation.
+
+| Batch | Files | 1 | 2 | 4 | 8 | 18 | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Public fixtures | 21 | 0.086 | 0.062 | 0.044 | 0.052 | 0.087 | 0.98× |
+| Rails JS | 689 | 14.371 | 7.463 | 4.480 | 3.070 | 2.612 | 5.50× |
+| Rails JSX | 736 | 7.231 | 4.014 | 2.146 | 1.495 | 1.013 | 7.14× |
+| Three.js, one copy | 369 | 7.710 | 4.101 | 2.433 | 1.531 | 1.145 | 6.73× |
+| Three.js, ten copies | 3,691 | 76.981 | 40.414 | 22.086 | 12.889 | 7.650 | 10.06× |
+
+The first pass includes pool creation. At 18 workers it took 3.138 ms for
+Rails JS, 1.665 ms for Rails JSX and 8.234 ms for the ten Three.js copies.
+For the small fixture batch, the first pass took 0.164 ms with one thread,
+0.133 ms with four and 0.375 ms with 18. A pool sized for the largest graph
+is a poor fit for a handful of files. These measurements do not establish
+the right pool size for concurrent Rails requests.
+
+### Reproduce and verify
+
+Run `bundle exec ruby bench.rb flyrail --parallel --samples 10` for the public
+fixtures and generated programs. Add `--json tmp/parallel.json` to save the
+samples to a new file. `FLYRAIL_APPS` opts in local checkouts as in the
+differential trial. The [driver](../../benchmarks/flyrail/trials/javascript/parallel.mjs)
+compares outputs before timing accepted inputs and reports rejection counts.
+One Rails JS file was rejected. The Three.js runs used the same native driver
+with the FAQ sources described above.
+
+We rotated worker counts over ten rounds. Each sample used a fresh process.
+The timer excludes process launch, JSON and disk I/O. The pool stays alive
+for three warmups, including the first pass, then two timed passes per sample
+or 32 for the small fixtures. The ordinary trials still use one thread.
+
+All 10,387 dependency and differential results matched at 1, 2, 8 and 18
+workers, including rejections. Both printers and their byte maps matched
+between 1 and 18 workers on the public fixtures, Rails modules and one
+Three.js copy. All 3,691 compact Three.js outputs matched the previous binary.
+The differential trial passed 4,037 generated executions, and the fixture
+trials passed 48 dependency probes, 96 scope probes and 12 Chromium checks.
+New cases cover a group beginning a statement after a line break following
+`return`. Removing its parentheses can turn a function or class expression
+into an invalid anonymous declaration.

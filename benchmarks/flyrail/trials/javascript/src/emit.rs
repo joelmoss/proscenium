@@ -296,7 +296,8 @@ impl<'a> Plan<'a> {
     }
 
     pub fn finish_group(&mut self, open: usize, jsx: bool) {
-        if open == 0 {
+        // After `return` and a line break the group starts a separate statement.
+        if open == 0 || self.tokens[open - 1].flags & SEMICOLON != 0 {
             return;
         }
         match self.tokens[open - 1].text {

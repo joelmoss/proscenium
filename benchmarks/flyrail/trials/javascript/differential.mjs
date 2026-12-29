@@ -410,6 +410,8 @@ async function checkStatements(cases) {
     add(`let caught; try { throw${gap}1, 2 } catch (e) { caught = e } export default caught;`)
   }
   add(`let caught; try { throw (\n42\n) } catch (e) { caught = e } export default caught;`)
+  add(`function f(){return\n(function(){});} export default f()`)
+  add(`function f(){return /*\n*/ (class {});} export default f()`)
   add(`function read() { return(1 + 2) * 3; } export default read();`)
   add(`function read() { return(4, 5); } export default read();`)
   add(`function read() { return(/* gap */value) => value + 1; } export default read()(2);`)
