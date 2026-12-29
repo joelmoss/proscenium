@@ -55,47 +55,60 @@ pub fn identifier_len(s: &str, jsx: bool) -> usize {
     i
 }
 
-fn number(bytes: &[u8]) -> Result<usize> {
-    let mut i = 0;
+// Every run, including the one after a separator, needs a digit of the same radix.
+fn digits(bytes: &[u8], mut i: usize, radix: u32) -> Result<usize, &'static str> {
+    loop {
+        let start = i;
+        while bytes.get(i).is_some_and(|&b| (b as char).is_digit(radix)) {
+            i += 1;
+        }
+        if i == start {
+            return Err("missing digits");
+        }
+        if bytes.get(i) != Some(&b'_') {
+            return Ok(i);
+        }
+        i += 1;
+    }
+}
+
+fn number(source: &str) -> Result<usize, &'static str> {
+    let bytes = source.as_bytes();
     let radix = match bytes {
         [b'0', b'x' | b'X', ..] => 16,
         [b'0', b'b' | b'B', ..] => 2,
         [b'0', b'o' | b'O', ..] => 8,
         _ => 10,
     };
-    if radix != 10 {
-        i = 2;
-    }
-    let start = i;
-    while i < bytes.len() && ((bytes[i] as char).is_digit(radix) || bytes[i] == b'_') {
-        i += 1;
-    }
-    if i == start && (radix != 10 || bytes[i] != b'.') {
-        return Err("missing digits".into());
-    }
+    let mut i = if radix != 10 {
+        digits(bytes, 2, radix)?
+    } else {
+        match bytes[0] {
+            b'0' => 1, // A leading zero is the entire integer part in module code.
+            b'.' => 0, // The lexer already saw a digit after the dot.
+            _ => digits(bytes, 0, 10)?,
+        }
+    };
     if bytes.get(i) == Some(&b'n') {
-        return Ok(i + 1);
-    }
-    if radix == 10 && bytes.get(i) == Some(&b'.') {
         i += 1;
-        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+    } else if radix == 10 {
+        if bytes.get(i) == Some(&b'.') {
             i += 1;
+            if bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i = digits(bytes, i, 10)?;
+            }
+        }
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            i += 1;
+            if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            i = digits(bytes, i, 10)?;
         }
     }
-    if radix == 10 && matches!(bytes.get(i), Some(b'e' | b'E')) {
-        i += 1;
-        if matches!(bytes.get(i), Some(b'+' | b'-')) {
-            i += 1;
-        }
-        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            return Err("missing exponent".into());
-        }
-        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-            i += 1;
-        }
-    }
-    if i < bytes.len() && word(bytes[i]) {
-        return Err("invalid numeric suffix".into());
+    // The same boundary applies to BigInts: `1n in obj` cannot lose the first space.
+    if matches!(bytes.get(i), Some(b'0'..=b'9' | b'\\')) || identifier(&source[i..]) {
+        return Err("invalid numeric suffix");
     }
     Ok(i)
 }
@@ -186,8 +199,9 @@ impl<'a> Lexer<'a> {
                 }
                 n
             }
-            b'0'..=b'9' => number(bytes)?,
-            b'.' if bytes.get(1).is_some_and(u8::is_ascii_digit) => number(bytes)?,
+            b'0'..=b'9' | b'.' if first != b'.' || bytes.get(1).is_some_and(u8::is_ascii_digit) => {
+                number(s).map_err(|reason| format!("{reason} at byte {}", self.size - s.len()))?
+            }
             b'\'' | b'"' => {
                 let mut i = 1;
                 loop {

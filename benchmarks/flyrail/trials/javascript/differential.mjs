@@ -279,6 +279,38 @@ async function checkEscapes(cases) {
     'tag`ok${1}' + escape + '${2}tail`', 'tag`ok${`' + escape + '`}`',
     '`outer${tag`' + escape + '`[1][0]}`',
   ]).map((expr, i) => ({ path: `escape-${i}.js`, source: `${tag}export default ${expr};` }))
+  await checkLiteralValues(files)
+  checkDiscovery(files.concat(cases.filter(({ family }) =>
+    family.startsWith('literal/') || family === 'invalid/token-string' || family === 'invalid/token-template')))
+}
+
+// Keep the same digit runs on both sides of a radix, decimal point or exponent
+// boundary. V8 supplies both the syntax verdict and the value, including BigInts.
+async function checkNumbers(cases) {
+  const numbers = [
+    '0', '0n', '00', '08', '01n', '0_1', '0_0n', '0.0_1', '0.e2', '0e0_1',
+    '1_000', '1__0', '1_', '1_.2', '1._2', '1.2_', '1.2__3', '.1_2', '.1_', '1_2.3_4e+0_2',
+    '1_e2', '1e_2', '1e2_', '1e2__3', '1e+_2', '1e-2_3', '.5E+2', '1.e-3', '1e400', '-0',
+    '12_3n', '1_n', '1.0n', '1.n', '.5n', '1e2n', '1nn', '1n2', '1nπ', '1n$',
+    '1nin {}', '1n in {}', '1in []', '1 in []', '1/*gap*/in []', '1\\u0061', '1π',
+    '1.toString()', '1..toString()', '1 .toString()', '1n.toString()', '1e2.toString()',
+    '0xFF.toString()', '0b1n.toString()', '.5.toString()', 'true?.5:.25', '1?.valueOf()',
+    '({1_0: 1, 0xFn: 2, .5: 3})', '({0b_1: 0})',
+  ]
+  for (const [prefix, digit, invalid] of [['0b', '1', '2'], ['0o', '7', '8'], ['0x', 'F', 'G']]) {
+    for (const start of [prefix, prefix.toUpperCase()]) {
+      for (const end of ['', digit, invalid, `_${digit}`, `${digit}_`, `${digit}__0`, `${digit}_0`,
+        `${digit}_${invalid}`, `${digit}${invalid}`, `${digit}n`, `${digit}_0n`, `${digit}_n`, `${digit}n0`]) {
+        numbers.push(start + end)
+      }
+    }
+  }
+  const files = numbers.map((expr, i) => ({ path: `number-${i}.js`, source: `export default ${expr};` }))
+  await checkLiteralValues(files)
+  checkDiscovery(files.concat(cases.filter(({ family }) => family === 'invalid/token-number')))
+}
+
+async function checkLiteralValues(files) {
   const output = run('flyrail', JSON.stringify(files), 0, 'differential')
   for (const [i, { source }] of files.entries()) {
     const valid = parses(source)
@@ -287,8 +319,6 @@ async function checkEscapes(cases) {
     const expected = await observe(source)
     for (const mode of modes) assert.deepEqual(await observe(output[i][mode]), expected, source)
   }
-  checkDiscovery(files.concat(cases.filter(({ family }) =>
-    family.startsWith('literal/') || family === 'invalid/token-string' || family === 'invalid/token-template')))
 }
 
 function checkDiscovery(files) {
@@ -308,6 +338,7 @@ const comparable = {}
 const programs = generated()
 checkRegExpLiterals(programs.js)
 await checkEscapes(programs.js)
+await checkNumbers(programs.js)
 for (const [name, files] of Object.entries(programs)) comparable[name] = await compare(name, files, true)
 const rows = Object.entries(results).map(([group, { counts }]) => ({ group, ...counts }))
 console.table(rows, ['group', 'total', 'valid', 'rejected', 'invalid', 'acceptedInvalid', 'disputed', 'badReadable', 'badCompact'])
@@ -333,7 +364,7 @@ for (const [name, family] of Object.entries(results.js.families)) {
 
 for (const name of [
   'invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement',
-  'invalid/token-regexp', 'invalid/token-string', 'invalid/token-template',
+  'invalid/token-regexp', 'invalid/token-string', 'invalid/token-template', 'invalid/token-number',
 ]) {
   assert.equal(results.js.families[name].acceptedInvalid, 0, name)
 }

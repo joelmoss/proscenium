@@ -1338,3 +1338,49 @@ The measurements cover native parsing and printing, not Rails request latency.
 **Next experiment:** finish the literal checks with numeric syntax. Flyrail still
 accepts eight invalid generated numbers. Check separators, radix prefixes, BigInt
 suffixes and where the next token can start without changing how valid numbers print.
+
+## Numeric literals in Flyrail
+
+The [lexer](../../benchmarks/flyrail/trials/javascript/src/lexer.rs) checks digit
+runs without converting the source to a number. A separator needs a digit of the
+same radix on each side. In module code an initial zero completes the decimal
+integer part, so `0.5`, `0e2` and `0n` are legal but `01`, `0_1` and `01n` are not.
+A BigInt suffix can only follow an integer. The lexer checks the boundary after
+the suffix too, so `1n in obj` cannot be written as `1nin obj`. See the
+[ECMAScript numeric grammar](https://tc39.es/ecma262/multipage/ecmascript-language-lexical-grammar.html#sec-literals-numeric-literals).
+
+Both discovery and transformation rejected all 28 invalid generated numbers.
+Seven misplaced separators and one BigInt with a leading zero previously passed.
+The same change caught three other strict mode cases and 22 TC39 cases with
+leading zeros. Across 10,376 inputs, invalid programs accepted fell from 125 to
+92. The same 25 valid inputs were rejected. No correct classification changed.
+
+The [differential runner](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+also compares 137 numeric examples with V8 outside the timing corpus. They include
+both cases of each radix prefix, separators within fractions and exponents, BigInts,
+property access and a conditional followed by a decimal fraction. For valid examples
+it compares the value of the original program with both printed versions.
+
+### Cost and checks
+
+Median change in native time relative to `d03f047373` within 21 paired rounds.
+Binary order was randomised in each round. Negative means faster.
+
+| Input | Passes per round | Discovery | Compact |
+| --- | ---: | ---: | ---: |
+| 11 fixture JS files | 64 | 0.0% | −0.6% |
+| 10 fixture JSX files | 64 | −0.4% | −0.9% |
+| 64 Rails JS files | 3 | −0.6% | −1.0% |
+| 64 Rails JSX files | 3 | −0.9% | −1.1% |
+| 71 generated literal files | 16 | +0.4% | −0.3% |
+
+The small differences do not establish a speedup. All five samples kept identical
+dependency lists, output bytes, location maps and binding counts. All 1,425 valid
+modules from eight Rails checkouts still transformed. Private code was not executed.
+The regular checks passed 4,024 execution comparisons, 41 dependency probes,
+90 scope probes and 12 Chromium checks.
+
+**Next experiment:** check the 13 invalid generated expressions that Flyrail still
+accepts. Five mix `??` with `&&` or `||` without the required parentheses. Seven
+put a unary expression on the left of `**`. The last uses `new import("x")`.
+Preserve valid grouping and evaluation order in both output modes.
