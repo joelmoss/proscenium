@@ -11,8 +11,19 @@ import { checkouts, generated, grammar, revision } from './inputs.mjs'
 const samples = Number(process.argv[2])
 const destination = process.argv[3]
 const modes = ['readable', 'compact']
-const environment = { ...await build(), node: process.version, v8: process.versions.v8, revision }
+const { v8, unicode } = process.versions
+const environment = { ...await build(), node: process.version, v8, unicode, revision }
 const results = {}
+
+// Independent readings of the checksum-pinned corpus, documented in docs/plans/asset-compiler.md.
+// Keep V8's raw verdicts even when the module grammar allows the input.
+const reviewedModules = new Map([
+  ['pass/40215319424a8227.js', 'module operators'],
+  ['pass/47094fe8a994b7de.js', 'module operators'],
+  ['pass/8c56cf12f007a392.js', 'module operators'],
+  ['fail/c060a3014ad24dfd.js', 'Unicode 18 identifier'],
+])
+const compatibility = []
 
 // Use the module grammar even for historical script tests. Parsing neither resolves imports
 // nor runs the code. For JSX, require Oxc and the pinned esbuild fork to agree on acceptance.
@@ -147,18 +158,20 @@ async function compare(group, files, executable = false) {
       }
       if (executable) assert.equal(valid, file.valid, `Incorrect generator label: ${file.path}\n${file.source}`)
       const accepted = !Object.hasOwn(pair, 'error')
-      if (!valid) {
-        record('invalid')
-        if (accepted) record('acceptedInvalid')
-        continue
+      record(valid ? 'valid' : 'invalid')
+      if (!valid && accepted) record('acceptedInvalid')
+      if (valid && !accepted) record('rejected', { error: pair.error })
+
+      const basis = group === 'tc39' && reviewedModules.get(file.path)
+      if (!basis && (!valid || !accepted)) continue
+      const readable = accepted ? parses(pair.readable) : null
+      const compact = accepted ? parses(pair.compact) : null
+      if (basis) {
+        compatibility.push({ path: file.path, basis, standardValid: true, flyrailAccepted: accepted,
+          v8Input: valid, v8Readable: readable, v8Compact: compact })
+        // A runtime with older tables cannot read the original identifier in either output.
+        if (!accepted || (!valid && basis === 'Unicode 18 identifier')) continue
       }
-      record('valid')
-      if (!accepted) {
-        record('rejected', { error: pair.error })
-        continue
-      }
-      const readable = parses(pair.readable)
-      const compact = parses(pair.compact)
       if (!readable) record('badReadable', { emitted: pair.readable })
       if (!compact) record('badCompact', { emitted: pair.compact })
       if (!executable) continue
@@ -581,6 +594,41 @@ async function checkDeclarations(cases) {
   assert.deepEqual(result.edges, [{ kind: 'require', path: 'visible' }])
 }
 
+// V8 rejects the adjacent operators in the input. Use a spaced reference and observe
+// the mutation as well as the comparison, including inside a JSX expression.
+async function checkOperatorSpacing() {
+  const files = []
+  const gaps = ['', ' ', '/**/', '\n']
+  for (const left of gaps) {
+    for (const right of gaps) {
+      const value = `[0<${left}!${right}--π, π]`
+      files.push(
+        { path: 'operators.js', source: `let π = 1; export default ${value}` },
+        { path: 'operators.jsx', source: `let π = 1; export default (<i data={${value}}/>).props.data` },
+      )
+    }
+  }
+  const expected = await observe('let x = 1; export default [0 < !(--x), x]')
+  const input = JSON.stringify(files)
+  const discovery = run('flyrail', input)
+  const output = run('flyrail', input, 0, 'both')
+  for (const [i, { source }] of files.entries()) {
+    assert.ok(discovery[i].ok, source)
+    const original = Buffer.from(source).indexOf('--')
+    for (const mode of modes) {
+      const code = output[i][mode]
+      assert.ok(parses(code), `${mode}: ${code}`)
+      assert.deepEqual(await observe(code), expected, `${mode}: ${source}`)
+      const generated = Buffer.from(code).indexOf('--')
+      assert.ok(output[i][`${mode}Map`].some(([at, from]) => at === generated && from === original), code)
+    }
+  }
+  await checkValues([
+    { path: 'literal.js', source: 'export default ["<!--", /<!--/.source, `<!--`, `<!--${42}<!--`]' },
+    { path: 'operators.js', source: 'let b = 1; export default [0 < !- -b, b-- > 0, b]' },
+  ])
+}
+
 async function checkValues(files) {
   const output = run('flyrail', JSON.stringify(files), 0, 'differential')
   for (const [i, { source }] of files.entries()) {
@@ -601,6 +649,7 @@ function checkDiscovery(files) {
 
 console.log(environment)
 await checkModuleGraph()
+await checkOperatorSpacing()
 await compare('tc39', grammar())
 const applicationFiles = Object.entries(await application()).flatMap(([family, files]) => files.map(file => ({ ...file, family })))
 await compare('fixtures', applicationFiles)
@@ -618,7 +667,10 @@ await checkSuspension(programs.js)
 await checkDeclarations(programs.js)
 for (const [name, files] of Object.entries(programs)) comparable[name] = await compare(name, files, true)
 const rows = Object.entries(results).map(([group, { counts }]) => ({ group, ...counts }))
+console.log('Reference verdicts (V8 modules for JS, Oxc and esbuild for JSX)')
 console.table(rows, ['group', 'total', 'valid', 'rejected', 'invalid', 'acceptedInvalid', 'disputed', 'badReadable', 'badCompact'])
+console.log('Reviewed module grammar and V8 compatibility (included in reference counts)')
+console.table(compatibility)
 console.table(rows.filter(row => Object.hasOwn(comparable, row.group)),
   ['group', 'executed', 'runtimeDispute', 'readableMismatch', 'compactMismatch', 'modesDiffer'])
 for (const name of Object.keys(comparable)) {
@@ -631,7 +683,10 @@ for (const name of Object.keys(comparable)) {
 }
 const timings = {}
 for (const [name, files] of Object.entries(comparable)) timings[name] = measure(files)
-if (destination) await writeFile(destination, JSON.stringify({ environment, results, timings }, null, 2) + '\n', { flag: 'wx' })
+if (destination) await writeFile(destination, JSON.stringify({ environment, results, compatibility, timings }, null, 2) + '\n', { flag: 'wx' })
+
+assert.equal(compatibility.length, reviewedModules.size)
+for (const row of compatibility) assert.equal(row.flyrailAccepted, row.standardValid, row.path)
 
 // Reject every invalid generated module. Some valid JS families still contain
 // unsupported syntax, so require execution only where the parser covers them.

@@ -399,6 +399,11 @@ impl<'a> Plan<'a> {
                     out.push(' ');
                 }
             }
+            // V8 rejects `<!--` in modules even when it means three operators. The input
+            // may have no gap at all, or compact mode may have just removed the last one.
+            if matches!(t.text, Text::Source("--")) && out.ends_with("<!") {
+                out.push(' ');
+            }
             if let Some(map) = &mut locations {
                 map.push([out.len(), offset]);
             }
@@ -459,6 +464,6 @@ fn separate(a: u8, b: u8) -> bool {
         || (a.is_ascii_digit() && b == b'.')
         || matches!(
             (a, b),
-            (b'+', b'+') | (b'-', b'-') | (b'/', b'/' | b'*') | (b'?', b'?') | (b'<', b'!')
+            (b'+', b'+') | (b'-', b'-') | (b'/', b'/' | b'*') | (b'?', b'?')
         )
 }
