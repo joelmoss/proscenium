@@ -4,7 +4,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildRust } from './run.mjs'
 
-const modes = ['separate', 'combined', 'adaptive']
+function entries(count, layout) {
+  const fifth = count / 5
+  const first = Array.from({ length: count }, (_, i) => i)
+  let second
+  if (layout === 'interleaved') {
+    second = first.map(i => i % 5 < 3 ? i : count + 2 * Math.floor(i / 5) + i % 5 - 3)
+  } else if (layout === 'shifted') {
+    const unique = first.slice(fifth).map(i => count + i - fifth)
+    second = [...unique.slice(0, 2 * fifth), ...first.slice(-fifth), ...unique.slice(2 * fifth)]
+  } else {
+    second = first.map(i => i >= 2 * fifth && i < 4 * fifth ? i + 3 * fifth : i)
+  }
+  return { first, second }
+}
 
 async function network(page, latency, mbps) {
   // Playwright routing would disable the HTTP cache. Observe actual network responses instead.
@@ -38,7 +51,7 @@ function inspect() {
   })
   return {
     ms: navigation.loadEventEnd, html: navigation.responseEnd,
-    requests: sheets.length, order, items,
+    links: sheets.map(sheet => sheet.href), order, items,
     winner: getComputedStyle(document.documentElement).getPropertyValue('--winner').trim(),
     minimum: getComputedStyle(document.querySelector('li:nth-child(3)')).minInlineSize,
   }
@@ -50,23 +63,29 @@ async function edit(path, before, after) {
   await writeFile(path, source.replace(before, after))
 }
 
-async function session(page, worker, count, mode, options, record) {
+async function session(page, count, mode, options, withWorker, library, record) {
+  const { layout, pageLocal, restart } = options
   const responses = await network(page, options.latency, options.mbps)
-  const fifth = count / 5
-  const first = Array.from({ length: count }, (_, i) => i)
-  const second = first.map(i => i >= 2 * fifth && i < 4 * fifth ? i + 3 * fifth : i)
+  const pages = entries(count, layout)
+  const newModules = pages.second.filter(id => id >= count).length
+  const accent = id => layout === 'interleaved' ? id % 5 === 0 : id < count / 5
+  const urls = new Map()
   let width = '80px'
   let radius = '9px'
-  async function visit(step, section, ids, expected) {
+  async function visit(worker, step, section, expected) {
+    const ids = pages[section]
     responses.length = 0
     const response = await page.goto(`${worker.origin}/roster?section=${section}&visit=${step}`)
     assert.equal(response.status(), 200)
-    const { ms, html, requests, order, items, winner, minimum } = await page.evaluate(inspect)
+    const { ms, html, links, order, items, winner, minimum } = await page.evaluate(inspect)
+    const requests = links.length
+    if (urls.has(section)) assert.deepEqual(links, urls.get(section), `${step}: group URLs changed`)
+    else urls.set(section, links)
     assert.ok(ms > 0)
     assert.deepEqual(order, ids.map(String))
     assert.equal(winner, String(ids.at(-1)))
-    assert.deepEqual(items, ids.map(id => [String(id), id < fifth ? radius : '7px']))
-    assert.equal(minimum, width)
+    assert.deepEqual(items, ids.map(id => [String(id), accent(id) ? radius : '7px']))
+    if (ids[2] === 2) assert.equal(minimum, width)
     assert.equal(requests, responses.length, `${step}: CSS response count`)
     if (mode === 'separate') assert.equal(requests, count)
     if (mode === 'combined') assert.equal(requests, 1)
@@ -76,28 +95,63 @@ async function session(page, worker, count, mode, options, record) {
     const validated = responses.filter(r => r.statusCode === 304).length
     assert.ok(responses.every(r => r.statusCode === (r.bytes ? 200 : 304)))
     assert.equal(compiled, expected, `${step}: unexpected rebuilds`)
-    if (step === 'return' || (step === 'revisit' && mode !== 'combined')) assert.equal(validated, requests)
-    if (step === 'overlap' && mode !== 'combined') assert.ok(validated > 0 && validated < requests)
+    if (['return', 'repeat', 'freshB', 'freshA'].includes(step)) assert.equal(validated, requests)
+    if (step === 'overlap') {
+      const prior = new Set(urls.get('first'))
+      assert.equal(validated, links.filter(link => prior.has(link)).length)
+    }
     if (step === 'cold') assert.equal(validated, 0)
     if (step === 'local') assert.equal(validated, requests - 1)
-    record(`${count} ${mode} ${step}`, { ms, html, requests, validated, compiled, bytes })
+    if (step === 'revisit' && !pageLocal && mode !== 'combined') assert.equal(validated, requests)
+    const result = { ms, html, requests, validated, compiled, bytes }
+    if (!pageLocal) record(`${count} ${mode} ${step}`, result)
+    return result
   }
 
-  await visit('cold', 'first', first, count)
-  await visit('overlap', 'second', second, 2 * fifth)
-  await visit('return', 'first', first, 0)
-  // Choose a normal sized control, not the larger variant collection at the start of the page.
-  await edit(join(worker.root, 'app/roster/m2.module.css'), '5rem', '6rem')
-  width = '96px'
-  await visit('local', 'first', first, 1)
-  await edit(join(worker.root, 'app/accent.css'), '9px', '8px')
-  radius = '8px'
-  await visit('mixin', 'first', first, fifth)
-  // Both changes affect the other page too. A stale page-sized cache must not mask them.
-  await visit('revisit', 'second', second, 0)
+  async function edits(worker) {
+    // Choose a normal sized control, not the larger variant collection at the start of the page.
+    await edit(join(worker.root, 'app/roster/m2.module.css'), '5rem', '6rem')
+    width = '96px'
+    await visit(worker, 'local', 'first', 1)
+    await edit(join(worker.root, 'app/accent.css'), '9px', '8px')
+    radius = '8px'
+    await visit(worker, 'mixin', 'first', count / 5)
+    // Only B's own consumers of the edited mixin have not already rebuilt on A.
+    const pending = pages.second.filter(id => id >= count && accent(id)).length
+    await visit(worker, 'revisit', 'second', pending)
+  }
+
+  const args = [library, mode, String(count), layout]
+  const original = await withWorker('scale', async worker => {
+    const cold = await visit(worker, 'cold', 'first', count)
+    const overlap = await visit(worker, 'overlap', 'second', newModules)
+    const back = await visit(worker, 'return', 'first', 0)
+    if (!pageLocal) return edits(worker)
+
+    const repeat = await visit(worker, 'repeat', 'second', 0)
+    const visits = { cold, overlap, back, repeat }
+    const sum = key => Object.values(visits).reduce((n, v) => n + v[key], 0)
+    record(`${count} ${layout} ${mode}`, { visits, ms: sum('ms'), bytes: sum('bytes'),
+      requests: sum('requests'), validated: sum('validated'), compiled: sum('compiled') })
+    return worker
+  }, ...args)
+
+  if (!restart) return
+  // Shut the first process down, reuse only its origin and Chromium cache, and request B first.
+  // A cold server must rebuild the bytes, yet every URL should validate against the prior ETag.
+  await withWorker('scale', async worker => {
+    assert.notEqual(worker.root, original.root)
+    assert.equal(worker.origin, original.origin)
+    await visit(worker, 'freshB', 'second', count)
+    await visit(worker, 'freshA', 'first', newModules)
+    await edits(worker)
+  }, ...args, new URL(original.origin).port)
 }
 
 export async function adaptive(browser, samples, withWorker, values, record) {
+  const pageLocal = Boolean(values['page-local'])
+  const modes = pageLocal ? ['combined', 'adaptive', 'local'] : ['separate', 'combined', 'adaptive']
+  const layouts = pageLocal ? ['shared', 'shifted', 'interleaved'] : ['shared']
   const sizes = (values.modules ?? '100,250,500').split(',').map(Number)
   const latency = Number(values.latency ?? 20)
   const mbps = Number(values.mbps ?? 10)
@@ -112,19 +166,21 @@ export async function adaptive(browser, samples, withWorker, values, record) {
       const order = [...modes.slice(i % modes.length), ...modes.slice(0, i % modes.length)]
       for (const count of sizes) {
         console.log(`Sample ${i + 1}/${samples}: ${count} modules at ${latency} ms, ${mbps || 'unlimited'} Mbps`)
-        for (const mode of order) {
-          await withWorker('scale', async worker => {
+        for (const layout of layouts) {
+          for (const mode of order) {
+            const restart = mode === 'local' && i === 0
             const page = await browser.newPage()
             try {
-              await session(page, worker, count, mode, { latency, mbps }, record)
+              await session(page, count, mode, { latency, mbps, layout, pageLocal, restart },
+                withWorker, library, record)
             } finally {
               await page.close()
             }
-          }, library, mode, String(count))
+          }
         }
       }
     }
-    return { compiler: 'rust', modes, sizes, latency, mbps }
+    return { compiler: 'rust', modes, layouts, sizes, latency, mbps }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

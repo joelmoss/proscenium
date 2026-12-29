@@ -528,6 +528,88 @@ applies to source, not output. Scoping and expansion made its group larger.
 Use adaptive groups as the next comparison for large entries, not as a universal default. The
 trial favours reuse because it has long shared runs, two edits and uncompressed CSS. It measures
 Puma over local HTTP with browser throttling, not production delivery over HTTP/2 with immutable
-URLs. It does not establish an optimal group size. Next compare a page local rule that needs no
-knowledge of other pages against this one. Include interleaved modules, lower overlap and visits
-without edits. A development worker should not have to discover every page before serving the first.
+URLs. It does not establish an optimal group size. The [next trial](#grouping-one-page-at-a-time)
+tests whether a worker can recover the benefit without discovering other pages first.
+
+## Grouping one page at a time
+
+The [local rule](../../benchmarks/flyrail/trials/local_grouping.rb) takes only the ordered public
+paths on the current page. It never reads another entry, stats a file or remembers an earlier
+request. The rule runs after the Rails view registers its modules. The benchmark still generates
+the fixture files up front, but it does not precompile them.
+
+Within each directory, slide a window of 32 consecutive modules along the list. Rank each path
+by the first eight bytes of its SHA256 digest. Start a group before the lowest ranked path in each
+window, keeping the first in a tie. Keep a boundary only once. A run of 32 modules or fewer stays
+together. The number 32 limits modules, not bytes.
+
+For example, adding a toolbar at the start of a page shifts every subsequent position. A rule that
+starts a new group every 32 positions can then change every URL. A window wholly inside an unchanged
+section still contains the same paths and chooses the same boundary. Two such boundaries can
+preserve an entire group. Sharing a few isolated modules does not guarantee any shared response.
+
+### Comparison
+
+The [driver](../../benchmarks/flyrail/trials/adaptive.mjs) compares one sheet per page, the
+previous rule with both pages known, and the local rule. It navigates A, B, A, B without edits,
+using one Chromium cache. Each sequence starts in a new worker and browser context. The three
+[layouts](../../benchmarks/flyrail/trials/scale.rb) use the same module templates:
+
+* Shared ends. The first 40% and last 20% of the two lists match.
+* Shifted. Only the last 20% of A is shared. It appears in the middle of B.
+* Interleaved. Three modules out of every five match. The other two differ. Mixin consumers
+  are also spread through the list rather than confined to the beginning.
+
+```sh
+bundle exec ruby bench.rb flyrail --page-local --samples 3 --modules 100,250,500 \
+  --latency 20 --mbps 10 --json tmp/flyrail-local.json
+```
+
+The separate worker check is outside the timings. After the four navigations, stop Rails and
+start a new process on the same port under a different installation path. Keep the browser open.
+Visit B first, then A. The server must compile from an empty cache, but every stylesheet URL must
+match and every response must validate the previous worker's ETag with HTTP 304. Finally edit one
+control and a mixin, then visit B again. Check the module order, computed styles and number of
+rebuilds, including any consumers of the changed mixin present only on B.
+
+### Results without edits
+
+The local rule reproduced the same groups on all nine worker replacements. In each case Chromium
+received 304s for every stylesheet on both pages, despite the new installation path and the reversed
+request order. The checks after the edits also passed. Stable URLs did not require sharing a cache
+or enumerating pages at boot.
+
+The table shows median total milliseconds for four navigations over three runs at 20 ms latency
+and 10 Mbps. The worker replacements and edits are outside those totals. The column headed "Both
+pages known" uses the earlier size and dependency rule. It is a comparison of policies, not a
+measurement of page discovery cost. That rule gets the two entry lists before timing starts.
+
+| Modules | Layout | One sheet | Both pages known | Current page only |
+| ---: | --- | ---: | ---: | ---: |
+| 100 | Shared ends | 380.2 | 344.3 | 389.2 |
+| 100 | Shifted | 373.7 | 376.9 | 396.0 |
+| 100 | Interleaved | 374.8 | 834.0 | 400.5 |
+| 250 | Shared ends | 608.8 | 563.3 | 609.1 |
+| 250 | Shifted | 604.5 | 633.7 | 683.1 |
+| 250 | Interleaved | 612.6 | 1,803.9 | 705.9 |
+| 500 | Shared ends | 1,044.0 | 929.1 | 1,062.5 |
+| 500 | Shifted | 1,057.9 | 1,084.7 | 1,199.8 |
+| 500 | Interleaved | 1,044.1 | 3,485.1 | 1,261.0 |
+
+The length of each shared section mattered more than the percentage of shared modules alone.
+On the first visit to B with 500 modules, the local rule reused 15 of 27 groups with shared ends.
+It reused 3 of 28 when the shared section moved and none of 29 when the modules were interleaved.
+With interleaving, the earlier rule made 200 requests per page to keep the short shared runs
+separate. That cost more than downloading the same CSS again.
+
+With shared ends, the local rule cut the CSS body on the first visit to B from 472,941 to 207,291
+bytes. That navigation took about 286 ms instead of 442 ms. But on the next two visits the
+browser still had to validate 25 and 27 links. Neither visit needed CSS body bytes. Both were
+slower than validating one sheet.
+
+Keep the local rule as a way to find reusable boundaries, not as the default delivery policy.
+One sheet had a lower median than the local rule in every sequence without edits. The trials used
+different group counts and uncompressed CSS on Puma, not immutable assets over HTTP/2. Next test
+whether versioned URLs can avoid validation round trips. Include the cost of reading the current
+page's inputs before sending HTML, and check that an edit between HTML and CSS requests cannot
+put new bytes under an old URL. Do not require a site scan or a development build.

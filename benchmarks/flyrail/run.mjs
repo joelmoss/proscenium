@@ -16,14 +16,16 @@ const { values } = parseArgs({ options: {
   trials: { type: 'boolean' },
   aggregate: { type: 'boolean' },
   adaptive: { type: 'boolean' },
+  'page-local': { type: 'boolean' },
   modules: { type: 'string' },
   latency: { type: 'string' },
   mbps: { type: 'string' },
   json: { type: 'string' },
 } })
-assert.ok(!values.aggregate || (!values.trials && !values.idle), 'Run --aggregate separately')
-assert.ok(!values.adaptive || (!values.aggregate && !values.trials && !values.idle), 'Run --adaptive separately')
-assert.ok(values.adaptive || !(values.modules || values.latency || values.mbps), 'Use network and module options with --adaptive')
+const scale = values.adaptive || values['page-local']
+const experiments = [values.trials, values.aggregate, values.adaptive, values['page-local']].filter(Boolean)
+assert.ok(experiments.length <= 1 && (!(scale || values.aggregate) || !values.idle), 'Run each experiment separately')
+assert.ok(scale || !(values.modules || values.latency || values.mbps), 'Use network and module options with --adaptive or --page-local')
 const samples = Number(values.samples)
 assert.ok(Number.isSafeInteger(samples) && samples > 0, '--samples must be a positive integer')
 const pages = ['disclosure', 'catalog', 'counter', 'board', 'roster']
@@ -147,7 +149,7 @@ function report() {
       'p95 ms': times[Math.ceil(times.length * 0.95) - 1].toFixed(2),
       'min ms': times[0].toFixed(2), 'max ms': times.at(-1).toFixed(2),
       'requests (first)': results[0].requests ?? '', 'bytes (first)': results[0].bytes ?? '',
-      ...(values.adaptive && { '304s': results[0].validated, compiled: results[0].compiled }),
+      ...(scale && { '304s': results[0].validated, compiled: results[0].compiled }),
     }
   }
   if (values.trials) {
@@ -169,11 +171,11 @@ try {
     const { aggregate } = await import('./trials/aggregate.mjs')
     environment.aggregate = await aggregate(browser, samples, withWorker, navigate, record)
   }
-  if (values.adaptive) {
+  if (scale) {
     const { adaptive } = await import('./trials/adaptive.mjs')
     environment.adaptive = await adaptive(browser, samples, withWorker, values, record)
   }
-  const baseline = !values.trials && !values.aggregate && !values.adaptive
+  const baseline = experiments.length === 0
   for (let i = 0; baseline && i < samples; i++) {
     console.log(`Sample ${i + 1}/${samples}`)
     for (const name of i % 2 ? pages.toReversed() : pages) {

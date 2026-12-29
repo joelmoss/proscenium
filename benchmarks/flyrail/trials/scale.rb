@@ -2,6 +2,7 @@
 
 require_relative 'delivery'
 require_relative 'grouping'
+require_relative 'local_grouping'
 
 module Flyrail
   # Synthetic Rails component pages, using the original control and card sources. Only the
@@ -10,7 +11,7 @@ module Flyrail
     module Page
       def index
         delivery = request.env.fetch('flyrail.delivery')
-        paths = delivery.entries.fetch(params.fetch(:section))
+        paths = delivery.paths(params.fetch(:section))
         @classes = paths.map do |path|
           helpers.css_module(:item, path: Rails.root.join(path.delete_prefix('/')))
         end
@@ -21,13 +22,34 @@ module Flyrail
       end
     end
 
-    attr_reader :entries
-
-    def initialize(app, library, mode, count)
+    def initialize(app, library, mode, count, layout)
       super(app, library, [], mode != 'separate')
       FileUtils.cp(File.join(__dir__, 'scale.html.erb'), Rails.root.join('app/views/pages'))
-      @entries = generate(count)
-      @grouping = Grouping.new(@entries.values, @sheets) if mode == 'adaptive'
+      @count = count
+      @layout = layout
+      @modules = generate(count)
+      @grouping = LocalGrouping.new if mode == 'local'
+      @grouping = Grouping.new([paths('first'), paths('second')], @sheets) if mode == 'adaptive'
+    end
+
+    # Only the all-pages comparison asks for either list before a page is rendered.
+    def paths(section)
+      return @modules.first(@count) if section == 'first'
+
+      fifth = @count / 5
+      case @layout
+      when 'shared'
+        @modules.first(2 * fifth) + @modules.last(2 * fifth) + @modules[4 * fifth, fifth]
+      when 'shifted'
+        # Move A's last fifth into the middle of B. A fixed offset from page start cannot
+        # reliably locate the same groups in both lists.
+        @modules[@count, 2 * fifth] + @modules[4 * fifth, fifth] + @modules.last(2 * fifth)
+      when 'interleaved'
+        Array.new(@count) do |i|
+          block, offset = i.divmod(5)
+          offset < 3 ? @modules[i] : @modules[@count + (2 * block) + offset - 3]
+        end
+      end
     end
 
     private
@@ -52,12 +74,13 @@ module Flyrail
       shared = Rails.root.join('app/shared.css')
       accent = Rails.root.join('app/accent.css')
       accent.write(shared.read.sub('7px', '9px'))
-      # Each page has a shared 40% prefix, its own 40% middle and a shared 20% suffix.
       fifth = count / 5
-      paths = Array.new(count + (2 * fifth)) do |i|
+      extra = @layout == 'shifted' ? 4 * fifth : 2 * fifth
+      Array.new(count + extra) do |i|
         name = "m#{i}.module.css"
         path = "/app/roster/#{name}"
-        dependency = i < fifth ? accent : shared
+        uses_accent = @layout == 'interleaved' ? (i % 5).zero? : i < fifth
+        dependency = uses_accent ? accent : shared
         @sheets[path] = dependency
         source = i.even? ? template.gsub('210', (i * 13 % 360).to_s) : card.dup
         # About one in sixteen modules has several additional variants, close to the sample's p95.
@@ -70,8 +93,6 @@ module Flyrail
         CSS
         path
       end
-      { 'first' => paths.first(count),
-        'second' => paths.first(2 * fifth) + paths.last(2 * fifth) + paths[4 * fifth, fifth] }
     end
   end
 end

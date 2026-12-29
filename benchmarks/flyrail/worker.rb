@@ -99,7 +99,7 @@ module Flyrail
       require_relative 'trials/scale'
       PagesController.prepend(Scale::Page)
       Proscenium::Utils.singleton_class.prepend(Delivery::Scope)
-      app = Scale.new(app, ARGV.fetch(1), ARGV.fetch(2), Integer(ARGV.fetch(3)))
+      app = Scale.new(app, ARGV.fetch(1), ARGV.fetch(2), Integer(ARGV.fetch(3)), ARGV.fetch(4))
     when 'separate', 'combined'
       require_relative 'trials/delivery'
       PagesController.prepend(Delivery::Page)
@@ -111,7 +111,9 @@ module Flyrail
       app = Delivery.new(app, ARGV.fetch(1), PagesController::SESSIONS, ARGV.first == 'combined')
     end
     server = Puma::Server.new(app, nil, { min_threads: 1, max_threads: 6 })
-    server.add_tcp_listener('127.0.0.1', 0)
+    # The page-local trial replaces the worker while keeping Chromium's origin and HTTP cache.
+    port = ARGV.first == 'scale' ? Integer(ARGV.fetch(5, 0)) : 0
+    server.add_tcp_listener('127.0.0.1', port)
     server.run
     info = { port: server.connected_ports.fetch(0), root:, build:, rails: Rails.version,
              ruby: RUBY_DESCRIPTION, puma: Puma::Const::PUMA_VERSION }
