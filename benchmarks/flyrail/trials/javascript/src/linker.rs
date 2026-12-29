@@ -10,6 +10,9 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
+pub(super) const COMMONJS: &str =
+    "FLYRAIL001: CommonJS is unsupported. Choose an ESM dependency or configure an explicit alias";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Binding {
     Local(String),

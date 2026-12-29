@@ -42,7 +42,8 @@ impl<'a> Batch<'a> {
 pub fn link(source: &str, jsx: bool) -> Result<crate::linker::Unit> {
     phase!(module);
     let mut parser = program(source, jsx, Some(TokenBuffer::default()), true)?;
-    if parser.edges.iter().any(|e| e.kind != "static") {
+    // Resolve require as an identifier first: a local function can have that name.
+    if parser.edges.iter().any(|e| e.kind == "dynamic") {
         return Err("only static ES module dependencies can be bundled".into());
     }
     let mut plan = parser.lex.plan.take().unwrap();

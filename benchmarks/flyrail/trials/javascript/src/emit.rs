@@ -648,6 +648,13 @@ impl<'a> Plan<'a> {
                 scope = self.scopes[scope].parent;
             }
             if scope == 0 {
+                if self.link.is_some() && matches!(name, "require" | "module" | "exports") {
+                    return Err(format!(
+                        "{}: free {name} at byte {}",
+                        crate::linker::COMMONJS,
+                        t.offset
+                    ));
+                }
                 t.scope = 0; // Free read: reserve even a single letter across the bundle.
             }
         }

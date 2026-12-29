@@ -3282,8 +3282,7 @@ other branches. The wider configured scan recorded 39 unresolved importer
 and request pairs before the final test-helper exclusion. Missing packages,
 computed imports and externally supplied modules can hide further uses.
 
-Next test a dependency-only conversion of the two leaf modules against
-their original APIs, preserving the exported function and its properties.
-Keep one ESM instance of React and its JSX runtimes. Report an unsupported
-CommonJS dependency with its importer chain rather than silently changing
-versions or providing a partial `require` implementation.
+The Flyrail trial rejects CommonJS with `FLYRAIL001`. The Rails loader
+reports the importer chain. The application chooses an ESM dependency
+or an explicit alias. Flyrail does not substitute packages, change
+versions or provide a `require` runtime.

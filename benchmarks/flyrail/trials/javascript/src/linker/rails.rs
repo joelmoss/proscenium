@@ -154,6 +154,9 @@ impl Project {
 
     fn load_asset(&self, file: PathBuf) -> Result<Asset, String> {
         let (root, path) = self.identity(&file)?;
+        if file.extension().is_some_and(|ext| ext == "cjs") {
+            return Err(format!("{path}: {}", super::COMMONJS));
+        }
         let source = fs::read_to_string(&file).map_err(|e| format!("{path}: {e}"))?;
         let (source, css) = match file.extension().and_then(|ext| ext.to_str()) {
             Some("css") => {
@@ -192,25 +195,38 @@ pub(crate) fn build(config: &Path, entry: &str, output: &Path) -> Result<(), Box
         &format!("/{}", entry.trim_start_matches('/')),
     )?;
     let mut seen = HashSet::from([entry.clone()]);
-    let mut pending = vec![entry];
-    let mut inputs = Vec::new();
+    // Breadth-first discovery gives a shortest importer chain even through cycles.
+    let mut pending = vec![(entry, None::<usize>)];
+    let mut inputs: Vec<Input> = Vec::new();
+    let mut parents: Vec<Option<usize>> = Vec::new();
     let mut units = Vec::new();
     let mut sheets = HashMap::new();
     while !pending.is_empty() {
         let batch: Vec<_> = std::mem::take(&mut pending)
             .into_par_iter()
-            .map(|file| project.load_asset(file))
+            .map(|(file, parent)| (project.load_asset(file), parent))
             .collect();
-        for asset in batch {
+        for (asset, parent) in batch {
             let Asset {
                 input,
                 unit,
                 deps,
                 css,
-            } = asset?;
+            } = asset.map_err(|error| {
+                let mut chain = Vec::new();
+                let mut next = parent;
+                while let Some(id) = next {
+                    chain.push(inputs[id].path.as_str());
+                    next = parents[id];
+                }
+                chain.reverse();
+                chain.push(&error);
+                chain.join(" -> ")
+            })?;
+            parents.push(parent);
             for dep in deps {
                 if seen.insert(dep.clone()) {
-                    pending.push(dep);
+                    pending.push((dep, Some(inputs.len())));
                 }
             }
             if let Some(css) = css {

@@ -90,12 +90,38 @@ function probes() {
   const classes = runInNewContext(`${read('js')};FlyrailBundle.card`).split(' ')
   assert.equal(classes.length, 2)
   for (const name of classes) assert.ok(read('css').includes(`.${name}{`), name)
+  put('app/start.js', `import './bridge.js'`)
+  put('app/bridge.js', `import 'legacy'`)
+  for (const [file, source] of [
+    ['index.js', 'module.exports = () => 1'],
+    ['index.js', 'exports.value = 1'],
+    ['index.js', 'require(\"other\")'],
+    ['index.js', 'const load = require; load(name)'],
+    ['index.cjs', 'console.log(1)'],
+  ]) {
+    put('app/node_modules/legacy/package.json', { main: file })
+    put(`app/node_modules/legacy/${file}`, source)
+    const rejected = compile(config, 'start.js')
+    assert.equal(rejected.status, 1)
+    assert.ok(rejected.stderr.includes(`/start.js -> /bridge.js -> /node_modules/legacy/${file}: FLYRAIL001`), rejected.stderr)
+    assert.match(rejected.stderr, /explicit alias/)
+  }
+  put('app/modern.js', `export function value(require, module, exports) {
+    return require(module.exports) + exports
+  }`)
+  put('app/bridge.js', `export {value} from 'legacy'`)
+  put('app/start.js', `export {value} from './bridge.js'`)
+  const explicit = put('explicit.json', { root: 'app', aliases: { legacy: '/modern.js' } })
+  const modern = compile(explicit, 'start.js')
+  assert.equal(modern.status, 0, modern.stderr)
+  assert.equal(runInNewContext(`${read('js')};FlyrailBundle.value(x=>x,{exports:4},3)`), 7)
   put('app/.proscenium/installing', '')
   assert.match(compile(config, 'view.js').stderr, /installation in progress/)
   console.log('Rails aliases, scoped conditions, context isolation, CSS ordering, Ruby class names and boundaries passed')
 }
 
 function classify(message) {
+  if (message.includes('FLYRAIL001')) return 'commonjs'
   if (/dynamic import|import\.meta|only static/.test(message)) return 'nonstatic'
   if (/top-level await/.test(message)) return 'async'
   if (/unknown gem/.test(message)) return 'gem'
