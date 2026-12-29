@@ -61,6 +61,86 @@ const cases = [
   allocationCase(false),
   allocationCase(true),
 
+  { name: 'declaration order, dead heads, split exports and ASI', pass: 'declarations', files: {
+    'entry.js': `
+      const unused = 'dead-top'
+      export const first = log.push('one'), second = log.push('two');
+      export const third = log.push('three');
+      const deadBetween = 'dead-middle';
+      export const final = first + second + third;
+      function collect() {
+        const gone = 'dead-local'; const before = log.push('before')
+        const discarded = 'dead-asi'
+        const { value } = { value: before + final };
+        let step = value; let seen = ++step;
+        var x = 3; var y = x + seen;
+        if (false) var guarded = 1; var outside = 2;
+        return [before, value, seen, y, guarded, outside];
+      }
+      export const result = collect();`,
+  }, probe: '[B.first, B.second, B.third, B.final, B.result]', absent: ['dead-top', 'dead-middle', 'dead-local', 'dead-asi'] },
+
+  { name: 'conditional returns preserve test order, lazy arms and sequences', pass: 'conditional', files: {
+    'entry.js': `
+      function choose(x) { if (log.push(x) && x) { return log.push('yes') } else { return log.push('no') } }
+      function guard(x) { if (x) return 1
+        return 2 }
+      function sequence(x) { if (x) return (log.push('a'), 3); return log.push('b'), 4 }
+      function outer(x, y) { if (x) if (y) return 5; return 6 }
+      function nested(x) { if (x) { if (x > 1) return 7; else return 8 } else return 9 }
+      export const result = [choose(0), choose(1), guard(0), guard(1), sequence(0), sequence(1),
+        outer(0, 1), outer(1, 1), nested(0), nested(1), nested(2)];`,
+  }, probe: 'B.result' },
+
+  { name: 'braces keep dangling else, lexical scope, labels and statement boundaries', pass: 'braces', files: {
+    'entry.js': `
+      function run(a, b) {
+        if (a) { if (b) log.push('both') } else { log.push('neither') }
+        if (a) { let local = b; log.push(local) }
+        let x = 0;
+        do { x++ } while (x < 2);
+        while (x < 4) { ++x }
+        exit: for (let i = 0; i < 3; i++) { if (i === 1) { break exit } log.push(i) }
+        if (a) { return x } else { return -x }
+      }
+      export const result = [run(true, false), run(false, true), run(true, true)];`,
+  }, probe: 'B.result' },
+
+  { name: 'group removal respects optional chains, for headers and sequence operands', pass: 'parentheses', files: {
+    'entry.js': `
+      function collect(...args) { return args }
+      const x = (3 + 4); const result = collect((x), (log.push('once'), x + 1), [(x * 2)]);
+      const where = { key: true };
+      for (let seen = ('key' in where); seen; seen = false) log.push('in');
+      let failure; try { failure = (null?.x).y } catch (error) { failure = error.name }
+      export const values = [result, failure, (x + 1) * 2, (null ?? x) || 0];`,
+  }, probe: 'B.values' },
+
+  { name: 'boolean coercion keeps object truthiness and evaluates the test once', pass: 'booleans', files: {
+    'entry.js': `
+      function truth(value) { if (log.push('read') && value) return true; return false }
+      function inverse(value) { if (value) { return false } else { return true } }
+      function test(value) { if (!!value) log.push('truthy'); switch (!!value) { case true: return 1; default: return 2 } }
+      export const result = [truth(0), truth({}), inverse(''), inverse([]), test(0), test('yes'), !true, !false];`,
+  }, probe: 'B.result' },
+
+  { name: 'concise returns keep objects, sequence results, directives and line breaks', pass: 'returns', files: {
+    'entry.js': `
+      const object = value => { return { value } };
+      const pair = value => { return log.push('once'), value + 1 };
+      const compute = value => { return value * 3 };
+      function done(flag) { if (flag) return 4; log.push('done'); return; }
+      const stop = () => { return
+        log.push('never') };
+      function strict() { 'use strict'; return this }
+      function read(undefined) { return undefined }
+      function local() { return undefined; var undefined = 2 }
+      function early(flag) { if (flag) { return undefined } log.push('later'); return undefined }
+      const empty = () => { return undefined };
+      export const result = [object(2), pair(3), compute(7), done(0), done(1), stop(), strict(),
+        read(42), local(), early(true), early(false), empty()];`,
+  }, probe: 'B.result' },
+
   { name: 'live parameter and body references compete for the last letter', files: {
     'entry.js': `
       export function parameter(cold, hot) {
@@ -855,12 +935,22 @@ function bundle(files) {
 }
 
 async function checkCases() {
-  for (const { name, files, reference = {}, throws, probe, absent = [], inspect } of cases) {
+  for (const { name, files, reference = {}, throws, probe, absent = [], inspect, pass } of cases) {
     const expected = observe(await native(list({ ...files, ...reference })), probe)
     assert.equal(expected.throws, throws, `${name}: unexpected native outcome`)
     const { code } = bundle(list(files))
     assert.deepEqual(observe(execute(code), probe), expected, name)
     inspect?.(code)
+    if (pass) {
+      const isolated = only => JSON.parse(execFileSync(cli, ['flyrail', '0', 'bundle', '1'], {
+        input: JSON.stringify(list(files)), env: { ...process.env, FLYRAIL_ONLY: only },
+      })).code
+      const baseline = isolated('none')
+      const compact = isolated(pass)
+      assert.deepEqual(observe(execute(baseline), probe), expected, `${name}: baseline`)
+      assert.deepEqual(observe(execute(compact), probe), expected, `${name}: ${pass} alone`)
+      assert.ok(Buffer.byteLength(compact) < Buffer.byteLength(baseline), `${name}: no reduction`)
+    }
     for (const literal of absent) assert.ok(!code.includes(literal), `${name}: retained ${literal}`)
   }
 }
@@ -915,9 +1005,9 @@ async function checkMap() {
         😀 \${inner.name}\`; export const text = ['é😀', 'marker-entry-literal', lines];
       export const outer = () => {
         const debug = false && log.push('removed before mapped local');
-        const snow = '☃😀'; return [snow, new Error('outer')][3 - 2]
+        const snow = '☃😀'; const label = 'outer'; if (!snow) return null; return [snow, new Error(label)][3 - 2]
       }; export { inner };`,
-    'lib/inner.js': `/* 😀 é */ export const mark = '𝐀☃'; export const literal = ['😀', 'marker-inner-literal'];
+    'lib/inner.js': `/* 😀 é */ export const mark = '𝐀☃'; export const literal = [mark, '😀', 'marker-inner-literal'];
       function removed() { return 'removed before mapped stack' }
       class RemovedBase {}
       class RemovedLeaf extends RemovedBase { body() { return 'removed before mapped derived' } }

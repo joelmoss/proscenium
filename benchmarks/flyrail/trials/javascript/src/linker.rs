@@ -47,6 +47,8 @@ pub struct Sites {
     patches: Vec<Patch>,
     // Byte offset and width of an unrenamed binding or free name in the compact body.
     pub reserved: Vec<(usize, usize)>,
+    // Module declaration keyword offset, width and adjacency to a like declaration.
+    pub declarations: Vec<(usize, usize, bool)>,
     parts: Vec<Part>,
 }
 

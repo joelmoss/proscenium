@@ -2812,3 +2812,80 @@ graphs and checked four source positions. All five workloads passed, as
 did 48 dependency probes, 96 scope probes and 12 Chromium checks.
 Differential counts stayed the same across 10,387 inputs, including
 4,037 executions.
+
+## Syntax minification
+
+The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/syntax.rs)
+identifies statement boundaries. The [printer](../../benchmarks/flyrail/trials/javascript/src/emit/syntax.rs)
+combines adjacent declarations of the same kind. It also removes redundant
+braces and parentheses, simplifies boolean tests and shortens returns.
+The [linker](../../benchmarks/flyrail/trials/javascript/src/linker/scope/shake.rs)
+joins module declarations only after it knows which ones survive tree shaking.
+
+### Each pass in isolation
+
+The [benchmark](../../benchmarks/flyrail/trials/javascript/shake.mjs)
+compares each `FLYRAIL_ONLY` setting with `none`. Both still use the same
+linker and name allocator. Positive numbers are gzip bytes saved, excluding
+source maps. The savings don't add up because the passes change what the
+others see and gzip shares a dictionary across the file.
+
+| Pass | Inbox | Shop | Pricing | Three.js, full | Three.js, four names |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `declarations` | 5 | 9 | 7 | 3,979 | 3,863 |
+| `conditional` | 0 | 0 | 0 | −159 | −158 |
+| `braces` | 0 | 0 | 0 | 2,180 | 2,156 |
+| `parentheses` | 0 | 0 | 0 | 493 | 449 |
+| `booleans` | 0 | 0 | 0 | 4 | 13 |
+| `returns` | 0 | 0 | 0 | 137 | 137 |
+
+Converting pairs of returns to conditional expressions saved 1,460 raw
+bytes on each Three.js build but increased both compressed files. The
+trial keeps `conditional` available for measurement only. The default
+still simplifies branches that return opposite boolean literals.
+
+### Combined gzip sizes
+
+The previous binary was `05a3190135`. React and its JSX runtime remain
+external. The two esbuild columns use different name policies.
+
+| Entry | Previous Flyrail | Flyrail | Default esbuild | esbuild `--keep-names` |
+| --- | ---: | ---: | ---: | ---: |
+| Inbox | 1,700 | 1,695 | 1,577 | 1,786 |
+| Shop | 2,101 | 2,091 | 1,953 | 2,194 |
+| Pricing | 419 | 417 | 519 | 572 |
+| Three.js, full | 1,573,204 | 1,566,252 | 1,544,924 | Not measured |
+| Three.js, four names | 1,543,393 | 1,536,403 | 1,501,171 | Not measured |
+
+### Native build times
+
+Median milliseconds across 14 builds per tool, including process startup,
+file reads and writing JavaScript and an external source map.
+
+| Entry | Previous Flyrail | Flyrail | Default esbuild |
+| --- | ---: | ---: | ---: |
+| Inbox | 12.995 | 13.538 | 19.958 |
+| Shop | 15.891 | 15.214 | 21.412 |
+| Pricing | 11.306 | 11.586 | 18.381 |
+| Three.js, full | 249.147 | 257.371 | 398.602 |
+| Three.js, four names | 284.871 | 356.648 | 475.668 |
+
+The selective build took 25.2% longer than the previous binary. Individual
+Flyrail builds ranged from 178 to 552 ms. A smaller comparison used one
+copy of Three.js with the same four names and four workers. It timed
+linking and printing in memory, excluding startup, input decoding and disk
+access. The median of six samples of three warm builds each went from
+10.74 to 10.77 ms. The smaller run does not explain the full build result.
+
+Run `bundle exec ruby bench.rb flyrail --shake --samples 14 --json tmp/syntax.json`
+with `FLYRAIL_BEFORE` set to the previous release binary and `FLYRAIL_THREE`
+set to the `src` directory from `three@0.108.0`.
+
+The [linker probes](../../benchmarks/flyrail/trials/javascript/link.mjs)
+compare each pass alone and the default output with native execution.
+They cover removed declarations, automatic semicolons, dangling `else`,
+sequence expressions, optional chains, shadowed `undefined` and side effects.
+The linker matched 73 native graphs, rejected 16 and checked four source
+positions. All five workloads passed, as did 48 dependency probes, 96 scope
+probes and 12 Chromium checks. Differential counts stayed the same across
+10,387 inputs, including 4,037 executions.

@@ -43,10 +43,10 @@ async function measure({ name, files, check }) {
       { engine: 'flyrail', bin: flyrail, args: ['bundle', entry, 'flyrail.js'] },
     ]
     if (before) tools.push({ engine: 'before', bin: resolve(before), args: ['bundle', entry, 'before.js'] })
-    if (jsx) {
-      for (const engine of ['none', 'annotations', 'locals', 'fold']) {
-        tools.push({ engine, bin: flyrail, args: ['bundle', entry, `${engine}.js`], only: engine })
-      }
+    const passes = ['none', 'declarations', 'conditional', 'braces', 'parentheses', 'booleans', 'returns']
+    if (jsx) passes.push('annotations', 'locals', 'fold')
+    for (const engine of passes) {
+      tools.push({ engine, bin: flyrail, args: ['bundle', entry, `${engine}.js`], only: engine })
     }
     for (const tool of tools) {
       tool.options = { cwd, stdio: 'inherit', env: { ...process.env, FLYRAIL_ONLY: tool.only ?? '' } }

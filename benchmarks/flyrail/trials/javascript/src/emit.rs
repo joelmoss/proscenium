@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 mod names;
 mod optimize;
+mod syntax;
 use names::Bindings;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -49,17 +50,20 @@ struct Token<'a> {
     // After resolution local identifiers carry a binding ID. Module patches keep the use scope.
     scope: u32,
     role: Role,
-    flags: u8,
+    flags: u16,
 }
 
-const SHORTHAND: u8 = 1;
-const INITIALIZER: u8 = 2;
-const SEMICOLON: u8 = 4;
-const OMIT: u8 = 8;
-const CHECK_GAP: u8 = 16;
-const MODULE: u8 = 32;
-const WRITE: u8 = 64;
-const INFERRED: u8 = 128;
+const SHORTHAND: u16 = 1;
+const INITIALIZER: u16 = 2;
+const SEMICOLON: u16 = 4;
+const OMIT: u16 = 8;
+const CHECK_GAP: u16 = 16;
+const MODULE: u16 = 32;
+const WRITE: u16 = 64;
+const INFERRED: u16 = 128;
+const DECLARATION: u16 = 256;
+const JOIN: u16 = 512;
+const RETURN_UNDEFINED: u16 = 1024;
 const RUNTIME: [&str; 3] = ["*jsx*", "*jsxs*", "*Fragment*"];
 
 struct Scope {
@@ -165,6 +169,9 @@ impl<'a> Plan<'a> {
     // Give each declarator a complete statement without changing its scope.
     pub fn split_declaration(&mut self, comma: usize, keyword: &'a str) {
         self.terminate_before(comma);
+        if self.passes.declarations {
+            self.tokens[comma].flags |= DECLARATION | JOIN;
+        }
         self.tokens[comma].text = Text::Generated(match keyword {
             "const" => "const ",
             "let" => "let ",
@@ -371,7 +378,7 @@ impl<'a> Plan<'a> {
         self.tokens.last_mut().unwrap().flags |= OMIT;
     }
 
-    pub fn finish_group(&mut self, open: usize, jsx: bool) {
+    pub fn finish_group(&mut self, open: usize, jsx: bool, single: bool) {
         // After `return` and a line break the group starts a separate statement.
         if open == 0 || self.tokens[open - 1].flags & SEMICOLON != 0 {
             return;
@@ -381,6 +388,17 @@ impl<'a> Plan<'a> {
             // A lowered JSX element starts with a runtime call, never an object
             // literal or a block. A sequence still needs its parentheses.
             Text::Source("=>" | "=" | "?" | ":") if jsx => self.omit_parentheses(open),
+            // The parser has seen a complete assignment expression and a closing delimiter.
+            // Preserve the NoIn grammar of for headers and any inner sequence expression.
+            Text::Source("=" | "?" | "(" | "[" | ",")
+                if self.passes.parentheses
+                    && single
+                    && !self.tokens[open + 1..]
+                        .iter()
+                        .any(|t| matches!(t.text, Text::Source("in" | ","))) =>
+            {
+                self.omit_parentheses(open);
+            }
             _ => {}
         }
     }
@@ -716,6 +734,19 @@ impl<'a> Plan<'a> {
             if compact && t.flags & OMIT != 0 {
                 continue;
             }
+            // Resolution distinguishes the global value from a parameter, import or
+            // hoisted local. A concise arrow or rewritten branch still needs its value.
+            if compact
+                && t.flags & RETURN_UNDEFINED != 0
+                && t.scope == 0
+                && self.tokens[i - 1].flags & OMIT == 0
+                && matches!(self.tokens[i - 1].text, Text::Source("return"))
+            {
+                if t.flags & SEMICOLON != 0 {
+                    out.push(';');
+                }
+                continue;
+            }
             let offset = t.offset as usize;
             let gap = if t.gap_len == 0 {
                 ""
@@ -762,6 +793,16 @@ impl<'a> Plan<'a> {
             }
             if let Some(map) = &mut locations {
                 map.push([out.len(), offset]);
+            }
+            if t.flags & DECLARATION != 0 {
+                let width = match t.text {
+                    Text::Source(s) => s.len(),
+                    Text::Generated(s) => s.trim_end().len(),
+                    _ => unreachable!(),
+                };
+                sites
+                    .declarations
+                    .push((out.len(), width, t.flags & JOIN != 0));
             }
             match &t.text {
                 Text::Source(s) => {

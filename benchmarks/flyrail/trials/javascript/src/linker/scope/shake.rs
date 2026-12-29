@@ -160,6 +160,31 @@ pub(super) fn prune(unit: &mut Unit, uses: &mut Reachable) -> (usize, usize) {
         dead[class.part].bytes = class.body.clone();
     }
     dead.retain(|part| !uses.live[sites.patches[part.patches.start].slot]);
+    let removed = dead.len();
+    // Keep each declaration independently removable. Only join neighbours that both
+    // survived, then shift source positions and patches in the same pass as pruning.
+    let mut next_dead = 0;
+    let mut previous_live = false;
+    for &(at, width, adjacent) in &sites.declarations {
+        while next_dead < removed && dead[next_dead].bytes.end <= at {
+            next_dead += 1;
+        }
+        let live = next_dead == removed || at < dead[next_dead].bytes.start;
+        if adjacent && previous_live && live {
+            debug_assert_eq!(unit.body.as_bytes()[at - 1], b';');
+            unit.body.replace_range(at - 1..at, ",");
+            let end = at + width;
+            let space = usize::from(unit.body.as_bytes().get(end) == Some(&b' '));
+            dead.push(super::super::Part {
+                bytes: at..end + space,
+                patches: 0..0,
+            });
+        }
+        previous_live = live;
+    }
+    if removed != 0 && dead.len() > removed {
+        dead.sort_unstable_by_key(|part| part.bytes.start);
+    }
     if dead.is_empty() {
         return (0, 0);
     }
@@ -209,5 +234,5 @@ pub(super) fn prune(unit: &mut Unit, uses: &mut Reachable) -> (usize, usize) {
     sites.reserved.retain_mut(|(at, _)| reserved(at));
     let mut locations = filter();
     unit.locations.retain_mut(|point| locations(&mut point[0]));
-    (dead.len() - trimmed, trimmed)
+    (removed - trimmed, trimmed)
 }

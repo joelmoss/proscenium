@@ -4,6 +4,7 @@ use crate::emit::{Plan, Role, Text, TokenBuffer};
 mod jsx;
 mod members;
 mod modules;
+mod syntax;
 mod targets;
 use crate::lexer::{Lexer, Result, cook, identifier, reserved};
 use members::{Context, Kind, Owner, PrivateScope};
@@ -76,8 +77,9 @@ fn program<'a>(
         parser.lex.plan = Some(plan);
     }
     parser.scope(true, false, |p| {
+        let mut previous = None;
         while !p.lex.token.is_empty() {
-            p.statement(true)?;
+            p.list_item(true, &mut previous)?;
         }
         Ok(())
     })?;
@@ -188,20 +190,24 @@ impl<'a> Parser<'a> {
 
     fn block_contents(&mut self) -> Result<()> {
         self.lex.expect("{")?;
+        let mut previous = None;
         while !self.lex.eat("}")? {
-            self.statement(false)?;
+            self.list_item(false, &mut previous)?;
         }
         Ok(())
     }
 
     fn function_body(&mut self, simple: bool) -> Result<()> {
         self.lex.expect("{")?;
+        let start = self.lex.mark();
         // Parameter defaults cannot see a var declared by the body.
         self.scope(true, false, |p| {
             if let Some(plan) = &mut p.lex.plan {
                 plan.function_body();
             }
             let mut directives = !simple;
+            let mut previous = None;
+            let mut last = start;
             while !p.lex.eat("}")? {
                 directives &= quoted(p.lex.token);
                 if directives && matches!(p.lex.token, "\"use strict\"" | "'use strict'") {
@@ -212,7 +218,11 @@ impl<'a> Parser<'a> {
                         return Err("use strict with non-simple parameters".into());
                     }
                 }
-                p.statement(false)?;
+                last = p.lex.mark();
+                p.list_item(false, &mut previous)?;
+            }
+            if let Some(plan) = &mut p.lex.plan {
+                plan.finish_returns(start, last, p.context.kind == Kind::Plain);
             }
             Ok(())
         })
@@ -225,12 +235,12 @@ impl<'a> Parser<'a> {
         {
             return Err(self.lex.error("statement, not declaration"));
         }
-        self.statement(false)
+        self.statement(false, false)
     }
 
     fn loop_body(&mut self) -> Result<()> {
         self.targets.push(("", true));
-        self.single_statement()?;
+        self.controlled()?;
         self.targets.pop();
         Ok(())
     }
@@ -268,11 +278,15 @@ impl<'a> Parser<'a> {
 
     fn condition(&mut self) -> Result<()> {
         self.lex.expect("(")?;
+        let start = self.lex.mark();
         self.expression(0)?;
+        if let Some(plan) = &mut self.lex.plan {
+            plan.truth_test(start);
+        }
         self.lex.expect(")")
     }
 
-    fn statement(&mut self, module: bool) -> Result<()> {
+    fn statement(&mut self, module: bool, list: bool) -> Result<()> {
         let decl = if module {
             Declaration::Local
         } else {
@@ -324,16 +338,13 @@ impl<'a> Parser<'a> {
                 self.declarations(false, decl)?;
             }
             "if" | "while" => {
+                let start = self.lex.mark();
                 let branch = self.lex.advance()? == "if";
                 self.condition()?;
                 if !branch {
                     return self.loop_body();
                 }
-                self.single_statement()?;
-                if self.lex.eat("else")? {
-                    self.single_statement()?;
-                }
-                return Ok(());
+                return self.branch(start, list);
             }
             "do" => {
                 self.lex.advance()?;
@@ -434,7 +445,9 @@ impl<'a> Parser<'a> {
             }
             "switch" => {
                 self.lex.advance()?;
-                self.condition()?;
+                self.lex.expect("(")?;
+                self.expression(0)?;
+                self.lex.expect(")")?;
                 self.lex.expect("{")?;
                 return self.block_scope(|p| {
                     p.targets.push(("", false));
@@ -450,12 +463,13 @@ impl<'a> Parser<'a> {
                             return Err(p.lex.error("case, default or }"));
                         }
                         p.lex.expect(":")?;
+                        let mut previous = None;
                         while !matches!(p.lex.token, "case" | "default" | "}") {
                             // A clause has no scope of its own to dispose the resource.
                             if p.using_declaration(false)? {
                                 return Err(p.lex.error("block around using declaration"));
                             }
-                            p.statement(false)?;
+                            p.list_item(false, &mut previous)?;
                         }
                     }
                     p.targets.pop();
@@ -521,7 +535,14 @@ impl<'a> Parser<'a> {
                         return Err(format!("invalid {keyword} target {label}"));
                     }
                 } else if argument {
+                    let start = self.lex.mark();
                     self.expression(0)?;
+                    if keyword == "return"
+                        && self.context.kind == Kind::Plain
+                        && let Some(plan) = &mut self.lex.plan
+                    {
+                        plan.returned_identifier(start);
+                    }
                 }
             }
             _ => {
@@ -919,6 +940,11 @@ impl<'a> Parser<'a> {
                 }
                 let op = self.lex.advance()?;
                 let operand = self.expression(15)?;
+                if op == "!"
+                    && let Some(plan) = &mut self.lex.plan
+                {
+                    plan.negated_literal(mark);
+                }
                 if matches!(op, "++" | "--") {
                     if !operand.simple() {
                         return Err(self.lex.error("update target"));

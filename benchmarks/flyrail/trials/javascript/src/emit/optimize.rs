@@ -8,6 +8,12 @@ pub(super) struct Passes {
     annotations: bool,
     locals: bool,
     pub fold: bool,
+    pub declarations: bool,
+    pub conditional: bool,
+    pub braces: bool,
+    pub parentheses: bool,
+    pub booleans: bool,
+    pub returns: bool,
 }
 
 static PASSES: LazyLock<Passes> = LazyLock::new(|| {
@@ -15,7 +21,16 @@ static PASSES: LazyLock<Passes> = LazyLock::new(|| {
     assert!(
         matches!(
             only.as_str(),
-            "" | "none" | "annotations" | "locals" | "fold"
+            "" | "none"
+                | "annotations"
+                | "locals"
+                | "fold"
+                | "declarations"
+                | "conditional"
+                | "braces"
+                | "parentheses"
+                | "booleans"
+                | "returns"
         ),
         "unknown FLYRAIL_ONLY pass"
     );
@@ -24,11 +39,18 @@ static PASSES: LazyLock<Passes> = LazyLock::new(|| {
         annotations: enabled("annotations"),
         locals: enabled("locals"),
         fold: enabled("fold"),
+        declarations: enabled("declarations"),
+        // This saved raw bytes but increased both compressed library bundles.
+        conditional: only == "conditional",
+        braces: enabled("braces"),
+        parentheses: enabled("parentheses"),
+        booleans: enabled("booleans"),
+        returns: enabled("returns"),
     }
 });
 
 pub(super) struct Local {
-    range: Range<usize>,
+    pub(super) range: Range<usize>,
     binding: usize,
 }
 
