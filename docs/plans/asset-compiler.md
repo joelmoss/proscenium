@@ -3203,3 +3203,87 @@ coverage and raw timings. For one build, run
 `tmp/flyrail-js/release/flyrail-js rails CONFIG ENTRY OUTPUT.js` with an
 entry relative to the app root. This writes `OUTPUT.js`, `OUTPUT.js.map`
 and `OUTPUT.css`. The trial does not change the installed Rails engine.
+
+## Does Flyrail need CommonJS?
+
+Keep application code and browser output ESM. Defer the general CommonJS
+runtime proposed above. Strict ESM alone would not build the current
+dependency graphs unchanged, but a small number of packages account for
+most of the exposure. Test those boundaries before implementing Node's
+loader semantics.
+
+### Layouts and application entries
+
+The earlier `require()` failure was React's npm entry, not Rails code.
+With the development checkout's actual React import map and externals,
+the only npm package contributing CommonJS to the 21 candidate graphs
+was `map-obj@4.3.0`. Ten entries in one checkout and three in another
+reached it through `decamelize-keys@2.1.0`. Both development and production
+condition selections gave the same result. Three package edges were
+unresolved in the checkout without installed npm dependencies. The
+absence of further CommonJS there is unknown.
+
+As a control, removing the import map externals in the first checkout
+brought React's CommonJS back into ten entries. In a separate test,
+keeping the externals and redirecting only `decamelize-keys`'s import
+of `map-obj` to an installed 6.0.0 ESM entry removed the last npm
+CommonJS contribution from the 16 candidate graphs in those two
+checkouts. No dependency files or lockfiles changed. This tests
+resolution and linking only. [The parent declares `^4.3.0`](https://registry.npmjs.org/decamelize-keys/2.1.0),
+so a major version override is not a safe default.
+
+### Side-loaded sources
+
+A layout does not import every component that Rails can render. Across
+eight checkouts, the wider inventory considered 1,300 tracked `.js`,
+`.mjs` and `.jsx` roots under `app` and `lib`, excluding vendor,
+node_modules and test, spec, mock and fixture patterns. Five roots failed
+to build. Each row counts distinct npm package names with retained CommonJS
+code, and source roots with a graph path to such code. These are not page
+loads or a count of installs.
+
+| Scenario | Dev packages | Dev roots | Production conditions packages | Production conditions roots |
+| --- | ---: | ---: | ---: | ---: |
+| Configured aliases and externals | 26 | 737 | 23 | 737 |
+| Also externalize React and React DOM, including subpaths | 23 | 721 | 20 | 715 |
+| Also cut edges to `map-obj` and `remove-accents` | 21 | 28 | 18 | 16 |
+
+The last row is a reachability estimate, not a working replacement.
+`map-obj` reached 700 roots and `remove-accents` reached 384, with
+overlap. [match-sorter 8.4.6](https://registry.npmjs.org/match-sorter/8.4.6)
+selects `remove-accents@0.5.0`. The installed entry files of both
+high-impact CommonJS versions assign `module.exports` and attach
+properties to it. Neither calls `require()`. A default export without
+those properties would change the API. Other paths include `prop-types`,
+`fbjs`, `copy-to-clipboard` and `extend`. Counts include their CommonJS
+dependencies, not just the packages an application imports directly.
+
+### Method and limits
+
+This was a static survey using [esbuild 0.28.2 metafiles](https://esbuild.github.io/api/#metafile),
+not successful Flyrail builds. It followed static imports, literal dynamic
+imports and resolved `require` edges. It used browser ESM, automatic JSX,
+`module`, `browser`, `main` field priority and the environment and
+`proscenium` conditions from [the builder](../../internal/builder/build.go).
+Seven development Rails boots supplied aliases, externals and gem mappings.
+The eighth checkout supplied Bundler paths only. Production conditions
+changed JSX mode, package selection, minification and `NODE_ENV` without
+booting production. The survey modeled [gem lookup](../../internal/plugin/lookup.go)
+and [browser replacements](../../internal/replacements/build.go). It did
+not fetch external URLs, run application JavaScript or process non-JS
+assets such as RJS.
+
+The survey grouped entry points by checkout, splitting failed batches to
+isolate failures. It counted a package when a reachable input under
+`node_modules` had `format: cjs` and contributed bytes to a JS output.
+Retention is per batch, not proof a given page executes the code.
+Unresolved requests were recorded and left external to continue tracing
+other branches. The wider configured scan recorded 39 unresolved importer
+and request pairs before the final test-helper exclusion. Missing packages,
+computed imports and externally supplied modules can hide further uses.
+
+Next test a dependency-only conversion of the two leaf modules against
+their original APIs, preserving the exported function and its properties.
+Keep one ESM instance of React and its JSX runtimes. Report an unsupported
+CommonJS dependency with its importer chain rather than silently changing
+versions or providing a partial `require` implementation.
