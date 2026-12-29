@@ -1165,3 +1165,215 @@ way to route asset requests to a server with both sets of files.
 These are deliberately crossed requests, not an estimate of the failure rate on a hosting
 platform. The trial did not run on Railway or Cloudflare. It does not establish how long to
 keep older files for open tabs, lazy imports or rollbacks.
+
+## What Kamal can do for Flyrail
+
+Kamal's asset bridging puts both sets of files on every selected host before it starts the new
+release. It meets the condition found above without object storage, a CDN or a shared cache.
+It keeps only one previous release, so it does not cover every old tab.
+
+The evidence comes from the source of [Kamal 2.13.0][kamal-release] and
+[Rails 8.1.4.1][rails-release]. No Kamal deploy was run.
+
+### When the files are copied
+
+`kamal app boot` prepares assets on all selected app hosts in
+[one step, before it boots any group of hosts][kamal-boot]. A `boot.limit` setting splits the
+later boot step into groups, but the asset step has already finished on every selected host.
+
+On each host, Kamal does the following:
+
+1. It [copies `asset_path` out of the new image][kamal-extract] into a directory on the host.
+2. It [copies the new files into the old release's volume and the old files into the new
+   release's volume][kamal-sync].
+3. It starts the new container with [its volume mounted at `asset_path`][kamal-volume].
+
+The old container already has its volume mounted, so it can serve the new files while it is
+still running. This covers the case that broke 12 of 24 visits above, where a new page asks an
+old worker for its assets. Each host copies from its own disk and the image, so the hosts do not
+share storage.
+
+### What Rails sets up
+
+A new Rails app gets bridging by default if it deploys with the generated Kamal configuration.
+Rails [writes `config/deploy.yml`][rails-kamal] unless the app skips Kamal or the bundle install.
+That file sets [`asset_path: /rails/public/assets`][rails-asset-path], except in API apps.
+
+Other apps must set it themselves. Kamal's own template has the setting
+[commented out][kamal-template], and its [default is `nil`][kamal-docs]. Bridging also applies
+only to [roles that run behind Kamal's proxy][kamal-role].
+
+### What Flyrail must do
+
+- Write every production file under `public/assets`, including lazy chunks, fonts and images.
+  Kamal does not bridge anything outside `asset_path`.
+- Put a content hash in every public filename. Kamal's documentation
+  [requires names that change with the contents][kamal-docs].
+- Finish writing files during the image build. The generated Dockerfile already
+  [runs `assets:precompile`][rails-precompile], and the mount hides files in the image at that path.
+
+Each release keeps its own manifest, even if the manifest has a fixed name inside `asset_path`.
+Kamal copies with [`cp -rnT`][kamal-copy], and `-n` [does not overwrite existing files][gnu-cp].
+Replaying the copy commands on small directories for three releases confirmed the result. After
+the second release, both volumes held both scripts and each kept its own `.manifest.json`.
+
+Development does not change, because Kamal only acts on built images. Flyrail needs no code
+specific to Kamal.
+
+### Retention and rollback
+
+Bridging covers the current release and the one before it. After a host boots the new release,
+Kamal [stops the old container][kamal-stop] and [deletes the other asset directories][kamal-clean].
+The next deploy copies only the files extracted from the previous image, so files from two
+releases ago are gone. The same replay showed the first release's script missing from the third
+release's volume. A tab that is two releases old can still get a 404 for a lazy chunk.
+
+Kamal's [`retain_containers` setting][kamal-retain] defaults to 5, but it keeps containers and
+images. It does not keep more asset directories. A rollback needs the target version's container
+to exist on every selected host. It then [runs the same boot command][kamal-rollback], which
+extracts the assets from that image again and bridges them with the running release.
+
+### Remaining gaps
+
+- The first deploy after setting `asset_path` is not fully bridged, because the old container
+  was started without the mount.
+- Kamal [ignores errors when it copies between the two releases][kamal-sync]. A failed copy can
+  leave a gap without stopping the deploy.
+- Only [the hosts selected for the command][kamal-hosts] are prepared. Deploying to some hosts with
+  `--hosts` leaves the others without the new files.
+- If a deploy fails on some hosts, the hosts can be running different releases. The next deploy
+  bridges each host only with its own running release, so some crossed requests could still fail.
+  This follows from the source and was not tested.
+
+For Kamal users, Flyrail should rely on this feature and document the three requirements. It does
+not solve the problem for platforms that cannot add files to the old workers. Keeping lazy chunks
+for older tabs needs a separate retention rule on any platform.
+
+[kamal-release]: https://github.com/basecamp/kamal/releases/tag/v2.13.0
+[rails-release]: https://github.com/rails/rails/releases/tag/v8.1.4.1
+[kamal-boot]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/cli/app.rb#L9-L32
+[kamal-extract]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/commands/app/assets.rb#L2-L12
+[kamal-sync]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/commands/app/assets.rb#L14-L28
+[kamal-clean]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/commands/app/assets.rb#L30-L46
+[kamal-copy]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/commands/app/assets.rb#L48-L50
+[kamal-volume]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/configuration/role.rb#L141-L158
+[kamal-role]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/configuration/role.rb#L137-L139
+[kamal-stop]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/cli/app/boot.rb#L70-L74
+[kamal-rollback]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/cli/main.rb#L87-L110
+[kamal-retain]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/configuration/docs/configuration.yml#L137-L140
+[kamal-hosts]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/commander/specifics.rb#L21-L23
+[kamal-template]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/cli/templates/deploy.yml#L68-L72
+[kamal-docs]: https://github.com/basecamp/kamal/blob/a0a494d69aa2a7f47a284b0891509016de2c52e7/lib/kamal/configuration/docs/configuration.yml#L63-L80
+[rails-kamal]: https://github.com/rails/rails/blob/3f290b759c8e2ffe7c257951b1255740751355e4/railties/lib/rails/generators/app_base.rb#L740-L748
+[rails-asset-path]: https://github.com/rails/rails/blob/3f290b759c8e2ffe7c257951b1255740751355e4/railties/lib/rails/generators/rails/app/templates/config/deploy.yml.tt#L88-L93
+[rails-precompile]: https://github.com/rails/rails/blob/3f290b759c8e2ffe7c257951b1255740751355e4/railties/lib/rails/generators/rails/app/templates/Dockerfile.tt#L100
+[gnu-cp]: https://www.gnu.org/software/coreutils/manual/html_node/cp-invocation.html
+
+## Automatic publication without another service
+
+Flyrail can automate publication if the deployer can put files on every worker that may
+receive a request, or if those workers already have access to a durable copy. A compiler
+alone cannot make an old, isolated worker serve a file that did not exist when it started.
+The [two worker trial](#which-files-each-worker-needs) demonstrates both directions of the
+problem. The designs below are proposals, not additional deployment tests.
+
+Keep development on demand. In production, use the existing
+[`assets:precompile` task](../../lib/proscenium/railties/assets.rake) to produce two things:
+
+1. A private manifest for the application that rendered the page. Never merge it with another
+   release's lookup table. [Proscenium loads its own manifest at boot](../../lib/proscenium/railtie.rb).
+2. An inventory of the public files with their final paths, sizes and digests. Include lazy
+   chunks, CSS, fonts and images even if no first visit requests them. The current
+   [manifest loader](../../lib/proscenium/manifest.rb) skips outputs without an entry point.
+   Its lookup table alone cannot act as that inventory.
+
+Verify each required file before allowing new HTML. A matching path with different bytes
+must stop the release. Never serve the latest file under an older fingerprint.
+[`immutable` applies to a fresh stored response](https://www.rfc-editor.org/rfc/rfc8246#section-2).
+It cannot supply a missing file. Use
+[`no-store`](https://www.rfc-editor.org/rfc/rfc9111#section-5.2.2.5) for asset misses because
+[a 404 may otherwise be cached](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.5).
+
+### If the deployer can only replace images
+
+For a service with access to the current image and control over deployment order, use the
+existing release pipeline twice. No shared runtime storage is needed. Call the current
+release A and the candidate B.
+
+1. Build B once. Collect its public files and the exact files from A and any older releases
+   still supported. Docker can [copy from another image][docker-copy] and
+   [pin that image by digest][docker-pin]. Do not rebuild A from source and assume its
+   fingerprints match. The [JS trial](#why-the-javascript-entry-path-matters) shows why.
+2. Deploy A's code and manifest with the combined files. While workers change over, all
+   still produce A's HTML. Wait until every worker with only A's files is out of rotation.
+   Stop here if the deployer cannot confirm that condition.
+3. Deploy B's code and manifest with the same combined files. Now either worker can answer
+   either page. To roll back after B has served HTML, use the prepared A image with both
+   sets of assets, not the original A image.
+
+This costs an extra rollout, larger images and a deployment lock. It does not require a
+second compilation. It assumes the pipeline knows the actual running releases. A partial
+deploy or a concurrent deploy can invalidate that assumption. Recheck before activation.
+Keep files for the supported lifetime of open pages and rollback targets, not just a fixed
+number of deploys. An unbounded lifetime needs unbounded retention or an explicit recovery
+policy.
+
+[docker-copy]: https://docs.docker.com/build/building/multi-stage/#use-an-external-image-as-a-stage
+[docker-pin]: https://docs.docker.com/reference/cli/docker/image/pull/#pull-an-image-by-digest-immutable-identifier
+
+### What Railway guarantees
+
+Railway documents a [healthcheck before activation][railway-health], a
+[short overlap on replacement][railway-deploy] and [random routing among replicas][railway-scale]
+without sticky sessions. Replica routing is not evidence that Railway randomly splits
+requests between releases. None of those guarantees ties every later asset request to the
+release that rendered a page. Even an instantaneous switch leaves tabs with old URLs.
+
+A [build cache hit is not guaranteed][railway-cache]. The [pre-deploy command][railway-pre]
+runs in a separate container, so copying old files there does not change the app's disk.
+[Rollback restores the earlier image and variables][railway-rollback], not the newer files
+needed by pages still open. Do not promise automatic retention from a plain source deploy.
+The two stage approach requires a pipeline that can supply both images and verify the
+handoff. No live Railway deployment was part of this investigation.
+
+[railway-health]: https://docs.railway.com/deployments/healthchecks#how-it-works
+[railway-deploy]: https://docs.railway.com/deployments/reference#singleton-deploys
+[railway-scale]: https://docs.railway.com/deployments/scaling#load-balancing-between-replicas
+[railway-cache]: https://docs.railway.com/builds/build-configuration#why-isnt-my-build-using-cache
+[railway-pre]: https://docs.railway.com/deployments/pre-deploy-command
+[railway-rollback]: https://docs.railway.com/deployments/deployment-actions#rollback
+
+### If the Rails app already shares a database
+
+For an ordinary Railway deployment, the next option to test is an opt-in table in the
+application's existing database. It adds shared storage, but no new service. It is not a
+solution for independent SQLite files or an app that cannot use shared storage.
+
+- Install the reader on all workers first and seed the running release. On later deploys,
+  publish the new files before activation. A [Railway pre-deploy command][railway-pre] can
+  reach the private network and block deployment on failure. Keep database credentials out
+  of the Docker build. The [generated Rails build][rails-precompile] already precompiles
+  assets without the master key.
+- Store immutable public bytes by digest, for example in [PostgreSQL `bytea`][pg-binary].
+  Record which exact paths and content types each release permits. After checking the full
+  inventory, commit the release membership in [one database transaction][ar-transaction].
+  An interrupted publication must not expose an incomplete release.
+- Serve local files first. [Rails static middleware][rails-static] passes a miss to the app.
+  A Rails endpoint can then look up the exact public path in any retained release. Avoid
+  replica lag by reading from the writer. [Rails does not guarantee recent writes are visible
+  to other users on replicas][ar-replicas]. A proxy that handles misses itself must pass them
+  through. Never compile on a miss.
+- Keep files while any supported release references them. Do not use `Rails.cache` as the
+  only copy. [Solid Cache can evict entries by age or size][solid-expiry].
+
+This design trades a second rollout for database storage and reads on misses. It needs a
+migration and explicit consent to put assets in the application database. Do not enable it
+by detecting Active Record. For the next trial, repeat the crossed requests with a cold
+browser, then test an interrupted publication, rollback and a lazy import from a tab two
+releases old. Count database reads and verify that local hits need none.
+
+[pg-binary]: https://www.postgresql.org/docs/current/datatype-binary.html
+[ar-transaction]: https://github.com/rails/rails/blob/v8.1.4.1/activerecord/lib/active_record/transactions.rb#L18-L68
+[rails-static]: https://github.com/rails/rails/blob/v8.1.4.1/actionpack/lib/action_dispatch/middleware/static.rb#L7-L28
+[ar-replicas]: https://guides.rubyonrails.org/active_record_multiple_databases.html#activating-automatic-role-switching
+[solid-expiry]: https://github.com/rails/solid_cache#cache-expiry
