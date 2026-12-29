@@ -193,7 +193,7 @@ impl<'a> Lexer<'a> {
                 loop {
                     match bytes.get(i) {
                         Some(c) if *c == first => break i + 1,
-                        Some(b'\\') => i += 2,
+                        Some(b'\\') => i = self.escape_end(s, i)?,
                         Some(b'\n' | b'\r') | None => return Err("unclosed string".into()),
                         _ => i += 1,
                     }
@@ -204,6 +204,16 @@ impl<'a> Lexer<'a> {
         self.gap = &rest[..rest.len() - s.len()];
         (self.token, self.rest) = s.split_at(len);
         Ok(old)
+    }
+
+    // Both scanners pass a suffix of the source. Validate without allocating a cooked string.
+    pub fn escape_end(&self, text: &str, slash: usize) -> Result<usize> {
+        let mut rest = &text[slash + 1..];
+        escape(&mut rest).map_err(|reason| {
+            let offset = self.size - text.len() + slash;
+            format!("{reason} at byte {offset}")
+        })?;
+        Ok(text.len() - rest.len())
     }
 
     // In a JSX tag whitespace and comments separate tokens, but the next token may be a
@@ -355,19 +365,52 @@ fn regexp_flags(mut rest: &str, mut offset: usize) -> Result<(&str, Option<&'sta
     Ok((rest, unicode))
 }
 
-fn escaped_code(s: &mut &str, unicode: bool) -> Result<u32> {
+fn escaped_code(s: &mut &str, unicode: bool) -> Result<u32, &'static str> {
     let digits;
     if unicode && s.starts_with('{') {
-        (digits, *s) = s[1..].split_once('}').ok_or("unclosed unicode escape")?;
+        let body = &s[1..];
+        let end = body.trim_start_matches(|c: char| c.is_ascii_hexdigit());
+        *s = end.strip_prefix('}').ok_or("unclosed unicode escape")?;
+        digits = &body[..body.len() - end.len()];
     } else {
         (digits, *s) = s
             .split_at_checked(if unicode { 4 } else { 2 })
             .ok_or("short escape")?;
     }
-    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("bad escape".into());
+    // from_str_radix accepts a leading plus, but neither escape syntax does.
+    if digits.starts_with('+') {
+        return Err("bad escape");
     }
-    u32::from_str_radix(digits, 16).map_err(|_| "bad escape".into())
+    let code = u32::from_str_radix(digits, 16).map_err(|_| "bad escape")?;
+    if code > 0x10ffff {
+        return Err("unicode escape out of range");
+    }
+    Ok(code)
+}
+
+// Consume the escape after a backslash. A continuation contributes no character.
+// JS strings can contain lone UTF-16 surrogates, so don't require a Rust char here.
+fn escape(s: &mut &str) -> Result<Option<u32>, &'static str> {
+    let c = s.chars().next().ok_or("short escape")?;
+    *s = &s[c.len_utf8()..];
+    let value = match c {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'b' => '\x08',
+        'f' => '\x0c',
+        'v' => '\x0b',
+        '0' if !s.starts_with(|c: char| c.is_ascii_digit()) => '\0',
+        '0'..='9' => return Err("numeric escape in module"),
+        '\n' | '\u{2028}' | '\u{2029}' => return Ok(None),
+        '\r' => {
+            *s = s.strip_prefix('\n').unwrap_or(*s);
+            return Ok(None);
+        }
+        'x' | 'u' => return escaped_code(s, c == 'u').map(Some),
+        other => other,
+    };
+    Ok(Some(value as u32))
 }
 
 // Compare module names by their string values, not the source spelling. Ordinary
@@ -380,36 +423,19 @@ pub fn cook(raw: &str) -> Result<Cow<'_, str>> {
     let mut s = raw;
     while let Some((prefix, rest)) = s.split_once('\\') {
         path.push_str(prefix);
-        let c = rest.chars().next().ok_or("short escape")?;
-        s = &rest[c.len_utf8()..];
-        path.push(match c {
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            'b' => '\x08',
-            'f' => '\x0c',
-            'v' => '\x0b',
-            '0' if !s.starts_with(|c: char| c.is_ascii_digit()) => '\0',
-            '0'..='9' => return Err("numeric escape in module string".into()),
-            '\n' | '\u{2028}' | '\u{2029}' => continue,
-            '\r' => {
-                s = s.strip_prefix('\n').unwrap_or(s);
-                continue;
+        s = rest;
+        let Some(mut code) = escape(&mut s)? else {
+            continue;
+        };
+        if (0xd800..=0xdbff).contains(&code) {
+            s = s.strip_prefix("\\u").ok_or("unpaired surrogate")?;
+            let low = escaped_code(&mut s, true)?;
+            if !(0xdc00..=0xdfff).contains(&low) {
+                return Err("unpaired surrogate".into());
             }
-            'x' | 'u' => {
-                let mut code = escaped_code(&mut s, c == 'u')?;
-                if (0xd800..=0xdbff).contains(&code) {
-                    s = s.strip_prefix("\\u").ok_or("unpaired surrogate")?;
-                    let low = escaped_code(&mut s, true)?;
-                    if !(0xdc00..=0xdfff).contains(&low) {
-                        return Err("unpaired surrogate".into());
-                    }
-                    code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
-                }
-                char::from_u32(code).ok_or("bad escape")?
-            }
-            other => other,
-        });
+            code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+        }
+        path.push(char::from_u32(code).ok_or("unpaired surrogate")?);
     }
     path.push_str(s);
     Ok(Cow::Owned(path))

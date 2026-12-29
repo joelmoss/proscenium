@@ -85,6 +85,7 @@ const probes = [
   ['meta', `const url = new URL('image.png', import.meta.url)`, []],
   ['template', 'const s = `import("fake") ${`${import("real")}`}`', ['dynamic:real']],
   ['literal template', 'import(`lazy`); require(`sync`)', ['dynamic:lazy', 'require:sync']],
+  ['tagged escapes', 'tag`\\x${import(`la\\u007ay`)}\\08`; require("sy\\\r\nnc")', ['dynamic:lazy', 'require:sync']],
   ['computed', 'import(`./${name}.js`); require(name)', []],
   ['escapes', String.raw`import './\x61.js'; import('\u0062'); require('c\u{2e}js')`, ['static:./a.js', 'dynamic:b', 'require:c.js']],
   ['false positives', `// import 'ghost'\nconst s = "require('no')"; /* import('no') */ obj.require('x'); obj.import('x')`, []],

@@ -1285,3 +1285,56 @@ parser and printer times, not request times.
 JavaScript corpus still has seven invalid string cases and five invalid template
 cases that Flyrail accepts. Invalid escapes can be legal inside tagged templates,
 so a check that rejects them in every template would break valid programs.
+
+## String and template escapes in Flyrail
+
+The [lexer](../../benchmarks/flyrail/trials/javascript/src/lexer.rs) now checks each
+escape in quoted strings and ordinary templates without allocating a decoded string.
+The same reader decodes module names and paths. It accepts a lone UTF-16 surrogate
+in a JavaScript string, but a path must still be representable as UTF-8. A backslash
+followed by CRLF consumes both line break bytes and adds nothing to the string.
+
+The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) keeps the
+original spelling of a tagged template. A malformed escape makes that segment's
+cooked value `undefined`. The tag still receives the raw text. Expressions inside
+`${…}` follow ordinary JavaScript rules, including when they contain another
+template. See the ECMAScript rules for [string literals](https://tc39.es/ecma262/multipage/ecmascript-language-lexical-grammar.html#sec-literals-string-literals)
+and [template literals](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-template-literals).
+
+### Coverage and cost
+
+Both parser paths now reject all 12 invalid generated strings and all 14 invalid
+templates. Seven strings and five templates previously passed. The change also
+caught three strict mode errors, three errors in JSX expressions and 65 invalid TC39
+inputs. Two valid TC39 strings with CRLF continuations now pass.
+
+Across 10,376 inputs, invalid programs accepted fell from 208 to 125. Valid programs
+rejected fell from 27 to 25. No previously correct classification changed. The
+71 valid generated literal cases kept identical dependency lists, output bytes,
+location maps and binding counts.
+
+Outside the timing corpus the [differential runner](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+checks 25 spellings in nine contexts against V8. For valid inputs it compares the
+original result with both printed versions, including the raw and cooked segments
+and substitution values seen by a tag. All 4,024 regular execution comparisons,
+41 dependency probes, 90 scope probes and 12 Chromium checks passed. All 1,425
+valid modules across eight Rails checkouts transformed without executing them.
+
+Median time change relative to `371fe7d2fe` within 21 paired rounds, with binary
+order randomised in each round. Positive means slower.
+
+| Input | Passes per round | Discovery | Compact |
+| --- | ---: | ---: | ---: |
+| 11 fixture JS files | 64 | +1.3% | +0.4% |
+| 10 fixture JSX files | 64 | +1.7% | +0.7% |
+| 64 Rails JS files | 3 | +3.1% | +0.5% |
+| 64 Rails JSX files | 3 | +4.5% | 0.0% |
+| 71 generated literal files | 16 | +6.7% | +2.6% |
+
+Discovery took longer in all 21 rounds on the literal sample. The middle half of
+the paired compact timings on both Rails samples included changes in both directions.
+The measurements cover native parsing and printing, not Rails request latency.
+
+**Next experiment:** finish the literal checks with numeric syntax. Flyrail still
+accepts eight invalid generated numbers. Check separators, radix prefixes, BigInt
+suffixes and where the next token can start without changing how valid numbers print.

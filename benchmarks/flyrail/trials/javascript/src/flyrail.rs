@@ -580,7 +580,7 @@ impl<'a> Parser<'a> {
         match self.lex.token {
             "(" => shape = self.parentheses(false)?,
             "[" | "{" => shape = Destructure(self.aggregate()?),
-            "`" => shape = self.template()?,
+            "`" => shape = self.template(false)?,
             "/" | "/=" => self.lex.regexp()?,
             "<" if self.jsx => {
                 let offset = self.lex.offset();
@@ -776,7 +776,7 @@ impl<'a> Parser<'a> {
                     if chain {
                         return Err(self.lex.error("non-optional template tag"));
                     }
-                    self.template()?;
+                    self.template(true)?;
                 }
                 "++" | "--" if min < 16 && !self.lex.line_break => {
                     if !shape.simple() {
@@ -885,14 +885,17 @@ impl<'a> Parser<'a> {
         Ok(shape)
     }
 
-    fn template(&mut self) -> Result<Shape<'a>> {
+    fn template(&mut self, tagged: bool) -> Result<Shape<'a>> {
         let mut interpolated = false;
         loop {
             let raw = self.lex.rest;
             let mut i = 0;
             loop {
                 match raw.as_bytes().get(i) {
-                    Some(b'\\') => i += 2,
+                    // The runtime gives a tag the raw segment and an undefined cooked
+                    // value for a bad escape. Only skip the escaped delimiter here.
+                    Some(b'\\') if tagged => i += 2,
+                    Some(b'\\') => i = self.lex.escape_end(raw, i)?,
                     Some(b'`') => {
                         self.lex.extend(&raw[i + 1..]);
                         self.lex.advance()?;

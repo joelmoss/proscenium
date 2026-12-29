@@ -259,10 +259,41 @@ function checkRegExpLiterals(cases) {
       for (const mode of modes) assert.ok(parses(transformed[i][mode]), source)
     }
   }
-  const discovery = files.concat(cases.filter(({ family }) =>
-    family === 'invalid/token-regexp' || family.startsWith('slash/')))
-  const results = run('flyrail', JSON.stringify(discovery))
-  for (const [i, { source }] of discovery.entries()) {
+  checkDiscovery(files.concat(cases.filter(({ family }) =>
+    family === 'invalid/token-regexp' || family.startsWith('slash/'))))
+}
+
+// Test the same spelling in strict strings, template segments and tagged segments.
+// A tag observes both the original text and which cooked entries are undefined.
+async function checkEscapes(cases) {
+  const spellings = [
+    '\\0', '\\00', '\\08', '\\1', '\\8', '\\9', '\\x1', '\\x+1', '\\x61', '\\u+123',
+    '\\u{}', '\\u{1', '\\u{g}', '\\u{110000}', '\\u{000010ffff}', '\\uD800', '\\u{DFFF}',
+    '\\uD83D\\uDE00', '\\é', '\\\r\n', '\\\u2028', '\\\u2029', '\\\\x', '\\${0}', '\\`',
+  ]
+  const tag = 'const tag = (parts, ...values) => [[...parts], [...parts.raw], values]; '
+  const files = spellings.flatMap(escape => [
+    `'${escape}'`, `"${escape}"`, '`' + escape + '`',
+    '`${1}' + escape + '${2}`', '`${1}' + escape + '`',
+    'tag`' + escape + '${1}valid${2}' + escape + '`',
+    'tag`ok${1}' + escape + '${2}tail`', 'tag`ok${`' + escape + '`}`',
+    '`outer${tag`' + escape + '`[1][0]}`',
+  ]).map((expr, i) => ({ path: `escape-${i}.js`, source: `${tag}export default ${expr};` }))
+  const output = run('flyrail', JSON.stringify(files), 0, 'differential')
+  for (const [i, { source }] of files.entries()) {
+    const valid = parses(source)
+    assert.equal(!Object.hasOwn(output[i], 'error'), valid, source)
+    if (!valid) continue
+    const expected = await observe(source)
+    for (const mode of modes) assert.deepEqual(await observe(output[i][mode]), expected, source)
+  }
+  checkDiscovery(files.concat(cases.filter(({ family }) =>
+    family.startsWith('literal/') || family === 'invalid/token-string' || family === 'invalid/token-template')))
+}
+
+function checkDiscovery(files) {
+  const results = run('flyrail', JSON.stringify(files))
+  for (const [i, { source }] of files.entries()) {
     assert.equal(results[i].ok, parses(source), source)
   }
 }
@@ -276,6 +307,7 @@ for (const [name, files] of checkouts()) await compare(name, files)
 const comparable = {}
 const programs = generated()
 checkRegExpLiterals(programs.js)
+await checkEscapes(programs.js)
 for (const [name, files] of Object.entries(programs)) comparable[name] = await compare(name, files, true)
 const rows = Object.entries(results).map(([group, { counts }]) => ({ group, ...counts }))
 console.table(rows, ['group', 'total', 'valid', 'rejected', 'invalid', 'acceptedInvalid', 'disputed', 'badReadable', 'badCompact'])
@@ -299,11 +331,14 @@ for (const [name, family] of Object.entries(results.js.families)) {
   if (name.startsWith('invalid/class-')) assert.equal(family.acceptedInvalid, 0, name)
 }
 
-for (const name of ['invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement', 'invalid/token-regexp']) {
+for (const name of [
+  'invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement',
+  'invalid/token-regexp', 'invalid/token-string', 'invalid/token-template',
+]) {
   assert.equal(results.js.families[name].acceptedInvalid, 0, name)
 }
 for (const [name, family] of Object.entries(results.js.families)) {
-  if (name.startsWith('destructuring/') || name.startsWith('chain/') || name.startsWith('module/') || name.startsWith('slash/')) {
+  if (/^(destructuring|chain|module|slash|literal)\//.test(name)) {
     assert.equal(family.executed, family.valid, name)
   }
 }
