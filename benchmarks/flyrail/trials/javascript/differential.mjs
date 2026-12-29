@@ -361,6 +361,36 @@ async function checkExpressions(cases) {
   }
 }
 
+async function checkStatements(cases) {
+  const files = []
+  const add = source => files.push({ path: `statement-${files.length}.js`, source })
+  for (const body of [
+    '', '/* empty */', ';', '{} case 0:', 'label: break label;', 'let x = 1; default:',
+    'case 0:', 'default:', 'case 0: case 0: default: case 1:',
+    'default: default:', 'default: case 0: break; default:', 'case 0: default: case 1: default:',
+    'case 0: log.push(0); default: log.push(1); case 2: log.push(2); break;',
+    'case mark(0): case mark(1): log.push(x); break; default: log.push(3); case mark(2): log.push(4);',
+    'default: switch (x) { default: log.push(x); break; } log.push(4);',
+    'case 0: switch (x) { default: break; default: break; } default: break;',
+    'case 0: { const y = 3; log.push(y) } case 1: { const y = 4; log.push(y) }',
+    'case 0: log.push(x)\ncase 1: break\ndefault: log.push(2)',
+  ]) {
+    add(`const log = [], mark = n => (log.push(n), n);
+      for (const x of [0, 1, 2, 3]) { switch (x) { ${body} } }
+      export default log;`)
+  }
+  for (const source of ['throw', 'throw;', 'throw /* missing */', '{ throw }', 'switch (0) { case 0: throw }']) {
+    add(source)
+  }
+  for (const gap of [' ', '/**/', '\n', '\r', '\r\n', '\u2028', '\u2029', '// comment\n', '/*\n*/', '/*\u2028*/']) {
+    add(`let caught; try { throw${gap}1, 2 } catch (e) { caught = e } export default caught;`)
+  }
+  add(`let caught; try { throw (\n42\n) } catch (e) { caught = e } export default caught;`)
+  await checkValues(files)
+  checkDiscovery(files.concat(cases.filter(({ family }) =>
+    family === 'invalid/statement' || family.startsWith('control/') || family === 'throws/module')))
+}
+
 async function checkValues(files) {
   const output = run('flyrail', JSON.stringify(files), 0, 'differential')
   for (const [i, { source }] of files.entries()) {
@@ -391,6 +421,7 @@ checkRegExpLiterals(programs.js)
 await checkEscapes(programs.js)
 await checkNumbers(programs.js)
 await checkExpressions(programs.js)
+await checkStatements(programs.js)
 for (const [name, files] of Object.entries(programs)) comparable[name] = await compare(name, files, true)
 const rows = Object.entries(results).map(([group, { counts }]) => ({ group, ...counts }))
 console.table(rows, ['group', 'total', 'valid', 'rejected', 'invalid', 'acceptedInvalid', 'disputed', 'badReadable', 'badCompact'])
@@ -416,22 +447,20 @@ for (const [name, family] of Object.entries(results.js.families)) {
 
 for (const name of [
   'invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement',
-  'invalid/token-regexp', 'invalid/token-string', 'invalid/token-template', 'invalid/token-number', 'invalid/expression',
+  'invalid/token-regexp', 'invalid/token-string', 'invalid/token-template', 'invalid/token-number',
+  'invalid/expression', 'invalid/statement',
 ]) {
   assert.equal(results.js.families[name].acceptedInvalid, 0, name)
 }
 for (const [name, family] of Object.entries(results.js.families)) {
-  if (/^(destructuring|chain|module|slash|literal|print)\//.test(name)) {
+  if (/^(destructuring|chain|module|slash|literal|print|control|throws)\//.test(name)) {
     assert.equal(family.executed, family.valid, name)
   }
 }
-assert.equal(results.jsx.families['jsx-invalid-targets'].acceptedInvalid, 0, 'JSX targets')
-assert.equal(results.jsx.families['jsx-invalid-expressions'].acceptedInvalid, 0, 'JSX expressions')
-
 for (const [name, family] of Object.entries(results.jsx.families)) {
+  assert.equal(family.acceptedInvalid, 0, name)
   if (family.valid) assert.equal(family.executed, family.valid, name)
 }
-assert.equal(results.jsx.families['jsx-invalid-elements'].acceptedInvalid, 0, 'invalid JSX elements')
 
 // This is a coverage experiment, not yet a parser acceptance gate. But a successful transform
 // must produce executable code with the same observations, or the run fails with the report.

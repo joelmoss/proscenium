@@ -92,6 +92,11 @@ const probes = [
   ['escapes', String.raw`import './\x61.js'; import('\u0062'); require('c\u{2e}js')`, ['static:./a.js', 'dynamic:b', 'require:c.js']],
   ['false positives', `// import 'ghost'\nconst s = "require('no')"; /* import('no') */ obj.require('x'); obj.import('x')`, []],
   ['division and regexp', String.raw`if (ok) /import('bad')\/[a-z]/.test(s); const n = x / require('divisor') / 2`, ['require:divisor']],
+  ['switch clauses', `switch (require('key')) {
+    case 0: import('first'); break
+    default: switch (x) { default: throw require('error') }
+    case require('last'): <X load={() => import('lazy')} />
+  }`, ['require:key', 'dynamic:first', 'require:error', 'require:last', 'dynamic:lazy']],
   ['shadowed', `function f(require) { require('hidden') } require('shown')`, ['require:shown']],
   ['late binding', `{ require('hidden'); const require = other } require('shown')`, ['require:shown']],
   ['function var', `function f() { require('hidden'); if (ok) { var require = other } } require('shown')`, ['require:shown']],

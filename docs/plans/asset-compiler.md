@@ -1438,3 +1438,51 @@ and 12 Chromium checks.
 **Next experiment:** check `switch` and `throw`. The parser accepts statements
 before the first `case` or `default`, duplicate `default` clauses and `throw;`.
 The first of those also accounts for the last invalid JSX input that still passes.
+
+## Switch clauses and throw statements in Flyrail
+
+The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) now reads
+a `case` or `default` before the statements in each clause. An empty switch is
+valid. A switch can have one `default` anywhere in the list, and a nested switch
+can have its own. Clauses still share a scope and can fall through. `throw` needs
+an expression that starts on the same line, even when a comment separates the two.
+See the ECMAScript rules for [switch](https://tc39.es/ecma262/multipage/ecmascript-language-statements-and-declarations.html#sec-switch-statement)
+and [throw](https://tc39.es/ecma262/multipage/ecmascript-language-statements-and-declarations.html#sec-throw-statement).
+
+Both discovery and transformation rejected all 117 invalid generated JavaScript
+statements and all 483 invalid JSX inputs. The last JSX miss was `switch (1) { <a/> }`.
+All 2,096 valid JSX inputs executed with matching results in both print modes.
+The [differential runner](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+now requires every JSX family to reject all its invalid inputs.
+
+Across 10,376 inputs, invalid programs accepted fell from 71 to 64. Three generated
+JavaScript cases, three TC39 cases and one JSX case changed. The same 25 valid
+inputs were rejected. No previously correct classification changed.
+
+### Coverage and cost
+
+The 34 additional V8 probes check clause order, nested defaults, fallthrough,
+missing throw arguments and line breaks in whitespace and comments. A dependency
+probe covers the switch expression, case tests, a nested throw and a JSX callback.
+All 4,024 regular execution comparisons, 43 dependency probes, 90 scope probes
+and 12 Chromium checks passed. All 1,425 valid modules across eight Rails checkouts
+transformed without executing them.
+
+Median change in native time relative to `8ff55b2e75` within 21 paired rounds,
+with binary order randomised in each round. Negative means faster.
+
+| Input | Passes per round | Discovery | Compact |
+| --- | ---: | ---: | ---: |
+| 11 fixture JS files | 64 | +2.1% | −3.9% |
+| 10 fixture JSX files | 64 | −3.8% | +2.7% |
+| 64 Rails JS files | 3 | −2.0% | +0.5% |
+| 64 Rails JSX files | 3 | −10.8% | −5.8% |
+| 149 control flow, switch scope and throw cases | 16 | +3.4% | +0.9% |
+
+The middle half of paired compact timings included changes in both directions on
+every sample. These results do not establish a speedup. All five samples kept
+identical dependency lists, output bytes, location maps and binding counts.
+
+**Next experiment:** check the six remaining generated strict mode cases. Reject
+`return` outside functions and `delete` on a bare identifier, even inside nested
+parentheses. Keep function returns and property deletion valid.

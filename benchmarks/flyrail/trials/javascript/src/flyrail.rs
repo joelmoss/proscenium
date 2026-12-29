@@ -381,13 +381,19 @@ impl<'a> Parser<'a> {
                 self.lex.expect("{")?;
                 return self.scope(false, false, |p| {
                     p.targets.push(("", false));
+                    let mut seen_default = false;
                     while !p.lex.eat("}")? {
                         if p.lex.eat("case")? {
                             p.expression(0)?;
-                            p.lex.expect(":")?;
-                        } else if p.lex.eat("default")? {
-                            p.lex.expect(":")?;
+                        } else if !seen_default && p.lex.eat("default")? {
+                            seen_default = true;
+                        } else if seen_default {
+                            return Err(p.lex.error("case or }"));
                         } else {
+                            return Err(p.lex.error("case, default or }"));
+                        }
+                        p.lex.expect(":")?;
+                        while !matches!(p.lex.token, "case" | "default" | "}") {
                             p.statement(false)?;
                         }
                     }
@@ -427,10 +433,10 @@ impl<'a> Parser<'a> {
                 {
                     return Err(self.lex.error("static block statement"));
                 }
-                if keyword == "throw" && self.lex.line_break {
+                let argument = !self.lex.line_break && !matches!(self.lex.token, "" | ";" | "}");
+                if keyword == "throw" && !argument {
                     return Err(self.lex.error("throw argument"));
                 }
-                let argument = !self.lex.line_break && !matches!(self.lex.token, "" | ";" | "}");
                 if matches!(keyword, "break" | "continue") {
                     let label = if argument { self.lex.name()? } else { "" };
                     if !self.targets[self.target_base..]
