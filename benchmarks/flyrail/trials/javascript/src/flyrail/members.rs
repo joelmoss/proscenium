@@ -130,6 +130,8 @@ impl<'a> Parser<'a> {
 
     pub(super) fn class(&mut self, decl: Declaration) -> Result<()> {
         let declaration = decl != Declaration::Expression;
+        let start = self.lex.mark();
+        let mut pure = true;
         let named = !matches!(self.lex.token, "extends" | "{");
         if !named && declaration && decl != Declaration::Default {
             return Err(self.lex.error("class name"));
@@ -160,6 +162,7 @@ impl<'a> Parser<'a> {
                 }
             }
             let derived = p.lex.eat("extends")?;
+            pure &= !derived;
             if derived {
                 if matches!(
                     p.lex.token,
@@ -183,7 +186,7 @@ impl<'a> Parser<'a> {
             let mut constructor = false;
             while !p.lex.eat("}")? {
                 if !p.lex.eat(";")? {
-                    p.class_element(derived, &mut constructor)?;
+                    p.class_element(derived, &mut constructor, &mut pure)?;
                 }
             }
             // Private declarations can follow a use, including a use in a nested class.
@@ -201,15 +204,25 @@ impl<'a> Parser<'a> {
             Ok(())
         })?;
         if let Some((_, at)) = outer {
-            self.lex.plan.as_mut().unwrap().generated(";", at);
+            let plan = self.lex.plan.as_mut().unwrap();
+            plan.generated(";", at);
+            if pure {
+                plan.removable(start - 1);
+            }
         }
         Ok(())
     }
 
-    fn class_element(&mut self, derived: bool, constructor: &mut bool) -> Result<()> {
+    fn class_element(
+        &mut self,
+        derived: bool,
+        constructor: &mut bool,
+        pure: &mut bool,
+    ) -> Result<()> {
         let mut is_static = false;
         let member = if self.lex.eat("static")? {
             if self.lex.token == "{" {
+                *pure = false;
                 let previous = self.context;
                 self.context = Context::INITIALIZER;
                 self.scope(true, false, Self::block_contents)?;
@@ -234,6 +247,7 @@ impl<'a> Parser<'a> {
             kind,
             private,
         } = member;
+        *pure &= !name.is_empty();
         if private {
             self.private
                 .last_mut()
@@ -259,6 +273,7 @@ impl<'a> Parser<'a> {
             return Err(self.lex.error("method parameters"));
         }
         if self.lex.eat("=")? {
+            *pure &= !is_static;
             let previous = self.context;
             self.context = Context::INITIALIZER;
             self.expression(1)?;
@@ -403,10 +418,14 @@ impl<'a> Parser<'a> {
         let Member { name, kind, .. } = self.member(false)?;
         if kind != Kind::Plain || self.lex.token == "(" {
             self.callable(Owner::Method, kind, false)?;
-            return Ok(Pattern::INVALID);
+            let mut item = Pattern::INVALID;
+            item.effect = name.is_empty();
+            return Ok(item);
         }
         if self.lex.eat(":")? {
-            let mut item = self.cover(1, true)?.item();
+            let value = self.cover(1, true)?;
+            let mut item = value.item();
+            item.effect |= name.is_empty() || !value.pure();
             if key_is(name, "__proto__")? {
                 item.pattern_only |= *seen_proto;
                 *seen_proto = true;
@@ -421,6 +440,7 @@ impl<'a> Parser<'a> {
             plan.shorthand();
         }
         let mut item = Shape::Name(name).item();
+        item.effect = true;
         if self.lex.eat("=")? {
             item.pattern_only = true;
             let mark = self.lex.mark();

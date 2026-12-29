@@ -303,6 +303,56 @@ const cases = [
       export const view = several('section', { id: 'a', children: [one('b', { children: label }), scoped] });`,
   }, probe: `[B.view, B.jsx, B.answer]` },
 
+  { name: 'shaking follows aliases and drops an unreachable recursive group', files: {
+    'entry.js': `
+      import { read, tick } from './barrel.js';
+      export const result = [read(), tick(), read()];`,
+    'barrel.js': `export * from './counter.js'; export * from './other.js';`,
+    'counter.js': `
+      import { deadB } from './other.js';
+      let value = 3, discarded = ['unused-pair', 2], step = 2;
+      export const read = () => value;
+      export function tick() { return value += step }
+      export function deadA() { return deadB('unused-a') }`,
+    'other.js': `
+      import { deadA } from './counter.js';
+      import * as unused from './namespace.js';
+      log.push('other');
+      export function deadB() { return [deadA(), unused, 'unused-b'] }
+      export default async function () { return 'unused-async' }
+      export class Dormant { method() { return 'unused-class' } }`,
+    'namespace.js': `log.push('namespace'); export const dead = { tag: 'unused-ns' }`,
+  }, probe: 'B.result', absent: ['unused-pair', 'unused-a', 'unused-b', 'unused-async', 'unused-class', 'unused-ns'] },
+
+  { name: 'unused values with effects stay in order', files: {
+    'entry.js': `import './effects.js'; export const value = log.slice()`,
+    'effects.js': `
+      const unused = 'unused-first', middle = log.push('middle'), last = 'unused-last';
+      const getter = { get a() { log.push('get'); return 1 } };
+      const read = getter.a;
+      const obj = { [log.push('key')]: 4 };
+      const list = [log.push('array')];
+      const spread = { ...getter };
+      const { a } = getter;
+      class Setup { static { log.push('static') } }
+      class Computed { [log.push('class key')]() {} }
+      class Derived extends (log.push('extends'), Setup) {}
+      class Field { static value = log.push('field') }
+      const invoke = (() => log.push('invoke'))();
+      export default log.push('default')`,
+  }, probe: 'B.value', absent: ['unused-first', 'unused-last'] },
+
+  { name: 'unused initializer still throws across a cycle', throws: 'ReferenceError', files: {
+    'entry.js': `import './peer.js'; export const later = 1;`,
+    'peer.js': `import { later } from './entry.js'; log.push('early'); const unused = later;`,
+  } },
+
+  { name: 'unused default and namespace do not retain dependencies', files: {
+    'entry.js': `import './lib.js'; export const visible = 1`,
+    'lib.js': `import * as ns from './extra.js'; export default () => [ns, 'unused-default']`,
+    'extra.js': `export default 'unused-snapshot'; export const tag = 'unused-export'`,
+  }, probe: 'B.visible', absent: ['unused-default', 'unused-snapshot', 'unused-export'] },
+
   { name: 'no exports', files: { 'entry.js': `log.push('ran')` }, probe: `null` },
 ]
 
@@ -418,11 +468,12 @@ function bundle(files) {
 }
 
 async function checkCases() {
-  for (const { name, files, reference = {}, throws, probe } of cases) {
+  for (const { name, files, reference = {}, throws, probe, absent = [] } of cases) {
     const expected = observe(await native(list({ ...files, ...reference })), probe)
     assert.equal(expected.throws, throws, `${name}: unexpected native outcome`)
     const { code } = bundle(list(files))
     assert.deepEqual(observe(execute(code), probe), expected, name)
+    for (const literal of absent) assert.ok(!code.includes(literal), `${name}: retained ${literal}`)
   }
 }
 
@@ -470,15 +521,18 @@ function original(map, { line, column }) {
 // Check literals by position, then let V8 report where errors were made in each version.
 async function checkMap() {
   const files = list({
-    'entry.js': `import { inner } from './lib/inner.js';
+    'entry.js': `import { inner, literal } from './lib/inner.js'; export { literal };
+      const unused = 'removed before mapped text 😀';
       const lines = \`☃
         😀 \${inner.name}\`; export const text = ['é😀', 'marker-entry-literal', lines];
       export const outer = () => { const snow = '☃😀'; return [snow, new Error('outer')][1] }; export { inner };`,
     'lib/inner.js': `/* 😀 é */ export const mark = '𝐀☃'; export const literal = ['😀', 'marker-inner-literal'];
+      function removed() { return 'removed before mapped stack' }
 
       export function inner(label = 'é😀') { return label && new Error(label) }`,
   })
   const { code, map } = bundle(files)
+  assert.ok(!code.includes('removed before mapped'))
   const decoded = new SourceMap(map)
   let checks = 0
   for (const [marker, { path, source }] of [['marker-entry-literal', files[0]], ['marker-inner-literal', files[1]]]) {
@@ -642,7 +696,7 @@ async function measure(samples) {
     const options = {
       absWorkingDir: directory, entryPoints: [files[0].path], outfile: 'bundle.js', write: false, logLevel: 'silent',
       bundle: true, minify: true, sourcemap: 'external', sourcesContent: Array.isArray(linked.map.sourcesContent),
-      format: 'iife', globalName: 'FlyrailBundle', treeShaking: false, target: 'esnext',
+      format: 'iife', globalName: 'FlyrailBundle', treeShaking: true, target: 'esnext',
     }
     // This untimed build also starts the service.
     const { outputFiles } = await esbuild.build(options)

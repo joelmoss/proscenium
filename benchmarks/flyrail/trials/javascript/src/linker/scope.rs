@@ -1,4 +1,6 @@
+mod shake;
 use super::{Binding, Bundle, Module, Resolution, SourceMap, lookup, quote};
+use shake::{Reachable, Target};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 
@@ -34,11 +36,11 @@ struct Scope {
 }
 
 impl Scope {
-    fn new(module: &Module<'_>, names: &mut Names) -> Self {
+    fn new(module: &Module<'_>, reachable: &Reachable, names: &mut Names) -> Self {
         let unit = &module.unit;
         let mut slots = vec![String::new(); unit.sites.names.len()];
         for (name, &slot) in &unit.sites.names {
-            if unit.records.imports.contains_key(name) {
+            if !reachable.live[slot] || unit.records.imports.contains_key(name) {
                 continue;
             }
             slots[slot] = if unit.records.isolated && name != "*default*" {
@@ -50,25 +52,18 @@ impl Scope {
         Self {
             slots,
             generator: unit.records.isolated.then(|| names.fresh()),
-            namespace: None,
+            namespace: reachable.exports.as_ref().map(|_| names.fresh()),
         }
     }
 
-    fn local(&self, module: &Module<'_>, name: &str) -> String {
-        let slot = module.unit.sites.names[name];
-        match &self.generator {
-            Some(g) => format!("({g}.v[{slot}]())"),
-            None => self.slots[slot].clone(),
+    fn expression(scopes: &[Scope], target: Target) -> String {
+        match target {
+            Target::Slot(id, slot) => match &scopes[id].generator {
+                Some(g) => format!("({g}.v[{slot}]())"),
+                None => scopes[id].slots[slot].clone(),
+            },
+            Target::Namespace(id) => scopes[id].namespace.clone().unwrap(),
         }
-    }
-
-    fn namespace(&mut self, names: &mut Names, pending: &mut Vec<usize>, id: usize) -> String {
-        self.namespace
-            .get_or_insert_with(|| {
-                pending.push(id);
-                names.fresh()
-            })
-            .clone()
     }
 
     // Patch the compact text once. Move mapping columns by the exact number of
@@ -160,28 +155,21 @@ pub(super) fn emit<'a>(
         prefix: "$".repeat(dollars + 1),
         next: 0,
     };
-    let mut scopes: Vec<_> = graph.iter().map(|m| Scope::new(m, &mut names)).collect();
-    let mut pending = Vec::new();
-    let entry = scopes[0].namespace(&mut names, &mut pending, 0);
-    let mut seen = HashSet::new();
-    for (id, module) in graph.iter().enumerate() {
-        let unit = &module.unit;
-        for (name, binding) in &unit.records.imports {
-            let (owner, local) = resolve(&graph, id, binding, &mut seen)?;
-            if let Some(&slot) = unit.sites.names.get(name) {
-                scopes[id].slots[slot] = match local {
-                    Some(name) => scopes[owner].local(&graph[owner], name),
-                    None => scopes[owner].namespace(&mut names, &mut pending, owner),
-                };
-            }
-        }
-        for b in unit.records.exports.values() {
-            if matches!(b, Binding::Named(..)) {
-                resolve(&graph, id, b, &mut seen)?;
+    let reachable = shake::trace(&graph)?;
+    let mut removed = 0;
+    let mut scopes = Vec::with_capacity(graph.len());
+    for (module, uses) in graph.iter_mut().zip(&reachable) {
+        removed += shake::prune(&mut module.unit, &uses.live);
+        scopes.push(Scope::new(module, uses, &mut names));
+    }
+    for (id, uses) in reachable.iter().enumerate() {
+        for &(slot, target) in &uses.imports {
+            if uses.live[slot] {
+                scopes[id].slots[slot] = Scope::expression(&scopes, target);
             }
         }
     }
-
+    let entry = scopes[0].namespace.as_ref().unwrap();
     let mut code = String::with_capacity(graph.iter().map(|m| m.unit.body.len()).sum());
     code.push_str("var FlyrailBundle=(function(){\"use strict\";");
     let namespace = names.fresh();
@@ -189,7 +177,10 @@ pub(super) fn emit<'a>(
     // Namespace objects are observable only at the entry and at actual namespace
     // reads. Install getters before evaluation, including across star cycles.
     let mut namespaces = 0;
-    while let Some(id) = pending.pop() {
+    for (id, uses) in reachable.iter().enumerate() {
+        let Some(exports) = &uses.exports else {
+            continue;
+        };
         namespaces += 1;
         write!(
             code,
@@ -197,19 +188,12 @@ pub(super) fn emit<'a>(
             scopes[id].namespace.as_ref().unwrap()
         )
         .unwrap();
-        for key in keys(&graph, id) {
-            seen.clear();
-            if let Resolution::Found(owner, local) = lookup(&graph, id, key, &mut seen) {
-                let expression = match local {
-                    Some(name) => scopes[owner].local(&graph[owner], name),
-                    None => scopes[owner].namespace(&mut names, &mut pending, owner),
-                };
-                write!(code, "[{}]:()=>{expression},", quote(key)).unwrap();
-            }
+        for (key, target) in exports {
+            let expression = Scope::expression(&scopes, *target);
+            write!(code, "[{}]:()=>{expression},", quote(key)).unwrap();
         }
         code.push_str("});");
     }
-    drop(seen);
     let mut map = SourceMap::default();
     let mut wrappers = 0;
     let rename = names.fresh();
@@ -218,7 +202,7 @@ pub(super) fn emit<'a>(
         "const {rename}=(f,n)=>Object.defineProperty(f,'name',{{value:n}});"
     )
     .unwrap();
-    for (scope, module) in scopes.iter().zip(&mut graph) {
+    for (id, (scope, module)) in scopes.iter().zip(&mut graph).enumerate() {
         if let Some(g) = &scope.generator {
             wrappers += 1;
             write!(code, "const {g}=(function*(){{yield [").unwrap();
@@ -235,7 +219,11 @@ pub(super) fn emit<'a>(
             // Hoisted declarations are already callable, even from a cycle. Restore
             // their observable names before the first module can call one.
             for name in &module.unit.records.functions {
-                let local = &scope.slots[module.unit.sites.names[name]];
+                let slot = module.unit.sites.names[name];
+                if !reachable[id].live[slot] {
+                    continue;
+                }
+                let local = &scope.slots[slot];
                 write!(
                     code,
                     "{rename}({local},{});",
@@ -245,12 +233,11 @@ pub(super) fn emit<'a>(
             }
         }
         if module.unit.records.anonymous_function {
-            write!(
-                code,
-                "{rename}({},'default');",
-                scope.local(module, "*default*")
-            )
-            .unwrap();
+            let slot = module.unit.sites.names["*default*"];
+            if reachable[id].live[slot] {
+                let function = Scope::expression(&scopes, Target::Slot(id, slot));
+                write!(code, "{rename}({function},'default');").unwrap();
+            }
         }
     }
     code.push('\n');
@@ -268,5 +255,6 @@ pub(super) fn emit<'a>(
         modules: graph.len(),
         wrappers,
         namespaces,
+        removed,
     })
 }

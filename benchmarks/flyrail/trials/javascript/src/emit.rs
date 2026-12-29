@@ -206,6 +206,26 @@ impl<'a> Plan<'a> {
         })
     }
 
+    pub fn removable(&mut self, start: usize) {
+        self.link
+            .as_mut()
+            .unwrap()
+            .removable
+            .push(start..self.tokens.len());
+    }
+
+    // A single declaration can mix unused values with observable initializers.
+    // Give each declarator a complete statement without changing its scope.
+    pub fn split_declaration(&mut self, comma: usize, keyword: &'a str) {
+        self.tokens[comma - 1].flags |= SEMICOLON;
+        self.tokens[comma].text = Text::Generated(match keyword {
+            "const" => "const ",
+            "let" => "let ",
+            "var" => "var ",
+            _ => unreachable!(),
+        });
+    }
+
     pub fn erase_from(&mut self, start: usize) {
         for token in &mut self.tokens[start..] {
             token.flags |= OMIT;
@@ -255,9 +275,11 @@ impl<'a> Plan<'a> {
         let mut locations = Vec::new();
         let mut sites = Sites::default();
         let body = self.render(true, Some(&mut locations), &mut sites);
+        let mut records = *self.link.take().unwrap();
+        records.removable = Vec::new();
         Ok(Unit {
             sites,
-            records: *self.link.take().unwrap(),
+            records,
             body,
             locations,
         })
@@ -676,7 +698,19 @@ impl<'a> Plan<'a> {
                 "} from \"react/jsx-runtime\";\n"
             });
         }
+        let mut boundaries = self
+            .link
+            .iter()
+            .flat_map(|link| &link.removable)
+            .flat_map(|range| [range.start, range.end]);
+        let mut next = boundaries.next().unwrap_or(usize::MAX);
+        let mut start = true;
         for (i, t) in self.tokens.iter().enumerate() {
+            while i == next {
+                sites.boundary(out.len(), start);
+                start = !start;
+                next = boundaries.next().unwrap_or(usize::MAX);
+            }
             if let Text::Layout(indent) = t.text {
                 if !compact {
                     if out.ends_with(' ') {
@@ -789,6 +823,7 @@ impl<'a> Plan<'a> {
                         out.push_str(match *s {
                             ", {" => ",{",
                             "children: [" => "children:[",
+                            "const " | "let " | "var " => s,
                             _ => s.trim_end(),
                         });
                     } else {
@@ -814,6 +849,9 @@ impl<'a> Plan<'a> {
             if compact && t.flags & SEMICOLON != 0 {
                 out.push(';');
             }
+        }
+        if next == self.tokens.len() {
+            sites.boundary(out.len(), false);
         }
         out
     }

@@ -6,6 +6,7 @@ use crate::{Input, flyrail, sourcemap::SourceMap};
 use rayon::{ThreadPool, prelude::*};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Binding {
@@ -26,6 +27,7 @@ pub struct Records {
     pub dollars: usize,
     pub anonymous_function: bool,
     pub runtime: Option<usize>,
+    pub removable: Vec<Range<usize>>,
 }
 
 // Each module can be parsed, compacted and released before its dependencies
@@ -34,9 +36,30 @@ pub struct Records {
 pub struct Sites {
     names: BTreeMap<String, usize>,
     patches: Vec<(usize, usize)>,
+    parts: Vec<Part>,
+}
+
+struct Part {
+    bytes: Range<usize>,
+    patches: Range<usize>,
 }
 
 impl Sites {
+    // Convert the parser's token ranges into compact byte and binding ranges.
+    pub fn boundary(&mut self, offset: usize, start: bool) {
+        let patch = self.patches.len();
+        if start {
+            self.parts.push(Part {
+                bytes: offset..offset,
+                patches: patch..patch,
+            });
+        } else {
+            let part = self.parts.last_mut().unwrap();
+            part.bytes.end = offset;
+            part.patches.end = patch;
+        }
+    }
+
     pub fn put(&mut self, out: &mut String, name: &str) {
         let slot = match self.names.get(name) {
             Some(slot) => *slot,
@@ -66,6 +89,7 @@ pub struct Bundle<'a> {
     pub modules: usize,
     pub wrappers: usize,
     pub namespaces: usize,
+    pub removed: usize,
 }
 
 fn quote(s: &str) -> String {

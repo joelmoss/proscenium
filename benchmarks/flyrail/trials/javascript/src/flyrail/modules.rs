@@ -374,11 +374,14 @@ impl<'a> Parser<'a> {
                 {
                     plan.anonymous_default(at, false);
                 }
-                self.expression(1)?;
+                let pure = self.expression(1)?.pure();
                 if let Some(plan) = &mut self.lex.plan
                     && plan.link.is_some()
                 {
                     plan.generated("}.default", at);
+                    if pure {
+                        plan.removable(start);
+                    }
                 }
                 self.end()
             }

@@ -547,8 +547,13 @@ impl<'a> Parser<'a> {
             }
             self.lex.advance()?;
         }
+        let mut mark = self.lex.mark();
         let keyword = self.lex.advance()?;
         let using = keyword == "using";
+        let split = !using
+            && !in_loop
+            && matches!(decl, Declaration::Local | Declaration::Exported)
+            && self.records().is_some();
         if using
             && decl == Declaration::Local
             && let Some(records) = self.records()
@@ -582,15 +587,19 @@ impl<'a> Parser<'a> {
                 self.shadowed |= binds;
             }
             let initialized = self.lex.eat("=")?;
+            let mut pure = true;
             if initialized {
                 let start = self.lex.mark();
-                self.value(1, !in_loop)?;
+                pure = self.value(1, !in_loop)?.pure();
                 if !pattern
                     && let Some(plan) = &mut self.lex.plan
                     && plan.link.is_some()
                 {
                     plan.named_initializer(start);
                 }
+            }
+            if split && !pattern && pure {
+                self.lex.plan.as_mut().unwrap().removable(mark);
             }
             if in_loop && matches!(self.lex.token, "of" | "in") {
                 if using && self.lex.token == "in" {
@@ -604,14 +613,36 @@ impl<'a> Parser<'a> {
             if !initialized && (pattern || using || keyword == "const") {
                 return Err(self.lex.error("initializer"));
             }
+            mark = self.lex.mark();
             if !self.lex.eat(",")? {
                 return Ok(());
+            }
+            if split {
+                self.lex
+                    .plan
+                    .as_mut()
+                    .unwrap()
+                    .split_declaration(mark, keyword);
             }
             first = false;
         }
     }
 
     fn function(&mut self, decl: Declaration, asynchronous: bool) -> Result<()> {
+        let start = self.lex.mark();
+        self.function_body_and_name(decl, asynchronous)?;
+        if matches!(
+            decl,
+            Declaration::Local | Declaration::Exported | Declaration::Default
+        ) && let Some(plan) = &mut self.lex.plan
+            && plan.link.is_some()
+        {
+            plan.removable(start - 1 - usize::from(asynchronous));
+        }
+        Ok(())
+    }
+
+    fn function_body_and_name(&mut self, decl: Declaration, asynchronous: bool) -> Result<()> {
         let kind = Kind::method(asynchronous, self.lex.eat("*")?);
         if decl == Declaration::Expression && identifier(self.lex.token) {
             return self.scope(false, false, |p| {
@@ -767,6 +798,7 @@ impl<'a> Parser<'a> {
                     self.class(Declaration::Expression)?;
                 } else {
                     self.function(Declaration::Expression, false)?;
+                    shape = Pure;
                 }
             }
             "async" => {
@@ -776,6 +808,7 @@ impl<'a> Parser<'a> {
                         plan.keep_inferred_name(mark);
                     }
                     self.function(Declaration::Expression, true)?;
+                    shape = Pure;
                 } else if min < 16 && !self.lex.line_break && self.lex.token == "(" {
                     shape = self.parentheses(true)?;
                     if shape == Other
@@ -904,6 +937,7 @@ impl<'a> Parser<'a> {
             }
             "true" | "false" => {
                 let value = self.lex.advance()? == "true";
+                shape = Pure;
                 // A unary expression cannot be a constructor, superclass or exponentiation
                 // base. Calls, tags and member access bind more tightly than negation.
                 if min < 15
@@ -915,6 +949,7 @@ impl<'a> Parser<'a> {
             }
             "this" | "null" => {
                 self.lex.advance()?;
+                shape = Pure;
             }
             s if quoted(s) => {
                 shape = Literal(&s[1..s.len() - 1]);
@@ -931,6 +966,7 @@ impl<'a> Parser<'a> {
                 || s.starts_with('.') && s.len() > 1 && s != "..." =>
             {
                 self.lex.advance()?;
+                shape = Pure;
             }
             _ => return Err(self.lex.error("expression")),
         }
@@ -1035,7 +1071,7 @@ impl<'a> Parser<'a> {
                     })?;
                     self.context = previous;
                     if min > 0 || self.lex.token != "," {
-                        return Ok(Other);
+                        return Ok(Pure);
                     }
                 }
                 "?" if min <= 2 => {

@@ -2351,7 +2351,88 @@ passed the constructor and math checks. The new linker produced identical
 JavaScript and maps from memory and disk for all 3,691 modules.
 
 Flyrail still produced 2.9% more compressed JavaScript than esbuild and
-took 7.8% longer to start in Node. Both tools kept unused exports. A useful
-next comparison is an entry that imports only a few library functions.
-It would measure which declarations we can remove without losing side
-effects or changing initialization order.
+took 7.8% longer to start in Node. Both tools kept unused exports in
+this comparison.
+
+## Tree shaking
+
+Removing unused declarations halved the compressed JavaScript in two
+[React examples](../../benchmarks/flyrail/trials/javascript/react-shake.mjs).
+The inbox and shop share a component library, including a set of icons.
+The inbox uses no icons and the shop uses two. Each example has 23 modules.
+React 18.3.1 and its JSX runtime run outside the measured bundles.
+
+The [Three.js trial](../../benchmarks/flyrail/trials/javascript/three-shake.mjs)
+used the same 3,691 modules for both entries. The full entry exported all
+435 names per copy. The smaller entry selected only `Matrix4`, `Object3D`,
+`REVISION` and `Vector3` from each copy.
+
+### JavaScript size
+
+The first two size columns compare the same entry before and after tree
+shaking. The last column uses esbuild 0.28.2 with tree shaking enabled.
+All sizes are bytes, compressed with gzip level 9.
+
+| Entry | Previous Flyrail | Flyrail | esbuild | Declarations removed by Flyrail |
+| --- | ---: | ---: | ---: | ---: |
+| React inbox | 5,069 | 2,230 | 1,577 | 106 |
+| React shop | 5,212 | 2,611 | 1,953 | 102 |
+| Three.js, full | 1,591,872 | 1,591,988 | 1,544,924 | 10 |
+| Three.js, four names | 1,571,898 | 1,560,529 | 1,501,171 | 590 |
+
+The smaller Three.js entry saved only 0.7% against the previous linker.
+Both tools kept most of the library. Three.js r108 modifies prototypes
+and installs polyfills when its modules run. Selecting four names doesn't
+allow a compiler to skip those effects. On the full entry, Flyrail removed
+1,085 bytes of JavaScript but gzip produced 116 more bytes.
+
+### Build time
+
+Median milliseconds from process launch to exit on an Apple M5 Pro.
+Each native CLI read the files and wrote a compact script and an external
+source map with sources. We warmed each tool once and ran each of the
+six possible orders twice per entry. The times include process startup,
+which accounts for part of a small build.
+
+| Entry | Previous Flyrail | Flyrail | esbuild |
+| --- | ---: | ---: | ---: |
+| React inbox | 4.64 | 4.47 | 9.48 |
+| React shop | 4.70 | 5.00 | 9.90 |
+| Three.js, full | 150.37 | 150.94 | 240.15 |
+| Three.js, four names | 155.07 | 155.86 | 239.29 |
+
+### What stays in the bundle
+
+The [linker](../../benchmarks/flyrail/trials/javascript/src/linker/scope/shake.rs)
+checks all imports first, even when no code reads them. It follows references
+from entry exports and statements that may have effects. Reexports point to
+the original binding. A reachable namespace keeps every unambiguous export.
+A group of functions that only call each other can disappear as a group.
+
+The parser marks declarations it can remove without running user code.
+It keeps calls, property reads, destructuring and classes with computed keys
+or static initialization. It keeps isolated modules intact and does not yet
+trust `@__PURE__` comments. The React bundles were still 41% and 34% larger
+than esbuild after gzip. The fixtures include annotated calls to `memo`,
+`forwardRef` and `createContext` whose results neither app uses.
+
+### Reproduce and verify
+
+Run `bundle exec ruby bench.rb flyrail --link --samples 9` to compare native
+modules and linked output. Run the [size and timing comparison](../../benchmarks/flyrail/trials/javascript/shake.mjs)
+with `bundle exec ruby bench.rb flyrail --shake --samples 12`. It runs the
+React examples by default. Set `FLYRAIL_THREE` to the `src` directory from
+`three@0.108.0` to include the large graphs. Set `FLYRAIL_BEFORE` to a saved
+`flyrail-js` release binary from `26252c5ad9` for the previous linker.
+Use `--json` with a new path to keep the individual times and byte counts.
+
+The React checks compared server rendered markup before and after state
+changes, module registration order and listener output. The Three.js checks
+covered separate copies, math, polyfills and changes to prototypes. The full
+entry also exercised geometry, raycasting and shaders. File and memory builds
+produced identical JavaScript and source maps for all four entries.
+
+All 31 execution comparisons, 16 rejections and four source positions passed.
+The differential counts matched the prior trial on 10,387 inputs, including
+4,037 executions. The 48 dependency probes, 96 scope probes and 12 Chromium
+checks passed.

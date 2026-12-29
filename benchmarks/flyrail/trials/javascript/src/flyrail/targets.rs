@@ -17,6 +17,7 @@ pub(super) struct Pattern {
     pub binds_require: bool,
     // Shorthand defaults and repeated __proto__ keys require a pattern, not a value.
     pub pattern_only: bool,
+    pub effect: bool,
 }
 
 impl Pattern {
@@ -24,6 +25,7 @@ impl Pattern {
         target: Target::Binding,
         binds_require: false,
         pattern_only: false,
+        effect: false,
     };
     pub const INVALID: Self = Self {
         target: Target::Invalid,
@@ -34,6 +36,7 @@ impl Pattern {
         self.target = self.target.max(item.target);
         self.binds_require |= item.binds_require;
         self.pattern_only |= item.pattern_only;
+        self.effect |= item.effect;
     }
 
     pub fn binding(self) -> bool {
@@ -44,6 +47,7 @@ impl Pattern {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Shape<'a> {
     Literal(&'a str),
+    Pure,
     Jsx,
     Name(&'a str),
     // Grouping preserves an identifier reference for delete and require, but not a binding.
@@ -63,6 +67,12 @@ pub(super) enum Shape<'a> {
 }
 
 impl Shape<'_> {
+    // Only creation is considered. Calling a function, reading a variable
+    // (possibly still in its TDZ) or evaluating a computed key can throw.
+    pub fn pure(self) -> bool {
+        matches!(self, Literal(_) | Pure) || matches!(self, Destructure(p) if !p.effect)
+    }
+
     pub fn simple(self) -> bool {
         match self {
             Name(name) | GroupedName(name) => !reserved(name),
@@ -114,7 +124,8 @@ impl Shape<'_> {
     fn grouped(self) -> Self {
         match self {
             Name(name) => GroupedName(name),
-            GroupedName(_) | Literal(_) | Member | PrivateAccess { .. } => self,
+            GroupedName(_) | Literal(_) | Pure | Member | PrivateAccess { .. } => self,
+            Destructure(p) if !p.effect => Pure,
             _ => Other,
         }
     }
@@ -131,12 +142,15 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let item = if self.lex.eat("...")? {
+                pattern.effect = true;
                 let shape = self.cover(1, true)?;
                 shape.rest(object, self.lex.token == close)
             } else if object {
                 self.object_member(&mut seen_proto)?
             } else {
-                self.cover(1, true)?.item()
+                let element = self.cover(1, true)?;
+                pattern.effect |= !element.pure();
+                element.item()
             };
             pattern.include(item);
             if !self.lex.eat(",")? {
