@@ -613,3 +613,110 @@ different group counts and uncompressed CSS on Puma, not immutable assets over H
 whether versioned URLs can avoid validation round trips. Include the cost of reading the current
 page's inputs before sending HTML, and check that an edit between HTML and CSS requests cannot
 put new bytes under an old URL. Do not require a site scan or a development build.
+
+## Versioning CSS while Rails renders HTML
+
+Can the browser reuse unchanged groups without asking Rails, and does that save more time than
+Rails spends finding their versions? This [experiment](../../benchmarks/flyrail/trials/adaptive.mjs)
+tests one sheet and the same groups as the previous trial. Each gets two cache policies:
+
+* The existing ETag policy sends `no-cache`. Rails checks each request and can return a 304.
+* The versioned policy appends `?v=` and a digest to the URL. Successful responses send
+  `private, max-age=31536000, immutable`. A fresh browser entry needs no validation on an
+  ordinary visit. This is not a test of forced reloads or shared CDN caching. See
+  [RFC 8246, section 2](https://www.rfc-editor.org/rfc/rfc8246#section-2) and
+  [RFC 9111, section 5.2.2](https://www.rfc-editor.org/rfc/rfc9111#section-5.2.2).
+
+[Scale](../../benchmarks/flyrail/trials/scale.rb) reads the current page's module sources and
+the mixin definitions they use. It reads each definition file once per render. The fixture
+supplies the dependency map. This does not measure discovery of arbitrary imports.
+[Versions](../../benchmarks/flyrail/trials/versions.rb) hashes the ordered public paths and
+lengths and bytes of those inputs. It includes the compiler binary digest, computed once at
+worker startup, and a format version for the class naming and joining rules. No module needs
+compiling to render the links. Change any input to a group and only links for groups containing
+that input need to change.
+
+### An edit after HTML, before CSS
+
+Each worker holds the source inputs from the last two renders. A matching request compiles from
+those inputs rather than reopening the files. This costs memory proportional to the two pages.
+It does not make a set of filesystem reads atomic.
+
+The browser check pauses all stylesheet requests after receiving HTML, changes both a control
+and a mixin, then releases the requests. The pending page must still show the original width
+and radius. The next navigation must show both changes. This check runs outside the timed
+sequence because intercepting requests disables Chromium's cache.
+
+A worker without the snapshot reads the files, checks the digest and compiles from the very
+bytes it checked. A replacement worker tests this before rendering any HTML. If the files no
+longer match, the worker returns an empty `409` with `no-store`. This protects the cache but
+can leave a page without styles until it reloads. Keeping two renders is an experiment, not a
+guarantee that an older page will still work across workers or deployments.
+
+### Measurement
+
+The first four visits are A, B, A, B. Then edit one module on A and load A, edit the mixin
+and load A, and finally return to B. The first four visits and all seven visits are separate
+comparisons. The [driver](../../benchmarks/flyrail/run.mjs) rotates the four policies so each
+runs first once. Each sequence starts with a fresh worker and browser context.
+
+```sh
+bundle exec ruby bench.rb flyrail --versioned --samples 4 --modules 100,500 \
+  --latency 20 --mbps 10 --json tmp/flyrail-versions.json
+bundle exec ruby bench.rb flyrail --versioned --samples 4 --modules 500 \
+  --latency 0 --mbps 0 --json tmp/flyrail-versions-local.json
+```
+
+Count CSS responses on the wire, not stylesheet elements. Check the actual rule order, the
+winning global declaration, each module's computed style and the number of modules compiled.
+Measure link construction inside Rails with [Server Timing](https://www.w3.org/TR/server-timing/).
+This includes grouping and, where applicable, reading and hashing inputs and saving snapshots.
+It excludes registering modules and rendering the tags. Browser load times include all of it.
+
+### Versioned results
+
+Each cell shows the median total milliseconds for **four visits without edits / all seven visits**
+over four runs. The fixtures and layout names are the same as in the previous experiment.
+
+With 20 ms simulated latency and 10 Mbps:
+
+| Modules | Layout | One, ETag | Groups, ETag | One, versioned | Groups, versioned |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 100 | Shared ends | 383.1 / 771.7 | 388.7 / 615.2 | 338.2 / 729.2 | 328.7 / 502.8 |
+| 100 | Shifted | 376.4 / 689.4 | 404.3 / 611.0 | 347.0 / 640.4 | 362.4 / 535.2 |
+| 100 | Interleaved | 382.5 / 770.8 | 403.8 / 742.1 | 338.4 / 732.8 | 359.5 / 688.1 |
+| 500 | Shared ends | 1048.8 / 2380.8 | 1059.3 / 1565.7 | 1088.9 / 2453.8 | 908.6 / 1243.7 |
+| 500 | Shifted | 1061.8 / 2014.4 | 1204.2 / 1712.0 | 1088.2 / 2073.9 | 1094.6 / 1430.9 |
+| 500 | Interleaved | 1049.3 / 2379.6 | 1260.6 / 2314.5 | 1074.5 / 2434.0 | 1133.9 / 2170.8 |
+
+On localhost without throttling:
+
+| Modules | Layout | One, ETag | Groups, ETag | One, versioned | Groups, versioned |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 500 | Shared ends | 231.9 / 366.5 | 283.6 / 421.4 | 224.3 / 363.0 | 271.1 / 401.1 |
+| 500 | Shifted | 246.7 / 377.3 | 306.6 / 446.8 | 243.4 / 380.8 | 287.3 / 423.4 |
+| 500 | Interleaved | 232.2 / 374.7 | 286.0 / 440.1 | 227.6 / 368.3 | 278.5 / 413.0 |
+
+Neither versioned policy made a CSS request on either unchanged return. A single module edit
+fetched one stylesheet in every versioned case. At 500 modules this meant 28,420 bytes for a
+group instead of 472,943 bytes for the page. A mixin edit affected 6 of 25 groups with shared
+ends but 24 of 25 when its consumers were interleaved. All 18 replacement worker checks passed,
+including the paused requests, missing snapshots and eviction.
+
+Versioning moved work into HTML rendering. Across the first four visits of all three layouts
+and four runs on localhost, median link construction at 500 modules rose from 0.40 to 10.06 ms
+for one sheet and from 0.92 to 11.11 ms for groups. For groups the median time until Chromium
+received the full HTML rose from 28.75 to 38.95 ms. These measurements include reading every
+module on every render, not just calculating a digest.
+
+Use one sheet with ETags as the development baseline. On localhost one sheet beat groups
+in all three layouts. The differences between the two cache policies for one sheet were small,
+and ETags do not need a source snapshot to serve an older link. With network limits, versioned
+groups won all six sequences with edits but only two of the six without edits. That is a reason
+to keep testing them, not to choose a different compiler or cascade for production.
+
+Next compare the cost of obtaining the same versions from Rails file change notifications
+against reading every source on every render. Include missed changes, a worker with no prior
+requests and a save during a render. The production question is different: with precompilation,
+a manifest can supply versions and retained files can serve older links. This trial measured
+neither that setup nor compressed HTTP/2 delivery.

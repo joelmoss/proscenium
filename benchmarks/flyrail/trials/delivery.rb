@@ -93,10 +93,8 @@ module Flyrail
       paths.chunk_while { |a, b| @combined && File.dirname(a) == File.dirname(b) }
     end
 
-    def css(members, env)
-      definitions = {}
-      misses = []
-      parts = members.map do |path|
+    def each_input(members, definitions = {})
+      members.each do |path|
         file = @sheets.fetch(path)
         source = Rails.root.join(path.delete_prefix('/')).binread
         # A surviving import or namespace may not be moved behind another sheet's rules.
@@ -107,9 +105,17 @@ module Flyrail
                else
                  ''
                end
+        yield path, source, defs
+      end
+    end
+
+    def css(members, env)
+      misses = []
+      parts = []
+      each_input(members) do |path, source, defs|
         output, hit = fragment(path, source, defs)
         misses << path unless hit
-        output
+        parts << output
       end
       body = parts.one? ? parts.first : parts.join("\n")
       etag = %("#{Digest::SHA256.hexdigest(body)}")

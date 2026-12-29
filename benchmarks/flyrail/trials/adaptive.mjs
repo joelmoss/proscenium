@@ -51,6 +51,7 @@ function inspect() {
   })
   return {
     ms: navigation.loadEventEnd, html: navigation.responseEnd,
+    linkMs: navigation.serverTiming.find(entry => entry.name === 'links').duration,
     links: sheets.map(sheet => sheet.href), order, items,
     winner: getComputedStyle(document.documentElement).getPropertyValue('--winner').trim(),
     minimum: getComputedStyle(document.querySelector('li:nth-child(3)')).minInlineSize,
@@ -63,8 +64,54 @@ async function edit(path, before, after) {
   await writeFile(path, source.replace(before, after))
 }
 
+// Outside the timings. First request another worker's links without rendering any HTML here.
+async function race(page, worker, links) {
+  const module = join(worker.root, 'app/roster/m2.module.css')
+  const mixin = join(worker.root, 'app/accent.css')
+  const affected = id => links.find(link => new URL(link).pathname.split(/[/,.]/).includes(`m${id}`))
+  for (const [file, before, after, id] of [[module, '5rem', '6rem', 2], [mixin, '9px', '8px', 0]]) {
+    const link = affected(id)
+    const response = await fetch(link)
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get('cache-control'), /immutable/)
+    assert.ok((await response.text()).includes(`--module: ${id};`))
+    await edit(file, before, after)
+    const stale = await fetch(link)
+    assert.equal(stale.status, 409)
+    assert.equal(stale.headers.get('cache-control'), 'no-store')
+    assert.equal(await stale.text(), '')
+    await edit(file, after, before)
+  }
+
+  // Routing disables the browser cache. Hold every CSS request until both inputs have changed.
+  let change
+  await page.route(/\.css\?v=/, async route => {
+    change ??= Promise.all([edit(module, '5rem', '6rem'), edit(mixin, '9px', '8px')])
+    await change
+    await route.continue()
+  })
+  const url = `${worker.origin}/roster?section=first`
+  await page.goto(`${url}&visit=paused`)
+  assert.ok(change)
+  const old = await page.evaluate(inspect)
+  assert.deepEqual(old.links, links)
+  assert.equal(old.minimum, '80px')
+  assert.equal(old.items[0][1], '9px')
+  await page.goto(`${url}&visit=changed`)
+  const current = await page.evaluate(inspect)
+  assert.equal(current.minimum, '96px')
+  assert.equal(current.items[0][1], '8px')
+  assert.ok(!current.links.includes(affected(2)))
+  assert.ok(!current.links.includes(affected(0)))
+  // Once both snapshots have been displaced, do not put the new bytes under the original URL.
+  await page.goto(`${url}&visit=evict`)
+  assert.equal((await fetch(affected(0))).status, 409)
+}
+
 async function session(page, count, mode, options, withWorker, library, record) {
-  const { layout, pageLocal, restart } = options
+  const { layout, pageLocal, restart, compareVersions } = options
+  const immutable = mode.endsWith('-versioned')
+  const cached = new Set()
   const responses = await network(page, options.latency, options.mbps)
   const pages = entries(count, layout)
   const newModules = pages.second.filter(id => id >= count).length
@@ -77,18 +124,27 @@ async function session(page, count, mode, options, withWorker, library, record) 
     responses.length = 0
     const response = await page.goto(`${worker.origin}/roster?section=${section}&visit=${step}`)
     assert.equal(response.status(), 200)
-    const { ms, html, links, order, items, winner, minimum } = await page.evaluate(inspect)
-    const requests = links.length
-    if (urls.has(section)) assert.deepEqual(links, urls.get(section), `${step}: group URLs changed`)
-    else urls.set(section, links)
+    const { ms, html, linkMs, links, order, items, winner, minimum } = await page.evaluate(inspect)
+    const requests = responses.length
+    if (immutable) {
+      assert.ok(links.every(link => /\?v=[a-f0-9]{64}$/.test(link)))
+      const misses = links.filter(link => !cached.has(link))
+      assert.equal(requests, misses.length, `${step}: unexpected CSS traffic`)
+      for (const link of misses) cached.add(link)
+      if (step === 'local') assert.equal(requests, 1)
+      if (step === 'mixin') assert.ok(requests > 0)
+    } else {
+      assert.equal(requests, links.length, `${step}: CSS response count`)
+      if (urls.has(section)) assert.deepEqual(links, urls.get(section), `${step}: group URLs changed`)
+    }
+    if (!urls.has(section)) urls.set(section, links)
     assert.ok(ms > 0)
     assert.deepEqual(order, ids.map(String))
     assert.equal(winner, String(ids.at(-1)))
     assert.deepEqual(items, ids.map(id => [String(id), accent(id) ? radius : '7px']))
     if (ids[2] === 2) assert.equal(minimum, width)
-    assert.equal(requests, responses.length, `${step}: CSS response count`)
     if (mode === 'separate') assert.equal(requests, count)
-    if (mode === 'combined') assert.equal(requests, 1)
+    if (mode.startsWith('combined')) assert.equal(links.length, 1)
     if (mode === 'adaptive') assert.ok(requests > 1 && requests < count)
     const compiled = responses.reduce((sum, r) => sum + r.compiled, 0)
     const bytes = responses.reduce((sum, r) => sum + r.bytes, 0)
@@ -96,14 +152,15 @@ async function session(page, count, mode, options, withWorker, library, record) 
     assert.ok(responses.every(r => r.statusCode === (r.bytes ? 200 : 304)))
     assert.equal(compiled, expected, `${step}: unexpected rebuilds`)
     if (['return', 'repeat', 'freshB', 'freshA'].includes(step)) assert.equal(validated, requests)
-    if (step === 'overlap') {
+    if (immutable) assert.equal(validated, 0)
+    if (step === 'overlap' && !immutable) {
       const prior = new Set(urls.get('first'))
       assert.equal(validated, links.filter(link => prior.has(link)).length)
     }
     if (step === 'cold') assert.equal(validated, 0)
-    if (step === 'local') assert.equal(validated, requests - 1)
+    if (step === 'local' && !immutable) assert.equal(validated, requests - 1)
     if (step === 'revisit' && !pageLocal && mode !== 'combined') assert.equal(validated, requests)
-    const result = { ms, html, requests, validated, compiled, bytes }
+    const result = { ms, html, linkMs, sheets: links.length, requests, validated, compiled, bytes }
     if (!pageLocal) record(`${count} ${mode} ${step}`, result)
     return result
   }
@@ -112,13 +169,14 @@ async function session(page, count, mode, options, withWorker, library, record) 
     // Choose a normal sized control, not the larger variant collection at the start of the page.
     await edit(join(worker.root, 'app/roster/m2.module.css'), '5rem', '6rem')
     width = '96px'
-    await visit(worker, 'local', 'first', 1)
+    const local = await visit(worker, 'local', 'first', 1)
     await edit(join(worker.root, 'app/accent.css'), '9px', '8px')
     radius = '8px'
-    await visit(worker, 'mixin', 'first', count / 5)
+    const mixin = await visit(worker, 'mixin', 'first', count / 5)
     // Only B's own consumers of the edited mixin have not already rebuilt on A.
     const pending = pages.second.filter(id => id >= count && accent(id)).length
-    await visit(worker, 'revisit', 'second', pending)
+    const revisit = await visit(worker, 'revisit', 'second', pending)
+    return { local, mixin, revisit }
   }
 
   const args = [library, mode, String(count), layout]
@@ -131,8 +189,10 @@ async function session(page, count, mode, options, withWorker, library, record) 
     const repeat = await visit(worker, 'repeat', 'second', 0)
     const visits = { cold, overlap, back, repeat }
     const sum = key => Object.values(visits).reduce((n, v) => n + v[key], 0)
-    record(`${count} ${layout} ${mode}`, { visits, ms: sum('ms'), bytes: sum('bytes'),
-      requests: sum('requests'), validated: sum('validated'), compiled: sum('compiled') })
+    const changes = compareVersions ? await edits(worker) : undefined
+    const editMs = changes && changes.local.ms + changes.mixin.ms + changes.revisit.ms
+    record(`${count} ${layout} ${mode}`, { visits, changes, editMs, ms: sum('ms'), bytes: sum('bytes'),
+      linkMs: sum('linkMs'), requests: sum('requests'), validated: sum('validated'), compiled: sum('compiled') })
     return worker
   }, ...args)
 
@@ -142,6 +202,7 @@ async function session(page, count, mode, options, withWorker, library, record) 
   await withWorker('scale', async worker => {
     assert.notEqual(worker.root, original.root)
     assert.equal(worker.origin, original.origin)
+    if (immutable) return race(page, worker, urls.get('first'))
     await visit(worker, 'freshB', 'second', count)
     await visit(worker, 'freshA', 'first', newModules)
     await edits(worker)
@@ -149,8 +210,10 @@ async function session(page, count, mode, options, withWorker, library, record) 
 }
 
 export async function adaptive(browser, samples, withWorker, values, record) {
-  const pageLocal = Boolean(values['page-local'])
-  const modes = pageLocal ? ['combined', 'adaptive', 'local'] : ['separate', 'combined', 'adaptive']
+  const compareVersions = Boolean(values.versioned)
+  const pageLocal = Boolean(values['page-local']) || compareVersions
+  let modes = pageLocal ? ['combined', 'adaptive', 'local'] : ['separate', 'combined', 'adaptive']
+  if (compareVersions) modes = ['combined', 'local', 'combined-versioned', 'local-versioned']
   const layouts = pageLocal ? ['shared', 'shifted', 'interleaved'] : ['shared']
   const sizes = (values.modules ?? '100,250,500').split(',').map(Number)
   const latency = Number(values.latency ?? 20)
@@ -168,10 +231,11 @@ export async function adaptive(browser, samples, withWorker, values, record) {
         console.log(`Sample ${i + 1}/${samples}: ${count} modules at ${latency} ms, ${mbps || 'unlimited'} Mbps`)
         for (const layout of layouts) {
           for (const mode of order) {
-            const restart = mode === 'local' && i === 0
+            const checkWorker = compareVersions ? mode.endsWith('-versioned') : mode === 'local'
+            const restart = checkWorker && i === 0
             const page = await browser.newPage()
             try {
-              await session(page, count, mode, { latency, mbps, layout, pageLocal, restart },
+              await session(page, count, mode, { latency, mbps, layout, pageLocal, restart, compareVersions },
                 withWorker, library, record)
             } finally {
               await page.close()

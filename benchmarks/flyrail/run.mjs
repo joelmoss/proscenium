@@ -17,15 +17,16 @@ const { values } = parseArgs({ options: {
   aggregate: { type: 'boolean' },
   adaptive: { type: 'boolean' },
   'page-local': { type: 'boolean' },
+  versioned: { type: 'boolean' },
   modules: { type: 'string' },
   latency: { type: 'string' },
   mbps: { type: 'string' },
   json: { type: 'string' },
 } })
-const scale = values.adaptive || values['page-local']
-const experiments = [values.trials, values.aggregate, values.adaptive, values['page-local']].filter(Boolean)
+const scale = values.adaptive || values['page-local'] || values.versioned
+const experiments = [values.trials, values.aggregate, values.adaptive, values['page-local'], values.versioned].filter(Boolean)
 assert.ok(experiments.length <= 1 && (!(scale || values.aggregate) || !values.idle), 'Run each experiment separately')
-assert.ok(scale || !(values.modules || values.latency || values.mbps), 'Use network and module options with --adaptive or --page-local')
+assert.ok(scale || !(values.modules || values.latency || values.mbps), 'Use network and module options with --adaptive, --page-local or --versioned')
 const samples = Number(values.samples)
 assert.ok(Number.isSafeInteger(samples) && samples > 0, '--samples must be a positive integer')
 const pages = ['disclosure', 'catalog', 'counter', 'board', 'roster']
@@ -150,6 +151,8 @@ function report() {
       'min ms': times[0].toFixed(2), 'max ms': times.at(-1).toFixed(2),
       'requests (first)': results[0].requests ?? '', 'bytes (first)': results[0].bytes ?? '',
       ...(scale && { '304s': results[0].validated, compiled: results[0].compiled }),
+      ...(values.versioned && { 'links ms/visit': (median(ordered(r => r.linkMs)) / 4).toFixed(2),
+        'with edits ms': median(ordered(r => r.ms + r.editMs)).toFixed(2) }),
     }
   }
   if (values.trials) {

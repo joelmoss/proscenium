@@ -3,6 +3,7 @@
 require_relative 'delivery'
 require_relative 'grouping'
 require_relative 'local_grouping'
+require_relative 'versions'
 
 module Flyrail
   # Synthetic Rails component pages, using the original control and card sources. Only the
@@ -17,7 +18,10 @@ module Flyrail
         end
         registered = []
         Proscenium::Importer.each_stylesheet(delete: true) { |path, _| registered << path }
-        @links = delivery.runs(registered).map(&:first)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        @links = delivery.links(registered)
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        response.set_header('Server-Timing', "links;dur=#{(elapsed * 1000).round(3)}")
         render 'pages/scale', layout: false
       end
     end
@@ -28,8 +32,20 @@ module Flyrail
       @count = count
       @layout = layout
       @modules = generate(count)
+      if mode.end_with?('-versioned')
+        mode = mode.delete_suffix('-versioned')
+        @versions = Versions.new(library)
+      end
       @grouping = LocalGrouping.new if mode == 'local'
       @grouping = Grouping.new([paths('first'), paths('second')], @sheets) if mode == 'adaptive'
+    end
+
+    def links(paths)
+      runs = runs(paths)
+      return runs.map(&:first) unless @versions
+
+      definitions = {}
+      @versions.links(runs) { |members| inputs(members, definitions) }
     end
 
     # Only the all-pages comparison asks for either list before a page is rendered.
@@ -58,9 +74,35 @@ module Flyrail
       @grouping ? @grouping.groups(paths) : super
     end
 
+    def inputs(members, definitions = {})
+      result = []
+      each_input(members, definitions) { |path, source, defs| result << [path, source, defs] }
+      result
+    end
+
+    def versioned_css(members, env)
+      version = env.fetch('QUERY_STRING').delete_prefix('v=')
+      snapshot = @versions.lookup(version, members) { inputs(members) }
+      return [409, { 'cache-control' => 'no-store' }, []] unless snapshot
+
+      misses = 0
+      parts = snapshot.map do |path, source, defs|
+        output, hit = fragment(path, source, defs)
+        misses += 1 unless hit
+        output
+      end
+      body = parts.one? ? parts.first : parts.join("\n")
+      headers = { 'content-type' => 'text/css',
+                  'cache-control' => 'private, max-age=31536000, immutable',
+                  'x-flyrail-work' => "#{misses},#{body.bytesize}" }
+      [200, headers, [body]]
+    end
+
     # Keep instrumentation small even with 500 misses. Chromium reports the wire status for
     # revalidations through CDP, whereas the normal response event exposes the cached 200.
     def css(members, env)
+      return versioned_css(members, env) if @versions
+
       status, headers, body = super
       misses = headers.delete('x-flyrail-compiled').split.size
       headers['x-flyrail-work'] = "#{misses},#{body.first&.bytesize || 0}"
