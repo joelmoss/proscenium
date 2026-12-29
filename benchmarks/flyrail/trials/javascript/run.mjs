@@ -98,6 +98,12 @@ const probes = [
     case require('last'): <X load={() => import('lazy')} />
   }`, ['require:key', 'dynamic:first', 'require:error', 'require:last', 'dynamic:lazy']],
   ['shadowed', `function f(require) { require('hidden') } require('shown')`, ['require:shown']],
+  ['catch scope', `try { throw value } catch ({ load: require }) { require('hidden') }
+    try { throw value } catch (error) { require('visible') } require('outside')`,
+    ['require:visible', 'require:outside']],
+  // Force module semantics in parsers that also support sloppy script hoisting.
+  ['switch scope', `switch (x) { case 1: require('hidden'); break; default: function require() {} }
+    export default require('visible')`, ['require:visible']],
   ['late binding', `{ require('hidden'); const require = other } require('shown')`, ['require:shown']],
   ['function var', `function f() { require('hidden'); if (ok) { var require = other } } require('shown')`, ['require:shown']],
   ['arrow binding', `const run = ({ require }) => require('hidden'); require('shown')`, ['require:shown']],

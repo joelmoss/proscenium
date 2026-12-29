@@ -169,14 +169,8 @@ impl<'a> Plan<'a> {
 
     // In catch (x) { var x = value }, the declaration introduces a function binding
     // but its initializer writes to the catch binding. Preserve both names together.
-    pub fn catch_parameter(&mut self, start: usize) {
-        for token in &self.tokens[start..] {
-            if token.role == Role::Binding
-                && let Text::Source(name) = token.text
-            {
-                self.preserved.insert(name);
-            }
-        }
+    pub fn catch_parameter(&mut self, name: &'a str) {
+        self.preserved.insert(name);
     }
 
     pub fn move_key(&mut self, key: std::ops::Range<usize>) {

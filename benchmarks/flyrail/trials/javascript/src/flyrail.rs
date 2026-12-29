@@ -7,7 +7,7 @@ mod modules;
 mod targets;
 use crate::lexer::{Lexer, Result, cook, identifier};
 use members::{Context, Kind, Owner, PrivateScope};
-use modules::{Declaration, Module};
+use modules::{Blocks, Declaration, Module};
 use targets::{Shape, Shape::*};
 
 pub fn parse(source: &str, jsx: bool) -> Result<Vec<Edge<'_>>> {
@@ -49,6 +49,7 @@ fn program<'a>(source: &'a str, jsx: bool, tokens: Option<TokenBuffer<'a>>) -> R
         targets: Vec::new(),
         target_base: 0,
         module: Module::default(),
+        blocks: Blocks::default(),
     };
     if let Some(tokens) = tokens {
         parser.lex.plan = Some(Box::new(Plan::new(source, tokens)?));
@@ -75,6 +76,7 @@ struct Parser<'a> {
     targets: Vec<(&'a str, bool)>,
     target_base: usize,
     module: Module<'a>,
+    blocks: Blocks<'a>,
 }
 
 fn quoted(token: &str) -> bool {
@@ -151,7 +153,9 @@ impl<'a> Parser<'a> {
         let outer = std::mem::replace(&mut self.shadowed, binds);
         let var = self.var_require;
         let base = self.target_base;
+        let outer_blocks = self.blocks.active.start;
         if function {
+            self.blocks.active.start = self.blocks.active.end;
             self.target_base = self.targets.len();
             self.var_require = false;
         }
@@ -166,6 +170,7 @@ impl<'a> Parser<'a> {
         if function {
             self.var_require = var;
             self.target_base = base;
+            self.blocks.active.start = outer_blocks;
         }
         Ok(())
     }
@@ -189,14 +194,23 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn block_scope(&mut self, body: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        self.blocks.active.end += 1;
+        self.scope(false, false, body)?;
+        self.blocks.leave();
+        Ok(())
+    }
+
     fn block(&mut self) -> Result<()> {
+        self.block_scope(Self::block_contents)
+    }
+
+    fn block_contents(&mut self) -> Result<()> {
         self.lex.expect("{")?;
-        self.scope(false, false, |p| {
-            while !p.lex.eat("}")? {
-                p.statement(false)?;
-            }
-            Ok(())
-        })
+        while !self.lex.eat("}")? {
+            self.statement(false)?;
+        }
+        Ok(())
     }
 
     fn function_body(&mut self, simple: bool) -> Result<()> {
@@ -224,7 +238,9 @@ impl<'a> Parser<'a> {
     }
 
     fn single_statement(&mut self) -> Result<()> {
-        if matches!(self.lex.token, "class" | "let" | "const" | "function") {
+        if matches!(self.lex.token, "class" | "let" | "const" | "function")
+            || (self.lex.token == "async" && self.async_declaration()?)
+        {
             return Err(self.lex.error("statement, not declaration"));
         }
         self.statement(false)
@@ -339,7 +355,7 @@ impl<'a> Parser<'a> {
                 self.lex.advance()?;
                 let asynchronous = self.context.asynchronous() && self.lex.eat("await")?;
                 self.lex.expect("(")?;
-                return self.scope(false, false, |p| {
+                return self.block_scope(|p| {
                     // Only the outer expression excludes `in`. Parentheses, computed keys
                     // and defaults nested inside a pattern still allow the operator.
                     let head = if matches!(p.lex.token, "let" | "var" | "const") {
@@ -383,7 +399,7 @@ impl<'a> Parser<'a> {
                 self.lex.advance()?;
                 self.condition()?;
                 self.lex.expect("{")?;
-                return self.scope(false, false, |p| {
+                return self.block_scope(|p| {
                     p.targets.push(("", false));
                     let mut seen_default = false;
                     while !p.lex.eat("}")? {
@@ -410,16 +426,23 @@ impl<'a> Parser<'a> {
                 self.block()?;
                 let caught = self.lex.eat("catch")?;
                 if caught {
-                    self.scope(false, false, |p| {
-                        if p.lex.eat("(")? {
-                            let mark = p.lex.mark();
-                            p.shadowed = p.binding(Role::Binding, Declaration::Nested)?;
-                            if let Some(plan) = &mut p.lex.plan {
-                                plan.catch_parameter(mark);
-                            }
-                            p.lex.expect(")")?;
+                    self.block_scope(|p| {
+                        if !p.lex.eat("(")? {
+                            return p.block_contents();
                         }
-                        p.block()
+                        let role = if identifier(p.lex.token) {
+                            if let Some(plan) = &mut p.lex.plan {
+                                plan.catch_parameter(p.lex.token);
+                            }
+                            Role::Binding
+                        } else {
+                            Role::Lexical
+                        };
+                        p.shadowed = p.binding(role, Declaration::Nested)?;
+                        p.lex.expect(")")?;
+                        // Check declarations against the parameter, but don't let its
+                        // defaults see lexical names declared inside the catch body.
+                        p.scope(false, false, Self::block_contents)
                     })?;
                 }
                 if self.lex.eat("finally")? {
@@ -525,7 +548,7 @@ impl<'a> Parser<'a> {
         }
         let at = self.lex.offset();
         let name = self.lex.name()?;
-        self.module.declare(name, decl, false, at)?;
+        self.declare(name, decl, Role::Fixed, at)?;
         if let Some(plan) = &mut self.lex.plan {
             plan.role(Role::Fixed);
         }

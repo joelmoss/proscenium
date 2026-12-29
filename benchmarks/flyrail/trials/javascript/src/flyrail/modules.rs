@@ -16,6 +16,50 @@ pub(super) enum Declaration {
     Expression,
 }
 
+// A lexical name belongs to one block. A var must not conflict with a lexical
+// declaration in any block it crosses on the way to its function, in either order.
+// Keep the maps for sibling blocks, but don't allocate for empty scopes.
+#[derive(Default)]
+pub(super) struct Blocks<'a> {
+    levels: Vec<HashMap<&'a str, Role>>,
+    pub active: std::ops::Range<usize>,
+}
+
+impl<'a> Blocks<'a> {
+    pub fn leave(&mut self) {
+        self.active.end -= 1;
+        if let Some(names) = self.levels.get_mut(self.active.end) {
+            names.clear();
+        }
+    }
+
+    fn declare(&mut self, name: &'a str, role: Role, at: usize) -> Result<()> {
+        if self.active.is_empty() {
+            return Ok(());
+        }
+        if self.levels.len() < self.active.end {
+            self.levels.resize_with(self.active.end, HashMap::new);
+        }
+        if role == Role::Var {
+            for names in &mut self.levels[self.active.clone()] {
+                // Only a simple catch parameter permits a var with the same name.
+                if !matches!(
+                    *names.entry(name).or_insert(role),
+                    Role::Var | Role::Binding
+                ) {
+                    return Err(format!("conflicting var {name} at byte {at}"));
+                }
+            }
+        } else if self.levels[self.active.end - 1]
+            .insert(name, role)
+            .is_some()
+        {
+            return Err(format!("duplicate block binding {name} at byte {at}"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Module<'a> {
     // Only var declarations may repeat at module scope.
@@ -79,6 +123,17 @@ fn spelling(token: &str) -> Result<Cow<'_, str>> {
 }
 
 impl<'a> Parser<'a> {
+    pub(super) fn declare(
+        &mut self,
+        name: &'a str,
+        decl: Declaration,
+        role: Role,
+        at: usize,
+    ) -> Result<()> {
+        self.blocks.declare(name, role, at)?;
+        self.module.declare(name, decl, role == Role::Var, at)
+    }
+
     // ModuleExportName can be a keyword or a string. A local import must be a binding
     // identifier even when the external name is a string or a reserved word.
     fn external_name(&mut self) -> Result<&'a str> {

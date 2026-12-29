@@ -530,6 +530,57 @@ async function checkSuspension(cases) {
   checkDiscovery(files.concat(cases.filter(({ family }) => suspensionFamily(family))))
 }
 
+// Test both declaration orders. A switch has one lexical scope, but two
+// explicitly braced cases can shadow each other. A var crosses nested blocks.
+async function checkDeclarations(cases) {
+  const sources = []
+  const add = body => sources.push(`const log = []; ${body}\nexport default log;`)
+  for (const fn of ['function item() {}', 'function* item() {}', 'async function item() {}']) {
+    for (const other of ['function item() {}', 'var item;', '{ var item; }', 'let item;', 'class item {}']) {
+      for (const [first, second] of [[fn, other], [other, fn]]) {
+        add(`{ ${first} ${second} }`)
+        add(`switch (0) { case 0: ${first} break; default: ${second} }`)
+      }
+    }
+  }
+  for (const parameter of ['item', '{ item }', '{ key: item }', '[item]', '{ key: [item] }']) {
+    for (const body of [
+      'let item;', 'const item = 1;', 'class item {}', 'function item() {}',
+      'var item = 3;', '{ var item; }', 'for (var item of []) {}', 'for (var item in {}) {}',
+      '{ let item = 1; log.push(item) }', 'function inner() { var item = 2; return item } log.push(inner());',
+    ]) add(`try { throw Object.assign([1], { key: [2], item: 3 }) } catch (${parameter}) { ${body} log.push(item) }`)
+  }
+  for (const head of ['if (true)', 'if (false) {} else', 'while (false)', 'for (;false;)', 'label:']) {
+    add(`${head} async function run() {}`)
+    add(`${head} async /* gap */ function* run() {}`)
+    add(`${head} { async function run() { return 3 } log.push(await run()) }`)
+    add(`${head} (async () => log.push(4))();`)
+  }
+  add('const async = x => log.push(x); if (true) async(3);')
+  add('const async = 1; if (true) async\nfunction run() { return 2 } log.push(run())')
+  add('switch (1) { case 0: { function item() {} } case 1: { function item() { return 1 } log.push(item()) } }')
+  add('{ log.push(item()); function item() { return 1 } } { function item() { return 2 } log.push(item()) }')
+  add('{ function item() {} { let item = 3; log.push(item) } }')
+  add('{ function item() {} function f() { var item = 4; return item } log.push(f()) }')
+  add('function f() { function item() { return 1 } function item() { return 2 } var item; return item() } log.push(f())')
+  add('function f() { var item = 1; try { throw 2 } catch (item) { var item = 3; log.push(item) } return item } log.push(f())')
+  add('let item = 4; try { throw {} } catch ({ x = item }) { let item = 5; log.push(x, item) }')
+  add('try { throw {} } catch ({ item }) { try {} catch (item) { var item; } }')
+  add('{ let item; try {} catch (item) { var item; } }')
+  add('try {} catch (item) { { function item() {} } }')
+  add('try { throw 1 } catch { let value = 5; log.push(value) }')
+  add('{ function item() {} class C { static { var item = 6; log.push(item) } } }')
+  const files = sources.map((source, i) => ({ path: `declaration-${i}.js`, source }))
+  await checkValues(files)
+  checkDiscovery(files.concat(cases.filter(({ family }) => family.startsWith('scope/'))))
+
+  // Flyrail reads modules even without explicit import or export syntax.
+  const source = `switch (x) { case 1: require('hidden'); break; default: function require() {} }
+    require('visible')`
+  const [result] = run('flyrail', JSON.stringify([{ path: 'switch.js', source }]))
+  assert.deepEqual(result.edges, [{ kind: 'require', path: 'visible' }])
+}
+
 async function checkValues(files) {
   const output = run('flyrail', JSON.stringify(files), 0, 'differential')
   for (const [i, { source }] of files.entries()) {
@@ -564,6 +615,7 @@ await checkStatements(programs.js)
 await checkStrictMode(programs.js)
 await checkPrototypeSetters(programs.js)
 await checkSuspension(programs.js)
+await checkDeclarations(programs.js)
 for (const [name, files] of Object.entries(programs)) comparable[name] = await compare(name, files, true)
 const rows = Object.entries(results).map(([group, { counts }]) => ({ group, ...counts }))
 console.table(rows, ['group', 'total', 'valid', 'rejected', 'invalid', 'acceptedInvalid', 'disputed', 'badReadable', 'badCompact'])
@@ -581,27 +633,16 @@ const timings = {}
 for (const [name, files] of Object.entries(comparable)) timings[name] = measure(files)
 if (destination) await writeFile(destination, JSON.stringify({ environment, results, timings }, null, 2) + '\n', { flag: 'wx' })
 
-// Class syntax has a dedicated acceptance contract as well as the execution comparison.
-for (const [name, family] of Object.entries(results.js.families)) {
-  if (name.startsWith('class/')) assert.equal(family.executed, family.valid, name)
-  if (name.startsWith('invalid/class-')) assert.equal(family.acceptedInvalid, 0, name)
-}
-
-for (const name of [
-  'invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement',
-  'invalid/token-regexp', 'invalid/token-string', 'invalid/token-template', 'invalid/token-number',
-  'invalid/expression', 'invalid/statement', 'invalid/strict', 'invalid/object-literal', 'invalid/suspend',
-]) {
-  assert.equal(results.js.families[name].acceptedInvalid, 0, name)
-}
-for (const [name, family] of Object.entries(results.js.families)) {
-  if (suspensionFamily(name) || /^(destructuring|chain|module|slash|literal|print|control|throws|object)\//.test(name)) {
-    assert.equal(family.executed, family.valid, name)
+// Reject every invalid generated module. Some valid JS families still contain
+// unsupported syntax, so require execution only where the parser covers them.
+const covered = /^(class|destructuring|chain|module|slash|literal|print|control|throws|object|scope)\//
+for (const group of ['js', 'jsx']) {
+  for (const [name, family] of Object.entries(results[group].families)) {
+    assert.equal(family.acceptedInvalid, 0, name)
+    if (group === 'jsx' || suspensionFamily(name) || covered.test(name)) {
+      assert.equal(family.executed, family.valid, name)
+    }
   }
-}
-for (const [name, family] of Object.entries(results.jsx.families)) {
-  assert.equal(family.acceptedInvalid, 0, name)
-  if (family.valid) assert.equal(family.executed, family.valid, name)
 }
 
 // This is a coverage experiment, not yet a parser acceptance gate. But a successful transform

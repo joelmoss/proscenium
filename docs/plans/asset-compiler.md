@@ -1640,3 +1640,64 @@ location maps and binding counts.
 catch bodies, and reject an async function declaration as the unbraced body of
 an `if`. These account for all eight remaining invalid generated JavaScript
 inputs and five TC39 cases.
+
+## Block, switch and catch declarations in Flyrail
+
+The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/modules.rs)
+now checks names in each block and in every block a `var` crosses on the way to
+its function. Declaration order does not matter. All clauses of a `switch` share
+a scope, but separate braces around the clauses allow each to declare the same
+name. An unbraced `if` body cannot be an async function declaration. An async
+call or arrow expression is still legal. See the ECMAScript rules for
+[blocks](https://tc39.es/ecma262/multipage/ecmascript-language-statements-and-declarations.html#sec-block)
+and [switch statements](https://tc39.es/ecma262/multipage/ecmascript-language-statements-and-declarations.html#sec-switch-statement).
+
+`catch (e) { var e = 3 }` is valid. The initializer writes to the catch parameter,
+not the outer variable. The [printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs)
+keeps both names intact. A destructured parameter cannot share a name with a
+`var` in the catch body, so the printer can shorten its name independently.
+Defaults in the parameter cannot see lexical declarations in the body. See
+[try statement early errors](https://tc39.es/ecma262/multipage/ecmascript-language-statements-and-declarations.html#sec-try-statement-static-semantics-early-errors).
+
+### Coverage and cost
+
+Discovery and transformation rejected all 13 targeted inputs. Across 10,376
+inputs, invalid programs accepted fell from 17 to four. The same 25 valid inputs
+were rejected. No previously correct classification changed. The transformer now
+rejects all 1,033 invalid generated JavaScript cases and all 483 invalid JSX cases.
+The [differential runner](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+requires that result for every generated family. Discovery does not run the
+printer's full binding resolution pass.
+
+The 144 additional V8 probes cover both declaration orders, shadowing, nested
+functions, catch defaults and async statements. All 4,024 regular execution
+comparisons, 48 dependency probes, 90 scope probes and 12 Chromium checks passed.
+All 1,425 valid modules from eight Rails checkouts transformed without executing
+them.
+
+The shared switch probe uses an explicit export. Without it, Oxc's automatic
+source type treated a function named `require` in the switch as visible after
+the switch. Flyrail uses module rules with or without an export. A separate
+probe checks that it still finds the dependency after the switch in both cases.
+
+Median change in native time relative to `5c9ad7c277` within 21 paired rounds,
+with binary order randomised in each round. Positive means slower.
+
+| Input | Passes per round | Discovery | Compact |
+| --- | ---: | ---: | ---: |
+| 11 fixture JS files | 64 | +1.0% | +0.7% |
+| 10 fixture JSX files | 64 | +0.5% | +0.3% |
+| 64 Rails JS files | 3 | +1.9% | +3.1% |
+| 64 Rails JSX files | 3 | +0.5% | −2.3% |
+| 276 unchanged scope cases | 16 | +4.0% | +4.4% |
+
+Compact transformation took longer in 19 of 21 rounds on the scope sample. The
+middle half of paired compact changes on both Rails samples included faster and
+slower runs. The fixture and Rails samples kept identical output and dependency
+lists. Nine of the 285 scope examples printed shorter names for destructured
+catch parameters. Compact output across the group fell from 62,785 to 62,699
+bytes. All 285 ran against V8. Only the 276 with unchanged output were timed.
+
+**Next experiment:** investigate the four remaining TC39 disagreements before
+changing the lexer. Three contain `<!--` and one uses U+2B81E in an identifier.
+Compare script and module grammar and the Unicode versions in the two parsers.

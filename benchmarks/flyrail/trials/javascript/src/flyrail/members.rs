@@ -139,7 +139,8 @@ impl<'a> Parser<'a> {
         let binds = self.lex.token == "require";
         if declaration && named {
             let at = self.lex.offset();
-            self.module.declare(self.lex.name()?, decl, false, at)?;
+            let name = self.lex.name()?;
+            self.declare(name, decl, Role::Class, at)?;
             if let Some(plan) = &mut self.lex.plan {
                 plan.role(Role::Class);
             }
@@ -201,7 +202,7 @@ impl<'a> Parser<'a> {
             if self.lex.token == "{" {
                 let previous = self.context;
                 self.context = Context::INITIALIZER;
-                self.scope(true, false, Self::block)?;
+                self.scope(true, false, Self::block_contents)?;
                 self.context = previous;
                 return Ok(());
             }
@@ -384,7 +385,7 @@ impl<'a> Parser<'a> {
         if !identifier(name) || reserved(name) {
             return Err(format!("expected binding identifier at byte {at}"));
         }
-        self.module.declare(name, decl, role == Role::Var, at)?;
+        self.declare(name, decl, role, at)?;
         if let Some(plan) = &mut self.lex.plan {
             plan.role(role);
         }
