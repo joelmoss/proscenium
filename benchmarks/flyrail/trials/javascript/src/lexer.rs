@@ -37,7 +37,10 @@ pub fn identifier_len(s: &str, jsx: bool) -> usize {
     if !identifier(s) {
         return 0;
     }
-    let mut i = s.chars().next().unwrap().len_utf8();
+    identifier_end(s, s.chars().next().unwrap().len_utf8(), jsx)
+}
+
+fn identifier_end(s: &str, mut i: usize, jsx: bool) -> usize {
     while let Some(&b) = s.as_bytes().get(i) {
         if word(b) || (jsx && b == b'-') {
             i += 1;
@@ -287,6 +290,36 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    // A property key is not a binding. Keep the spelling for printing, even when
+    // Unicode escapes split the identifier across several ordinary lexer tokens.
+    pub fn escaped_property(&mut self) -> Result<&'a str> {
+        let source = &self.source[self.offset()..];
+        let mut i = if self.token == "\\" {
+            0
+        } else {
+            self.token.len()
+        };
+        while source[i..].starts_with('\\') {
+            let mut rest = source[i..]
+                .strip_prefix("\\u")
+                .ok_or("expected Unicode escape")?;
+            let code = escaped_code(&mut rest, true)?;
+            let c = char::from_u32(code).ok_or("invalid property name")?;
+            let valid = match c {
+                '$' | '_' => true,
+                _ if i == 0 => unicode_id_start::is_id_start(c),
+                '\u{200c}' | '\u{200d}' => true,
+                _ => unicode_id_start::is_id_continue(c),
+            };
+            if !valid {
+                return Err(self.error("identifier character"));
+            }
+            i = identifier_end(source, source.len() - rest.len(), false);
+        }
+        self.extend(&source[i..]);
+        self.advance()
+    }
+
     pub fn regexp(&mut self) -> Result<()> {
         // The expression parser chose this lexical goal. For `/=`, the `=` belongs
         // to the pattern even though the operator scanner already consumed it.
@@ -425,6 +458,28 @@ fn escape(s: &mut &str) -> Result<Option<u32>, &'static str> {
         other => other,
     };
     Ok(Some(value as u32))
+}
+
+// Compare a string or identifier with a fixed ASCII key without allocating. A lone
+// surrogate is legal in a string key but cannot match any character in the key.
+pub fn matches_key(mut raw: &str, mut key: &str) -> Result<bool> {
+    while raw.len() > key.len() {
+        let Some((prefix, rest)) = raw.split_once('\\') else {
+            return Ok(false);
+        };
+        let Some(tail) = key.strip_prefix(prefix) else {
+            return Ok(false);
+        };
+        key = tail;
+        raw = rest;
+        if let Some(code) = escape(&mut raw)? {
+            let Some(tail) = char::from_u32(code).and_then(|c| key.strip_prefix(c)) else {
+                return Ok(false);
+            };
+            key = tail;
+        }
+    }
+    Ok(raw == key)
 }
 
 // Compare module names by their string values, not the source spelling. Ordinary

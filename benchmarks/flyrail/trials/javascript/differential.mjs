@@ -423,6 +423,60 @@ async function checkStrictMode(cases) {
     family === 'invalid/strict' || family === 'asi/restricted' || family === 'chain/optional')))
 }
 
+// The same keys can form a pattern or an object literal. Observe the object's
+// prototype and own properties separately, including after renaming a shorthand.
+async function checkPrototypeSetters(cases) {
+  const sources = []
+  const input = `const source = { ['__proto__']: 7 }; let a, b;`
+  for (const key of [
+    '__proto__', '"__proto__"', "'__proto__'", String.raw`"__pr\x6fto__"`,
+    String.raw`'__prot\u{6f}__'`, '"__pro\\\r\nto__"', String.raw`__pr\u006fto__`, String.raw`\u{5f}_proto__`,
+  ]) {
+    const pair = `{ __proto__: a, ${key}: b }`
+    sources.push(
+      `${input} export default ${pair};`,
+      `${input} export default [ { nested: ${pair} } ];`,
+      `${input} export default { ${key}: source, ...source, '__proto__': null };`,
+      `${input} (${pair} = source); export default [a, b];`,
+      `${input} for (${pair} of [source]) {} export default [a, b];`,
+      `${input} const f = (${pair}) => [a, b]; export default f(source);`,
+      `${input} const f = async ([${pair}]) => [a, b]; export default await f([source]);`,
+      `const ${pair} = { ['__proto__']: 7 }; export default [a, b];`,
+      `const o = { ${key}: { inherited: 3 } }; export default [o.inherited, Object.keys(o)];`,
+    )
+  }
+  for (const property of [
+    `['__proto__']: 4`, `['__proto__']: 3, ['__proto__']: 4`, `__proto__`, `__proto__() { return 4 }`,
+    `get __proto__() { return 4 }`, `set __proto__(x) {}`, `...{ ['__proto__']: 4 }`,
+    `child: { __proto__: null }`, `__proto___: 4`, String.raw`'__proto__\ud800': 4`,
+    String.raw`__pr\u006fto__() { return 4 }`, String.raw`get\u0078: 4`,
+  ]) {
+    sources.push(`function build(__proto__) {
+      const o = { __proto__: null, ${property} };
+      const v = o.__proto__;
+      return [Object.getPrototypeOf(o) === null, Object.keys(o), typeof v === 'function' ? v() : v];
+    } export default build(4);`)
+  }
+  sources.push(
+    `function build(__proto__) { return { __proto__ } }
+     const o = build({ x: 2 }); export default [Object.hasOwn(o, '__proto__'), o.x, o.__proto__.x];`,
+    `function read({ __proto__ }) { return __proto__ } export default read({ ['__proto__']: 4 });`,
+    `${input} ({x: {__proto__: a, __proto__: b}} = {x: source}); export default [a, b];`,
+    `${input} export default {x: {__proto__: a, __proto__: b} = source};`,
+    `const f = ({x = {__proto__: null, __proto__: null}}) => x;`,
+    `const f = async ({__proto__: a, __proto__: b}) => [a, b]; export default await f({['__proto__']: 4});`,
+    `const x = async({__proto__: null, __proto__: null});`,
+    String.raw`const x = { \u0031: 1 };`, String.raw`const x = { a\u0020: 1 };`,
+    String.raw`class A { constructor() {} c\u006fnstructor() {} }`,
+    String.raw`class A { static prot\u006ftype() {} }`,
+    String.raw`class C { __pr\u006fto__() { return 4 } } export default new C().__proto__();`,
+  )
+  const files = sources.map((source, i) => ({ path: `prototype-${i}.js`, source }))
+  await checkValues(files)
+  checkDiscovery(files.concat(cases.filter(({ family }) =>
+    family === 'invalid/object-literal' || family.startsWith('object/') || family.startsWith('destructuring/'))))
+}
+
 async function checkValues(files) {
   const output = run('flyrail', JSON.stringify(files), 0, 'differential')
   for (const [i, { source }] of files.entries()) {
@@ -455,6 +509,7 @@ await checkNumbers(programs.js)
 await checkExpressions(programs.js)
 await checkStatements(programs.js)
 await checkStrictMode(programs.js)
+await checkPrototypeSetters(programs.js)
 for (const [name, files] of Object.entries(programs)) comparable[name] = await compare(name, files, true)
 const rows = Object.entries(results).map(([group, { counts }]) => ({ group, ...counts }))
 console.table(rows, ['group', 'total', 'valid', 'rejected', 'invalid', 'acceptedInvalid', 'disputed', 'badReadable', 'badCompact'])
@@ -481,12 +536,12 @@ for (const [name, family] of Object.entries(results.js.families)) {
 for (const name of [
   'invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement',
   'invalid/token-regexp', 'invalid/token-string', 'invalid/token-template', 'invalid/token-number',
-  'invalid/expression', 'invalid/statement', 'invalid/strict',
+  'invalid/expression', 'invalid/statement', 'invalid/strict', 'invalid/object-literal',
 ]) {
   assert.equal(results.js.families[name].acceptedInvalid, 0, name)
 }
 for (const [name, family] of Object.entries(results.js.families)) {
-  if (/^(destructuring|chain|module|slash|literal|print|control|throws)\//.test(name)) {
+  if (/^(destructuring|chain|module|slash|literal|print|control|throws|object)\//.test(name)) {
     assert.equal(family.executed, family.valid, name)
   }
 }

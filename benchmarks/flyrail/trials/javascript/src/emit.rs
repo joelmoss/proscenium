@@ -412,8 +412,13 @@ impl<'a> Plan<'a> {
                 Text::Source(s) => {
                     if compact && t.replacement != 0 {
                         if t.flags & SHORTHAND != 0 {
-                            out.push_str(s);
-                            out.push(':');
+                            // A colon after a plain __proto__ would set the prototype.
+                            if *s == "__proto__" {
+                                out.push_str("[\"__proto__\"]:");
+                            } else {
+                                out.push_str(s);
+                                out.push(':');
+                            }
                         }
                         out.push(char::from(t.replacement));
                     } else {

@@ -3,8 +3,7 @@
 use super::targets::{Pattern, Shape};
 use super::{Declaration, Parser, identifier, quoted, reserved};
 use crate::emit::Role;
-use crate::lexer::{Result, cook};
-use std::borrow::Cow;
+use crate::lexer::{Result, matches_key};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -84,6 +83,15 @@ impl<'a> PrivateScope<'a> {
         }
         Ok(())
     }
+}
+
+fn key_is(name: &str, expected: &str) -> Result<bool> {
+    let raw = if quoted(name) {
+        &name[1..name.len() - 1]
+    } else {
+        name
+    };
+    matches_key(raw, expected)
 }
 
 struct Member<'a> {
@@ -184,7 +192,7 @@ impl<'a> Parser<'a> {
 
     fn class_element(&mut self, derived: bool, constructor: &mut bool) -> Result<()> {
         let mut is_static = false;
-        let member = if self.lex.eat("static")? {
+        let member = if !self.lex.rest.starts_with('\\') && self.lex.eat("static")? {
             if self.lex.token == "{" {
                 let previous = self.context;
                 self.context = Context::INITIALIZER;
@@ -210,22 +218,17 @@ impl<'a> Parser<'a> {
             kind,
             private,
         } = member;
-        let key = if quoted(name) {
-            cook(&name[1..name.len() - 1])?
-        } else {
-            Cow::Borrowed(name)
-        };
         if private {
             self.private
                 .last_mut()
                 .unwrap()
                 .declare(name, is_static, kind)?;
-        } else if is_static && key == "prototype" {
+        } else if is_static && key_is(name, "prototype")? {
             return Err("static prototype is forbidden".into());
         }
         if self.lex.token == "(" {
             let mut owner = Owner::Method;
-            if !is_static && key == "constructor" {
+            if !is_static && key_is(name, "constructor")? {
                 if kind != Kind::Plain || *constructor {
                     return Err("invalid or duplicate constructor".into());
                 }
@@ -236,7 +239,7 @@ impl<'a> Parser<'a> {
             }
             return self.callable(owner, kind, false);
         }
-        if kind != Kind::Plain || key == "constructor" {
+        if kind != Kind::Plain || key_is(name, "constructor")? {
             return Err(self.lex.error("method parameters"));
         }
         if self.lex.eat("=")? {
@@ -252,7 +255,7 @@ impl<'a> Parser<'a> {
         let token = self.lex.token;
         identifier(token)
             || quoted(token)
-            || matches!(token, "[" | "#")
+            || matches!(token, "[" | "#" | "\\")
             || token.starts_with(|c: char| c.is_ascii_digit())
             || (token.starts_with('.') && token.len() > 1 && token != "...")
     }
@@ -260,7 +263,7 @@ impl<'a> Parser<'a> {
     // Contextual modifiers are ordinary property names when followed by `(`, `=` or `:`.
     fn member(&mut self, class: bool) -> Result<Member<'a>> {
         let mut kind = Kind::Plain;
-        if matches!(self.lex.token, "get" | "set" | "async") {
+        if matches!(self.lex.token, "get" | "set" | "async") && !self.lex.rest.starts_with('\\') {
             let first = self.lex.advance()?;
             if first == "async" && self.lex.line_break
                 || !(self.key_start() || first == "async" && self.lex.token == "*")
@@ -296,6 +299,14 @@ impl<'a> Parser<'a> {
             }
             self.lex.expect("]")?;
             ""
+        } else if self.lex.token == "\\"
+            || (self.lex.rest.starts_with('\\') && identifier(self.lex.token))
+        {
+            let name = self.lex.escaped_property()?;
+            if !class && !matches!(self.lex.token, ":" | "(") {
+                return Err(self.lex.error("explicit property name"));
+            }
+            name
         } else {
             self.lex.advance()?
         };
@@ -375,14 +386,19 @@ impl<'a> Parser<'a> {
         Ok(name == "require")
     }
 
-    pub(super) fn object_member(&mut self) -> Result<Pattern> {
+    pub(super) fn object_member(&mut self, seen_proto: &mut bool) -> Result<Pattern> {
         let Member { name, kind, .. } = self.member(false)?;
         if kind != Kind::Plain || self.lex.token == "(" {
             self.callable(Owner::Method, kind, false)?;
             return Ok(Pattern::INVALID);
         }
         if self.lex.eat(":")? {
-            return Ok(self.cover(1, true)?.item());
+            let mut item = self.cover(1, true)?.item();
+            if key_is(name, "__proto__")? {
+                item.pattern_only |= *seen_proto;
+                *seen_proto = true;
+            }
+            return Ok(item);
         }
         if !identifier(name) || (reserved(name) && !matches!(name, "arguments" | "eval")) {
             return Err(self.lex.error("property value"));
@@ -392,7 +408,7 @@ impl<'a> Parser<'a> {
         }
         let mut item = Shape::Name(name).item();
         if self.lex.eat("=")? {
-            item.shorthand_default = true;
+            item.pattern_only = true;
             let mark = self.lex.mark();
             self.expression(1)?;
             if let Some(plan) = &mut self.lex.plan {

@@ -15,15 +15,15 @@ enum Target {
 pub(super) struct Pattern {
     target: Target,
     pub binds_require: bool,
-    // `{x = 1}` must eventually be consumed as a pattern, never as an object literal.
-    pub shorthand_default: bool,
+    // Shorthand defaults and repeated __proto__ keys require a pattern, not a value.
+    pub pattern_only: bool,
 }
 
 impl Pattern {
     const EMPTY: Self = Self {
         target: Target::Binding,
         binds_require: false,
-        shorthand_default: false,
+        pattern_only: false,
     };
     pub const INVALID: Self = Self {
         target: Target::Invalid,
@@ -33,7 +33,7 @@ impl Pattern {
     fn include(&mut self, item: Self) {
         self.target = self.target.max(item.target);
         self.binds_require |= item.binds_require;
-        self.shorthand_default |= item.shorthand_default;
+        self.pattern_only |= item.pattern_only;
     }
 
     pub fn binding(self) -> bool {
@@ -75,7 +75,7 @@ impl Shape<'_> {
     }
 
     pub fn value(self) -> bool {
-        !matches!(self, Destructure(p) if p.shorthand_default)
+        !matches!(self, Destructure(p) if p.pattern_only)
     }
 
     pub fn item(self) -> Pattern {
@@ -94,10 +94,10 @@ impl Shape<'_> {
     }
 
     pub fn with_default(self) -> Self {
-        // The assignment has consumed any nested shorthand defaults, so it can stand
-        // alone as an expression, or be the default for an enclosing pattern.
+        // Assignment resolves any pattern-only syntax on the left. The result can
+        // stand alone as an expression or default an enclosing pattern.
         Default(Pattern {
-            shorthand_default: false,
+            pattern_only: false,
             ..self.item()
         })
     }
@@ -124,6 +124,7 @@ impl<'a> Parser<'a> {
         let object = self.lex.advance()? == "{";
         let close = if object { "}" } else { "]" };
         let mut pattern = Pattern::EMPTY;
+        let mut seen_proto = false;
         while !self.lex.eat(close)? {
             if !object && self.lex.eat(",")? {
                 continue;
@@ -132,7 +133,7 @@ impl<'a> Parser<'a> {
                 let shape = self.cover(1, true)?;
                 shape.rest(object, self.lex.token == close)
             } else if object {
-                self.object_member()?
+                self.object_member(&mut seen_proto)?
             } else {
                 self.cover(1, true)?.item()
             };
@@ -197,7 +198,7 @@ impl<'a> Parser<'a> {
                 binds: params.binds_require,
             });
         }
-        if params.shorthand_default || (!asynchronous && (!grouping || count == 0)) {
+        if params.pattern_only || (!asynchronous && (!grouping || count == 0)) {
             return Err(self.lex.error("parenthesized expression"));
         }
         Ok(if count == 1 && !asynchronous {

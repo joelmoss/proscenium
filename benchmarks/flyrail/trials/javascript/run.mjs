@@ -103,6 +103,9 @@ const probes = [
   ['arrow binding', `const run = ({ require }) => require('hidden'); require('shown')`, ['require:shown']],
   ['default parameter', `const f = (load = require('local'), require) => load()`, []],
   ['parenthesized import', `import(('nested'))`, ['dynamic:nested']],
+  ['prototype keys', `const o = { __proto__: require('base'), ['__proto__']: import('own') };
+    let a, b; ({ __proto__: a, "__proto__": b } = require('source'))`,
+    ['require:base', 'dynamic:own', 'require:source']],
   ['grouped require', `function load() { return ((require))('nested') }
     function hidden(require) { return (require)('local') }
     delete (require('object')).key`, ['require:nested', 'require:object']],

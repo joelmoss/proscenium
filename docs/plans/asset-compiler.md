@@ -1533,3 +1533,55 @@ location maps and binding counts.
 **Next experiment:** check duplicate `__proto__` setters in object literals.
 Two generated cases and 13 TC39 cases still pass. Distinguish a second setter
 from a computed key, a method, a shorthand property or a destructuring pattern.
+
+## Prototype setters in Flyrail object literals
+
+A second `__proto__: value` in the same object literal is a syntax error, even
+when one key is quoted or contains an escape. The same pair of keys is legal in
+a destructuring pattern. The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/targets.rs)
+waits until it knows whether the braces form a pattern or a value. Each nested
+object has its own check. Computed keys, methods, accessors and shorthand
+properties do not count as setters. See the ECMAScript [object initializer rules](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-object-initializer).
+
+The [compact printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs) also
+needed a fix. When it shortened a local named `__proto__` to `a`, it expanded the
+shorthand `{ __proto__ }` to `{ __proto__: a }`. That sets the prototype instead
+of creating an own property. If the object already had a setter, the printed
+program was invalid. The printer now emits `{ ["__proto__"]: a }` for that rename.
+
+### Coverage and cost
+
+Both discovery and transformation rejected all 39 invalid generated object cases
+and the 13 targeted TC39 cases. Across 10,376 inputs, invalid programs accepted
+fell from 49 to 34. Two generated cases and 13 TC39 cases changed. The same 25
+valid inputs were rejected. No previously correct classification changed.
+
+The [differential runner](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+compares 96 extra examples with V8, including eight spellings of the setter key.
+The checks distinguish inherited values from own properties and exercise repeated
+keys in declarations, assignments, loops and arrow parameters. The new escape
+handling covers explicit property names, not escaped variable bindings.
+
+All 4,024 regular execution comparisons, 45 dependency probes, 90 scope probes and
+12 Chromium checks passed. All 1,425 valid modules across eight Rails checkouts
+transformed without executing them.
+
+Median change in native time relative to `bee7d3ea7b` within 21 paired rounds,
+with binary order randomised in each round. Positive means slower.
+
+| Input | Passes per round | Discovery | Compact |
+| --- | ---: | ---: | ---: |
+| 11 fixture JS files | 64 | −0.3% | +1.1% |
+| 10 fixture JSX files | 64 | −1.3% | +1.7% |
+| 64 Rails JS files | 3 | +1.7% | +1.7% |
+| 64 Rails JSX files | 3 | +1.5% | +2.9% |
+| 153 object and destructuring cases | 16 | +1.8% | +1.2% |
+
+Compact median times rose on all five samples, but the middle half of the paired
+changes included both faster and slower runs on each. The five timing samples
+kept identical dependency lists, output bytes, location maps and binding counts.
+The local shorthand example that changed output is outside the timing samples.
+
+**Next experiment:** check `yield` and `await` in arrow parameters, `yield` as a
+label or a binary operand, and a line break before the `*` in `yield*`. These
+account for four generated cases and 13 TC39 cases.
