@@ -24,8 +24,9 @@ module Flyrail
     module Page
       def index
         delivery = request.env.fetch('flyrail.delivery')
-        @step = Integer(params.fetch(:step))
-        @classes = delivery.fixture.advance(@step).transform_values do |path|
+        step = Integer(params.fetch(:step))
+        @script = "/app/identity/index.jsx?step=#{step}"
+        @classes = delivery.fixture.advance(step).transform_values do |path|
           helpers.css_module(:card, path:)
         end
         registered = []
@@ -38,12 +39,12 @@ module Flyrail
     ROOTS = %w[/app/identity/First.module.css /app/identity/Second.module.css].freeze
     attr_reader :fixture
 
-    def initialize(app, library, combined, font)
+    def initialize(app, library, combined, font, &)
       super(app, library, [], combined)
       @fixture = IdentityFixture.new(Engine.root, font)
       @library = library
       @gems = Proscenium::BundledGems.paths.merge('catalog' => Engine.root.to_s)
-      @graph = graph
+      @graph = graph(&)
       @versions = Versions.new(library)
       ROOTS.each { |path| @sheets[path] = nil }
     end
@@ -70,7 +71,7 @@ module Flyrail
 
     private
 
-    def graph = Graph.new(Rails.root, @library, gems: @gems)
+    def graph(&) = Graph.new(Rails.root, @library, gems: @gems, &)
 
     def css(members, env)
       version = env.fetch('QUERY_STRING').delete_prefix('v=')

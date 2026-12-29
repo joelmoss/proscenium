@@ -16,11 +16,12 @@ module Flyrail
     end
 
     def advance(step)
-      destination = [3, 4].include?(step) ? @engine : @app
+      destination = [3, 4, 6, 7, 8].include?(step) ? @engine : @app
       unless @right.parent == destination
         @right.rename(destination.join('right'))
         @right = destination.join('right')
       end
+      edit_assets(step) if step >= 6
       color = step == 4 ? 'green' : 'blue'
       write(@right.join('Card.module.css'), card('right', color))
       write(@app.join('Shared.module.css'), ":root { --radius: #{step == 4 ? 11 : 7}px; }\n")
@@ -55,6 +56,37 @@ module Flyrail
     end
 
     private
+
+    # The right image changes in the engine, then the left font changes in the app. Step 8
+    # restores both. Leave the CSS, JSX, module paths and declarations untouched throughout.
+    def edit_assets(step)
+      image = @right.join('images/mark.svg')
+      font = @app.join('left/fonts/glyph.ttf')
+      case step
+      when 6
+        @image = image.binread
+        image.binwrite(@image.sub('blue', 'orange'))
+      when 7
+        @font = font.binread
+        font.binwrite(revised_font)
+      when 8
+        image.binwrite(@image)
+        font.binwrite(@font)
+      end
+    end
+
+    # Increment the TrueType head.fontRevision by one fixed point unit. The head table checksum
+    # increases by one too, so subtract two from checkSumAdjustment to keep the file sum intact.
+    def revised_font
+      records = @font.unpack1('@4n')
+      head = (12...(12 + (records * 16))).step(16).find { @font.byteslice(it, 4) == 'head' }
+      offset = @font.unpack1('N', offset: head + 8)
+      bytes = @font.dup
+      { offset + 4 => 1, head + 4 => 1, offset + 8 => -2 }.each do |position, delta|
+        bytes[position, 4] = [bytes.unpack1('N', offset: position) + delta].pack('N')
+      end
+      bytes
+    end
 
     def write(path, source)
       path.write(source) unless path.file? && path.read == source

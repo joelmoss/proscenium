@@ -133,17 +133,22 @@ module Flyrail
     # Adapt only the temporary JS sources on demand. Otherwise Proscenium also injects the CSS
     # into a style element, hiding a missing link and charging for a second compiler.
     def javascript(entry)
-      code = Dir.mktmpdir('entry', Rails.root) do |dir|
-        FileUtils.cp(File.join(__dir__, 'loader.js'), dir)
-        folder = File.dirname(entry)
-        Rails.root.join(folder.delete_prefix('/')).glob('*.{js,jsx}').each do |file|
-          source = adapt(file.read, folder)
-          File.write(File.join(dir, file.basename), source)
-        end
-        path = File.join(File.basename(dir), File.basename(entry))
-        Proscenium::Builder.build_to_string(path, Bundle: true, CodeSplitting: false)[:response]
+      [200, { 'content-type' => 'text/javascript' }, [compile_script(entry)]]
+    end
+
+    def compile_script(entry)
+      Dir.mktmpdir('entry', Rails.root) { |dir| bundle_script(entry, dir) }
+    end
+
+    def bundle_script(entry, dir)
+      FileUtils.cp(File.join(__dir__, 'loader.js'), dir)
+      folder = File.dirname(entry)
+      Rails.root.join(folder.delete_prefix('/')).glob('*.{js,jsx}').each do |file|
+        source = adapt(file.read, folder)
+        File.write(File.join(dir, file.basename), source)
       end
-      [200, { 'content-type' => 'text/javascript' }, [code]]
+      path = File.join(File.basename(dir), File.basename(entry))
+      Proscenium::Builder.build_to_string(path, Bundle: true, CodeSplitting: false)[:response]
     end
 
     def adapt(source, folder)

@@ -997,3 +997,103 @@ outputs. The worker supplies the engine mapping, serves the original asset files
 no production fingerprint manifest. The next comparison should publish fingerprinted images
 and fonts, then serve the same page from a fresh worker with no source tree. Change only an
 image or a font and check that the right URLs change all the way back to the HTML.
+
+## Publishing the same page without asset sources
+
+Can a production worker serve the page without a compiler and still match the page built on
+demand? The comparison uses the same two cards, Rails view, React components, engine and
+six states as the identity trial. It adds three steps while the right card lives in
+the engine. Change only its SVG. Then change only the left card's font in the app. Finally,
+restore both files.
+
+```sh
+bundle exec ruby bench.rb flyrail --parity --samples 3 --json tmp/flyrail-parity.json
+```
+
+The [fixture](../../benchmarks/flyrail/trials/identity_fixture.rb) changes the fill color in
+the SVG. It changes the revision in the TrueType header and updates the checksums. The font
+keeps the same glyphs and file size. Neither edit changes CSS or JSX.
+
+### What runs where
+
+Development still serves assets on demand. No precompile, watcher or separate asset server
+runs alongside Rails. The [linker](../../benchmarks/flyrail/trials/graph.rb) resolves each
+relative URL where the declaration was written. The browser can revalidate the image or
+font without a change to the development stylesheet.
+
+The [publisher](../../benchmarks/flyrail/trials/publication.rb) runs in a temporary Rails
+app in production mode. It uses the same linker, Rust CSS compiler and React import adapter.
+When the linker resolves a local asset, the publisher writes the file under a name containing
+the SHA256 digest of its bytes. The original file remains a dependency of the stylesheet.
+The CSS contains the published path with the original query string and fragment. The
+publisher hashes the final CSS and JavaScript bytes and records their URLs and the Rails
+class names in a manifest. The graph and compiled fragments stay in memory between edits.
+
+The build process exits and Ruby removes its temporary app. The
+[driver](../../benchmarks/flyrail/trials/parity.mjs) checks that directory is gone before
+starting a [fresh Rails worker](../../benchmarks/flyrail/trials/published.rb). The worker
+renders the same ERB view from the manifest. It serves only fingerprinted files from
+`public/assets`, without the app's asset sources, engine, `node_modules`, Proscenium builder
+or Flyrail compiler. HTML requires revalidation. Fingerprinted responses are immutable for
+one year.
+
+### What the browser comparison proves
+
+The driver derives the expected image and font URLs from the bytes served in development.
+It does not read the build manifest. It compares production CSS with the development bytes
+after substituting only those paths. It also checks each published file's digest against its
+response body. The [Chromium checks](../../benchmarks/flyrail/trials/identity.mjs) compare
+the Rails and React classes, computed styles, rule order, loaded fonts and decoded images.
+They run once with two stylesheet links and once with one combined link.
+
+The worker keeps all the releases in the same directory. A query parameter selects a manifest
+entry so the origin and browser cache stay the same across changes. The trial does not test
+a rolling deploy, a CDN or removal of old files. Proscenium still builds JavaScript with
+esbuild. The CSS compiler does not run a separate production minifier.
+
+### Why the JavaScript entry path matters
+
+The first comparison passed. On a later run the card moved back to its original directory,
+but the JavaScript fingerprint did not return to its original value. The adapted JSX matched
+the original input. The output differed in the names of minified variables.
+
+The [JS adapter](../../benchmarks/flyrail/trials/delivery.rb) stages each development request
+in a temporary directory. With the same JSX and 60 random directory names, the production
+builder produced three different JavaScript fingerprints. Reusing the three names reproduced
+the three fingerprints. Using one fixed path for 60 builds produced one fingerprint.
+
+The publisher now uses `flyrail-entry` relative to the builder's private Rails root.
+Development requests still have their own temporary directories. A release check compares
+the script URLs for every state with the same module paths, including after a move back.
+
+### Publication results
+
+All 108 Chromium navigations passed on Chromium 161.0.8219.4 and Rails 8.1.4.1. Each of
+three runs covered nine states in development and production, with both delivery modes.
+The three builds used different temporary directories and produced the same URLs. The CSS
+matched byte for byte after substituting the asset paths. The classes and cascade matched.
+
+Each asset edit changed exactly two production URLs. The new image or font URL appeared in
+the stylesheet. The new stylesheet URL appeared in the HTML. With separate sheets, the
+other link stayed unchanged. Chromium transferred only the changed asset and its stylesheet
+in both modes. Restoring the inputs restored the original URLs.
+
+The following figures are the sum of Chromium's `PerformanceResourceTiming.transferSize`
+values in bytes, excluding HTML and the driver's independent checks. All three runs gave the
+same values. The browser started with an empty cache and kept it through the sequence.
+
+| Page state | Two stylesheets | One stylesheet |
+| --- | ---: | ---: |
+| Initial visit | 306,495 | 306,196 |
+| Reverse the import order | 0 | 1,254 |
+| Change the engine image | 1,225 | 1,699 |
+| Change the app font | 81,413 | 81,912 |
+| Restore both assets | 0 | 0 |
+
+Combining the two sheets saved one initial request. Reversing the order then required a
+new combined file. With separate sheets, Rails could reverse the links and reuse both cached
+responses. Grouping changes what the browser can reuse even when it leaves the page unchanged.
+
+For this fixture, keep one CSS compiler and make publication a choice of when to run it and
+how to name the outputs. The next check is whether an older page can still load its assets
+during a rolling deploy when another worker is already serving the new release.

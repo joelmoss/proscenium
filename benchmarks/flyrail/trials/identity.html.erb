@@ -7,7 +7,7 @@
     <% @links.each do |link| %>
       <%= stylesheet_link_tag link, extname: false, preload_links_header: false %>
     <% end %>
-    <script type="module" src="/app/identity/index.jsx?step=<%= @step %>"></script>
+    <script type="module" src="<%= @script %>"></script>
   </head>
   <body>
     <main>

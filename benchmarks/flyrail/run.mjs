@@ -21,6 +21,7 @@ const { values } = parseArgs({ options: {
   incremental: { type: 'boolean' },
   graph: { type: 'boolean' },
   identity: { type: 'boolean' },
+  parity: { type: 'boolean' },
   modules: { type: 'string' },
   latency: { type: 'string' },
   mbps: { type: 'string' },
@@ -29,8 +30,8 @@ const { values } = parseArgs({ options: {
 const compareVersions = values.versioned || values.incremental || values.graph
 const scale = values.adaptive || values['page-local'] || compareVersions
 const experiments = [values.trials, values.aggregate, values.adaptive, values['page-local'],
-  values.versioned, values.incremental, values.graph, values.identity].filter(Boolean)
-assert.ok(experiments.length <= 1 && (!(scale || values.aggregate || values.identity) || !values.idle),
+  values.versioned, values.incremental, values.graph, values.identity, values.parity].filter(Boolean)
+assert.ok(experiments.length <= 1 && (!(scale || values.aggregate || values.identity || values.parity) || !values.idle),
   'Run each experiment separately')
 assert.ok(scale || !(values.modules || values.latency || values.mbps), 'Network and module options require a scale experiment')
 const samples = Number(values.samples)
@@ -50,14 +51,15 @@ const environment = {
 // Use a separate pipe for startup details so that server logs cannot corrupt the results.
 async function withWorker(mode, measure, ...args) {
   const worker = spawn(process.env.RUBY, [join(import.meta.dirname, 'worker.rb'), mode, ...args], {
-    env: { ...process.env, RAILS_ENV: mode === 'production' ? 'production' : 'development' },
+    env: { ...process.env, RAILS_ENV: ['production', 'publish', 'published'].includes(mode) ? 'production' : 'development' },
     stdio: ['pipe', 'inherit', 'inherit', 'pipe'],
   })
   const exited = once(worker, 'exit')
   try {
     const json = await text(worker.stdio[3])
     assert.ok(json, 'Rails failed to start')
-    const { port, root, build, ruby, rails, puma, native, graph } = JSON.parse(json)
+    const { port, root, build, ruby, rails, puma, native, graph, source } = JSON.parse(json)
+    if (mode === 'publish') return source
     if (mode === 'graph') return graph
     if (mode === 'native') return native
     Object.assign(environment, { ruby, rails, puma })
@@ -184,9 +186,9 @@ try {
     const { aggregate } = await import('./trials/aggregate.mjs')
     environment.aggregate = await aggregate(browser, samples, withWorker, navigate, record)
   }
-  if (values.identity) {
+  if (values.identity || values.parity) {
     const { identity } = await import('./trials/identity.mjs')
-    environment.identity = await identity(browser, samples, withWorker, record)
+    environment.identity = await identity(browser, samples, withWorker, record, values.parity)
   }
   if (scale) {
     const { adaptive } = await import('./trials/adaptive.mjs')

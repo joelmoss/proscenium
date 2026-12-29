@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { buildRust } from './run.mjs'
+import { download, publishedSides, reference, serveRelease, verifyRelease } from './parity.mjs'
 
 const app = '/app/identity'
 const gem = '/@rubygems/catalog/app/identity'
@@ -21,6 +22,10 @@ const steps = [
   { name: 'moved back', order: ['left', 'right'], right: app, color: blue, radius: '7px' },
 ]
 
+const edits = ['engine image only', 'app font only', 'restored assets']
+  .map(name => ({ ...steps[3], name }))
+const scenarios = [...steps, ...edits]
+
 function expectations(origin, step) {
   const side = (name, base, color) => ({
     name, color, family: `Flyrail${name === 'left' ? 'Left' : 'Right'}`,
@@ -35,7 +40,7 @@ function expectations(origin, step) {
 async function inspect(sides) {
   await document.fonts.ready
   const resources = performance.getEntriesByType('resource')
-  const assets = resources.filter(entry => /\/(?:mark\.svg|glyph\.ttf)(?:\?|$)/.test(entry.name))
+  const assets = resources.filter(entry => /\.(?:svg|ttf)(?:\?|$)/.test(entry.name))
   const [navigation] = performance.getEntriesByType('navigation')
   const metrics = {
     ms: Math.max(navigation.loadEventEnd, ...assets.map(entry => entry.responseEnd)),
@@ -55,6 +60,9 @@ async function inspect(sides) {
   }
   const result = {
     metrics,
+    script: document.querySelector('script[type=module]').src,
+    resources: resources.map(entry => entry.name.split('#')[0]),
+    transferred: resources.filter(entry => entry.transferSize > 0).map(entry => entry.name),
     assets: assets.map(entry => ({ url: entry.name.split('#')[0], status: entry.responseStatus })),
     links: Array.from(document.querySelectorAll('link[rel="stylesheet"]'), link => link.href),
     sheets: sheets.map(sheet => sheet.href),
@@ -111,18 +119,19 @@ function check(result, step, sides, mode) {
   return urls
 }
 
-async function download(links) {
+async function styles(links, published) {
   const bodies = []
   for (const url of links) {
-    const response = await fetch(url)
-    assert.equal(response.status, 200, url)
     if (bodies.length) bodies.push(Buffer.from('\n'))
-    bodies.push(Buffer.from(await response.arrayBuffer()))
+    bodies.push(await download(url, published))
   }
   return Buffer.concat(bodies)
 }
 
-async function sequence(browser, origin, mode, expected, record) {
+async function sequence(browser, origin, mode, trial, published = false) {
+  const { ids, expected, controls, record } = trial
+  const releases = {}
+  let previous
   // One page for every step keeps Chromium's HTTP cache warm, so a stale URL would be noticed.
   const page = await browser.newPage()
   page.setDefaultTimeout(8000)
@@ -141,12 +150,15 @@ async function sequence(browser, origin, mode, expected, record) {
   })
   const classes = []
   try {
-    for (const [i, step] of steps.entries()) {
+    for (const i of ids) {
+      const step = scenarios[i]
       try {
         stylesheets = []
-        const sides = expectations(origin, step)
-        const response = await page.goto(`${origin}/identity?step=${i}`)
+        const local = expectations(origin, step)
+        const sides = published ? publishedSides(origin, local, controls[i]) : local
+        const response = await page.goto(`${origin}/identity?step=${i}&mode=${mode}`)
         assert.equal(response.status(), 200)
+        if (published) assert.match(response.headers()['cache-control'], /no-cache/)
         await page.locator('button#right').waitFor()
         const result = await page.evaluate(inspect, sides)
         const urls = check(result, step, sides, mode)
@@ -154,11 +166,21 @@ async function sequence(browser, origin, mode, expected, record) {
         for (const url of urls) assert.ok(fetched.has(url), `No response observed for ${url}`)
         classes.push(result.sides.map(({ react }) => react.className))
 
-        const css = await download(result.links)
-        expected[i] ??= css
-        assert.ok(css.equals(expected[i]), 'Different CSS bytes between modes or workers')
+        const css = await styles(result.links, published)
+        if (published) {
+          previous = releases[i] = await verifyRelease(result, css, controls[i], previous, i, mode)
+        } else {
+          expected[i] ??= css
+          assert.ok(css.equals(expected[i]), 'Different CSS bytes between modes or workers')
+          if (controls) {
+            const control = await reference(sides, result, css)
+            controls[i] ??= control
+            assert.deepEqual(control, controls[i])
+          }
+        }
         assert.deepEqual(errors, [])
-        record(`identity ${mode} ${step.name}`, result.metrics)
+        const label = published ? 'published' : 'identity'
+        record(`${label} ${mode} ${step.name}`, result.metrics)
       } catch (error) {
         const state = await page.evaluate(() => ({
           html: document.body.innerHTML,
@@ -175,12 +197,21 @@ async function sequence(browser, origin, mode, expected, record) {
   const [[left, right]] = classes
   const moved = classes[3][1]
   assert.equal(new Set([left, right, moved]).size, 3, 'Each module and location needs its own class')
-  assert.deepEqual(classes, steps.map(step => [left, step.right === gem ? moved : right]),
+  assert.deepEqual(classes, ids.map(id => [left, scenarios[id].right === gem ? moved : right]),
     'A class may only change when its module moves')
   assert.ok(expected[5].equals(expected[0]), 'Moving back must restore the original CSS')
+  if (published) {
+    for (const id of ids) {
+      const base = scenarios[id].right === gem ? 3 : 0
+      assert.equal(releases[id].script, releases[base].script, 'CSS and asset edits must not change JS')
+    }
+    assert.deepEqual(releases[8], releases[3], 'Restored assets must restore all URLs')
+    assert.deepEqual(releases[5], releases[0], 'Moving back must restore all URLs')
+    return releases
+  }
 }
 
-export async function identity(browser, samples, withWorker, record) {
+export async function identity(browser, samples, withWorker, record, parity = false) {
   const dir = await mkdtemp(join(tmpdir(), 'flyrail-'))
   try {
     const library = buildRust(dir)
@@ -192,15 +223,26 @@ export async function identity(browser, samples, withWorker, record) {
     const { value: font } = await fonts.next()
     assert.ok(font, 'Playwright has no bundled Codicon font')
     const modes = ['separate', 'combined']
-    const expected = []
+    const ids = parity ? [0, 1, 2, 3, 6, 7, 8, 4, 5] : [...steps.keys()]
+    const trial = { ids, expected: [], controls: parity ? [] : null, record }
+    const releases = {}
     for (let i = 0; i < samples; i++) {
       console.log(`Module identity ${i + 1}/${samples}`)
-      for (const mode of i % 2 ? modes.toReversed() : modes) {
-        await withWorker('identity', ({ origin }) => sequence(browser, origin, mode, expected, record),
+      const order = i % 2 ? modes.toReversed() : modes
+      for (const mode of order) {
+        await withWorker('identity', ({ origin }) => sequence(browser, origin, mode, trial),
           library, mode, join(core, font))
       }
+      if (!parity) continue
+      await serveRelease(withWorker, join(dir, `release-${i}`), library, join(core, font), ids, async origin => {
+        for (const mode of order) {
+          const files = await sequence(browser, origin, mode, trial, true)
+          releases[mode] ??= files
+          assert.deepEqual(files, releases[mode], 'Rebuilding in another checkout changed production URLs')
+        }
+      })
     }
-    return { compiler: 'rust', modes, steps: steps.map(step => step.name) }
+    return { compiler: 'rust', modes, steps: ids.map(id => scenarios[id].name), ...(parity && { releases }) }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

@@ -11,8 +11,9 @@ module Flyrail
     class Error < StandardError; end
     Document = Data.define(:bytes, :records, :definitions)
 
-    def initialize(root, library, gems: Proscenium::BundledGems.paths)
+    def initialize(root, library, gems: Proscenium::BundledGems.paths, &publish)
       super(root, nil)
+      @publish = publish
       @scanner = Scanner.new(library)
       @documents = {}
       @gems = gems
@@ -48,7 +49,9 @@ module Flyrail
     end
 
     def discover(path, seen)
-      linker = Linker.new { |target| document(target, seen) }
+      linker = Linker.new(@publish) do |target, asset|
+        asset ? read(target, seen) : document(target, seen)
+      end
       source = linker.source(path)
       Entry.new(Versions.input(path, source, linker.definitions), linker.dependencies)
     end
@@ -59,7 +62,8 @@ module Flyrail
     class Linker
       attr_reader :dependencies, :definitions
 
-      def initialize(&load)
+      def initialize(publish, &load)
+        @publish = publish
         @load = load
         @dependencies = {}
         @definitions = String.new(encoding: Encoding::BINARY)
@@ -150,6 +154,11 @@ module Flyrail
         return owner + url if relative.empty?
 
         resolved = File.absolute_path(relative, File.dirname(owner))
+        if @publish
+          # Keep the original file in the dependency set, even though CSS contains its digest.
+          bytes = @dependencies[resolved] ||= @load.call(resolved, true)
+          resolved = @publish.call(resolved, bytes)
+        end
         resolved.gsub(/[\s"'()]/) { |char| format('%%%02X', char.ord) } + separator + rest
       end
 
