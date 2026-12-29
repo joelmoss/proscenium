@@ -95,6 +95,11 @@ module Flyrail
     when 'trial'
       require_relative 'trials/sheets'
       app = Sheets.new(app, ARGV.fetch(1), PagesController::SESSIONS)
+    when 'scale'
+      require_relative 'trials/scale'
+      PagesController.prepend(Scale::Page)
+      Proscenium::Utils.singleton_class.prepend(Delivery::Scope)
+      app = Scale.new(app, ARGV.fetch(1), ARGV.fetch(2), Integer(ARGV.fetch(3)))
     when 'separate', 'combined'
       require_relative 'trials/delivery'
       PagesController.prepend(Delivery::Page)

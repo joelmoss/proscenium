@@ -456,3 +456,78 @@ Use the setup above with Rust and the existing Proscenium library. Blood is not 
 ```sh
 bundle exec ruby bench.rb flyrail --aggregate --samples 6 --json tmp/flyrail-aggregate.json
 ```
+
+## Adaptive stylesheet groups
+
+The [scale trial](../../benchmarks/flyrail/trials/scale.rb) compares three ways to serve the same
+CSS. One gives each module a link. One combines the page into a single sheet. The third finds
+groups from the order of the modules on each page, their source sizes and their mixin dependencies.
+Nobody chooses the members of a bundle.
+
+The [grouping rule](../../benchmarks/flyrail/trials/grouping.rb) keeps two neighbours together
+only if they always appear next to each other in that order. If two pages share a header and
+footer but differ in the middle, each shared section can keep its own URL. Within a section, start
+a new group before the next module would take it above 32 KiB of source. Prefer a break at a
+change of mixin file once a group reaches 16 KiB. Never split one module or move rules. These
+thresholds are candidates for measurement, not defaults for an application.
+
+The synthetic pages use the workshop control and React card styles in a Rails list. About one
+module in sixteen has five extra variants. Both pages share the first 40% and last 20% of their
+modules. A separate mixin file affects the first 20%. The fixture supplies both entry lists and
+their dependency paths. The trial does not discover other pages from live Rails traffic. It reads
+sizes while planning a response and compiles CSS only on request.
+
+The [browser driver](../../benchmarks/flyrail/trials/adaptive.mjs) keeps one Chromium cache for
+six navigations per worker. It opens A, opens B, returns to A, edits a small shared control on A,
+edits the shared mixin on A and revisits B. Each visit checks the order of every module in the
+browser, its computed styles and the winning global rule. The driver checks the actual HTTP
+statuses and counts compilations separately from response bodies. A 304 saves bytes but still
+costs a round trip. All three modes use the same Rust compiler and ETag validation.
+
+```sh
+bundle exec ruby bench.rb flyrail --adaptive --samples 3 --modules 100,250,500 \
+  --latency 20 --mbps 10 --json tmp/flyrail-adaptive.json
+```
+
+The latency is Chromium's simulated minimum delay in milliseconds. The bandwidth is the download
+limit in megabits per second. Set both to zero to use unthrottled loopback. The driver rotates the
+order of the three modes and starts each with a fresh Rails worker and browser context. Times run
+from navigation start through the load event, including HTML. The earlier roster trial used the
+application's `ready` mark, so its times are not directly comparable.
+
+### Results with 60% overlap
+
+Adaptive groups took less time over the six visits at all three sizes. Each time below is the
+median of three complete sequences on the same Mac as the earlier trials, with 20 ms simulated
+latency and a 10 Mbps download limit. The browser made one request per group on each visit.
+
+| Modules per page | Separate, ms | One sheet, ms | Adaptive, ms | Adaptive groups per page |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 2,920 | 752 | 521 | 4 |
+| 250 | 6,895 | 1,306 | 789 | 8 |
+| 500 | 11,827 | 2,328 | 1,203 | 14 |
+
+At 500 modules the first load took the same time with one sheet and 14 groups. On the next page,
+Chromium reused nine of the groups and downloaded five. On an unchanged return, one sheet won
+because it needed only one validation. All three modes recompiled the same modules on each visit.
+
+| Visit at 500 modules | Compiled | One sheet, ms | Adaptive, ms | One sheet, CSS bytes | Adaptive, CSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First load of A | 500 | 498.1 | 498.1 | 472,943 | 472,930 |
+| Open B | 200 | 442.7 | 244.5 | 472,941 | 186,391 |
+| Return to A | 0 | 58.8 | 100.9 | 0 | 0 |
+| Edit one module on A | 1 | 436.3 | 107.6 | 472,943 | 39,214 |
+| Edit a shared mixin on A | 100 | 435.9 | 150.0 | 472,943 | 96,234 |
+| Revisit B | 0 | 460.9 | 101.4 | 472,941 | 0 |
+
+The per visit times are medians, so they need not sum to the median total. Bytes count CSS bodies
+without headers or compression. Over the sequence separate links used 755,307 bytes, adaptive groups
+794,769 and one sheet per page 2,364,711. The changed module alone was 530 bytes. The 32 KiB target
+applies to source, not output. Scoping and expansion made its group larger.
+
+Use adaptive groups as the next comparison for large entries, not as a universal default. The
+trial favours reuse because it has long shared runs, two edits and uncompressed CSS. It measures
+Puma over local HTTP with browser throttling, not production delivery over HTTP/2 with immutable
+URLs. It does not establish an optimal group size. Next compare a page local rule that needs no
+knowledge of other pages against this one. Include interleaved modules, lower overlap and visits
+without edits. A development worker should not have to discover every page before serving the first.

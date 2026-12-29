@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Workshop catalogue</title>
+    <% @links.each do |url| %>
+      <%= stylesheet_link_tag url, extname: false, preload_links_header: false %>
+    <% end %>
+  </head>
+  <body>
+    <main>
+      <h1>Workshop catalogue</h1>
+      <ol>
+        <% @classes.each_with_index do |name, i| %>
+          <li class="<%= name %>">Workshop <%= i + 1 %></li>
+        <% end %>
+      </ol>
+    </main>
+  </body>
+</html>

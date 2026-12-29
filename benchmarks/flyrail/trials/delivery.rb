@@ -63,7 +63,7 @@ module Flyrail
     # Keep relative URLs in the same directory. Names and order travel in the URL, not in a
     # worker's cache. Only the benchmark's known modules can be requested.
     def runs(paths)
-      paths.chunk_while { |a, b| @combined && File.dirname(a) == File.dirname(b) }.map do |members|
+      groups(paths).map do |members|
         first = members.first
         next [first, members] if members.one?
 
@@ -88,6 +88,10 @@ module Flyrail
     end
 
     private
+
+    def groups(paths)
+      paths.chunk_while { |a, b| @combined && File.dirname(a) == File.dirname(b) }
+    end
 
     def css(members, env)
       definitions = {}
