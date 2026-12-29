@@ -987,3 +987,104 @@ from 46.72 to 49.93 µs and compact JSX from 49.71 to 53.69 µs. Oxc took 45.42 
 Measure discovery separately from transformation. Check whether the module parser and
 compact printer can share binding information without making discovery build a print plan.
 Keep the module and linked behaviour checks as requirements.
+
+## Where Flyrail spends time on names and allocations
+
+Keep discovery independent of the print plan. The parser and minifier do register
+some of the same names, but sharing the parser's table did little for the fixtures
+and slowed compact output on the JavaScript sample from the Rails apps.
+
+### What changed before printing
+
+The two 24 sample runs on either side of `b949108a4c` used the same application
+fixtures. Each time below is the median for the whole group in microseconds.
+Planning includes parsing and name resolution. Compact output includes planning.
+
+| Group | Discovery before | Discovery after | Plan before | Plan after | Compact before | Compact after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 11 JavaScript files | 22.85 | 26.20 | 37.10 | 40.42 | 46.72 | 49.93 |
+| 10 JSX files | 20.82 | 24.43 | 38.54 | 42.41 | 49.71 | 53.69 |
+
+Discovery already took about 3.5 µs longer per group. It never calls
+[`Plan::resolve`](../../benchmarks/flyrail/trials/javascript/src/emit.rs).
+The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) builds
+[module tables](../../benchmarks/flyrail/trials/javascript/src/flyrail/modules.rs)
+in both paths. Replaying just the declarations and exports in order, including table
+creation and disposal, took 1.29 µs for JavaScript and 1.42 µs for JSX. The replay
+excluded parsing. Neither group had pending local export checks. The table costs
+alone do not explain the full difference between runs.
+
+### Binding work and heap use
+
+A separate build timed the stages of one compact transform. Each row covers the same
+group as above. The timers add overhead, so compare stages within this run only.
+
+| Group | Parse and record tokens µs | Resolve names µs | Compact print µs |
+| --- | ---: | ---: | ---: |
+| JavaScript | 27.79 | 11.73 | 8.65 |
+| JSX | 31.21 | 10.58 | 10.58 |
+
+The parser recorded 44 module bindings in JavaScript and 53 in JSX. The resolver
+entered all 97 again. It also handled 121 nested declarations. Looking up declarations
+and reads took 525 probes in JavaScript and 472 in JSX, including 260 probes at module
+scope across both groups. The printer itself reads the replacement from each token.
+It does not parse again or look names up.
+
+An allocation counter around the Rust system allocator measured successful fixture
+runs without source maps. Calls include reallocations. Bytes count the full requested
+size on each call, not peak memory or bytes copied.
+
+| Group | Discovery calls | Discovery bytes | Compact calls | Compact bytes | Of which token buffers | Of which resolver table |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| JavaScript | 33 | 4,816 | 135 | 178,542 | 146,496 | 11,212 |
+| JSX | 32 | 5,588 | 128 | 255,202 | 227,264 | 8,112 |
+
+Token buffers accounted for 82% and 89% of requested bytes but grew only three times,
+all in JSX. Doubling their starting capacity removed those three reallocations and
+made both groups slower. Reserving eight scopes instead of one saved 36 allocation
+calls across the fixtures without a consistent time saving.
+
+### What helped on the fixtures and in applications
+
+Each cell shows the median percentage change in compact time from the matching
+control in the same round. Negative means faster. The application columns use a
+fixed random sample of 64 files of each kind from the eight checkouts. They cover
+429,485 bytes of JavaScript and 105,599 bytes of JSX.
+
+| Change tested alone | Fixture JS | Fixture JSX | Application JS | Application JSX |
+| --- | ---: | ---: | ---: | ---: |
+| Reuse module locals in the resolver | −1.3% | −2.0% | +5.8% | −2.3% |
+| Search a list of names in each scope | −8.9% | −7.9% | +14.7% | −4.2% |
+| Switch each list to a hash table at its ninth binding | −8.2% | −5.0% | −0.8% | −4.1% |
+| Reserve eight scopes | −2.4% | +0.3% | 0.0% | −1.1% |
+| Double initial token capacity | +12.7% | +6.2% | Not timed | Not timed |
+
+A function that declared and then read 512 locals took 6.9 times as long with a
+linear search as with the current hash table. Switching to hashing limited the
+slowdown to 5.8% there, but cost 15.6% at nine names. The switch beat the control
+in only 13 of 21 application JavaScript rounds and 15 of 21 JSX rounds. Neither
+application result rules out noise. Replacing the module hash tables with ordered
+trees also gave small fixture changes, about 2% faster in discovery.
+
+### Method and checks
+
+The profile used temporary Rust release builds of `b949108a4c` on an Apple M5 Pro
+with Rust 1.100.1, one code generation unit and full link time optimisation.
+The [existing runner](../../benchmarks/flyrail/trials/javascript/run.mjs) supplied
+the files. The smaller profiling executable omitted the other engines. Its control
+differed from the normal binary by about 3% on compact output, so all comparisons
+use the same profiling harness. The timing builds had no allocation counters.
+Each round randomised variant order. Fixture comparisons used 32 rounds of 64
+passes, application comparisons 21 rounds of three passes, and the isolated table
+replay 25 rounds of 1,024 passes. Times exclude input decoding, linking and Rails.
+
+All variants in the table matched the original dependency lists, both outputs,
+location maps and counts on the 21 fixtures. The bounded lookup matched the control
+on all 5,549 generated cases and all 1,426 checkout inputs, including rejections.
+Sharing module locals changed one binding count on an already misclassified invalid
+program, `if (1) async function f() {}`. Private application code was never executed.
+
+**Next experiment:** reduce the size of each recorded token without changing how
+the parser resolves names. Measure requested bytes and elapsed time separately.
+Keep the wide scope cases and the Rails samples. A smaller buffer alone does not
+prove a faster transform.
