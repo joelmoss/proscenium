@@ -1701,3 +1701,72 @@ bytes. All 285 ran against V8. Only the 276 with unchanged output were timed.
 **Next experiment:** investigate the four remaining TC39 disagreements before
 changing the lexer. Three contain `<!--` and one uses U+2B81E in an identifier.
 Compare script and module grammar and the Unicode versions in the two parsers.
+
+## Why Flyrail accepts four modules that V8 rejects
+
+Keep the module grammar and Unicode tables. None of the four disagreements
+establishes a Flyrail parser bug. One exposes a risk in compact output.
+
+### Three operators can look like an HTML comment
+
+The [TC39 corpus](https://github.com/tc39/test262-parser-tests/tree/0e808c74fbec780646434cad17bb22dc52461003#sample-consumer)
+treats these files as scripts. Its `pass-explicit` files show what remains when
+the parser reads `<!--` as a comment to the end of the line. The Flyrail
+[trial](../../benchmarks/flyrail/trials/javascript/inputs.mjs) reads modules instead.
+
+| Original input | Equivalent script in the corpus | Module expression |
+| --- | --- | --- |
+| [`a<!--b`](https://github.com/tc39/test262-parser-tests/blob/0e808c74fbec780646434cad17bb22dc52461003/pass/40215319424a8227.js) | [`a;`](https://github.com/tc39/test262-parser-tests/blob/0e808c74fbec780646434cad17bb22dc52461003/pass-explicit/40215319424a8227.js) | `a < !(--b)` |
+| [`var a = 1<!--foo`](https://github.com/tc39/test262-parser-tests/blob/0e808c74fbec780646434cad17bb22dc52461003/pass/47094fe8a994b7de.js) | [`var a = (1);`](https://github.com/tc39/test262-parser-tests/blob/0e808c74fbec780646434cad17bb22dc52461003/pass-explicit/47094fe8a994b7de.js) | `var a = 1 < !(--foo)` |
+| [`a <!--bar\n+b`](https://github.com/tc39/test262-parser-tests/blob/0e808c74fbec780646434cad17bb22dc52461003/pass/8c56cf12f007a392.js) | [`a + b;`](https://github.com/tc39/test262-parser-tests/blob/0e808c74fbec780646434cad17bb22dc52461003/pass-explicit/8c56cf12f007a392.js) | `a < (!(--bar) + b)` |
+
+The third input has a real newline. The module readings follow from the
+[lexical grammar](https://tc39.es/ecma262/#sec-ecmascript-language-lexical-grammar)
+and [operator precedence](https://tc39.es/ecma262/#sec-relational-operators).
+[Annex B](https://tc39.es/ecma262/#sec-html-like-comments) and the
+[rule for modules](https://tc39.es/ecma262/#sec-forbidden-extensions) forbid the
+comment rule in modules. They do not forbid the three tokens `<`, `!` and `--`
+in an expression. [TC39 discussed `a<!--b` specifically](https://github.com/tc39/notes/blob/749ff7411c34689dd86df2f8f31fda74018bb312/meetings/2019-10/october-1.md#L811-L814).
+A [standalone `<!--` at the start of a module](https://github.com/tc39/test262/blob/3bdf15a6e251c469fea90cc613486b84272785a7/test/language/module-code/comment-single-line-html-open.js)
+still fails because `<` cannot start a JavaScript statement.
+
+In the recorded run, Flyrail, Oxc and esbuild accepted all three inputs.
+Node 26.15.1's [V8 scanner](https://github.com/nodejs/node/blob/v26.15.1/deps/v8/src/parsing/scanner.cc#L419-L431)
+recognises the sequence even inside an expression and
+[rejects it in a module](https://github.com/nodejs/node/blob/v26.15.1/deps/v8/src/parsing/scanner.cc#L226-L232).
+[JavaScriptCore](https://github.com/WebKit/WebKit/blob/0a5d08ebfbcba13603f1e234a7ca5a41bdbf4a60/Source/JavaScriptCore/parser/Lexer.cpp#L2211-L2220)
+only takes the comment branch for a classic script.
+
+The [printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs#L384-L402)
+preserves an existing gap between `<` and `!` in compact output. Its
+[separator check](../../benchmarks/flyrail/trials/javascript/src/emit.rs#L451-L464)
+does not cover a gap between `!` and `--`. By inspection, `a<! --b` risks
+becoming `a<!--b` only in production. Input with no gap needs a separator in
+both outputs for V8. The [comparison](../../benchmarks/flyrail/trials/javascript/differential.mjs#L137-L166)
+skips output checks when V8 rejects the input, so the previous run could not
+establish whether both outputs work.
+
+### A Unicode version difference
+
+The [fourth input](https://github.com/tc39/test262-parser-tests/blob/0e808c74fbec780646434cad17bb22dc52461003/fail/c060a3014ad24dfd.js)
+starts a variable name with U+2B81E. The relevant `ID_Start` range ends at
+U+2B81D in [Unicode 17](https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt)
+and U+2B81E in [Unicode 18](https://www.unicode.org/Public/18.0.0/ucd/DerivedCoreProperties.txt).
+[ECMAScript](https://tc39.es/ecma262/#sec-names-and-keywords) uses the latest
+Unicode properties. The character first appeared in
+[18.0](https://www.unicode.org/Public/18.0.0/ucd/DerivedAge.txt).
+
+Flyrail and Oxc accepted the name. The [lockfile](../../benchmarks/flyrail/trials/javascript/Cargo.lock#L1022-L1025)
+pins `unicode-id-start` 1.5.0, which uses
+[Unicode 18](https://github.com/oxc-project/unicode-id-start/blob/40f21b9f931a59b49a72eff3ec263028ed831d76/README.md#changelog).
+[V8 asks ICU for `ID_Start`](https://github.com/nodejs/node/blob/v26.15.1/deps/v8/src/strings/char-predicates.cc#L16-L23).
+Node 26.15.1 reported [Unicode 17](https://github.com/nodejs/node/blob/v26.15.1/deps/icu-small/source/common/unicode/uchar.h#L52-L65)
+and rejected the name. A [Unicode escape](https://tc39.es/ecma262/#sec-identifier-names)
+must satisfy the same identifier rules, so escaping the name would not help.
+
+**Next experiment:** test both printers with generated expressions that vary the
+spacing around `<`, `!` and `--`. Compare the result and the decremented value
+against an unambiguous expression in V8. Keep strings, regular expressions and
+template text unchanged. Report the four V8 disagreements alongside output
+compatibility and record the reference engine's Unicode version. Keep the raw
+counts so earlier runs remain comparable.
