@@ -1225,3 +1225,63 @@ accepted were unchanged. Private application files were not executed.
 corpus still has 26 invalid regular expression cases that Flyrail accepts.
 Separate errors in finding the end of a literal from errors in the pattern
 or flags before deciding how much validation belongs in the compiler.
+
+## Regular expression literals in Flyrail
+
+Keep literal validation in both discovery and transformation. Of the 30 invalid
+generated literals, the old scanner already rejected four. Four more had invalid
+flags and the remaining 22 had invalid patterns. Finding the closing slash alone
+could not catch those errors.
+
+The [Flyrail lexer](../../benchmarks/flyrail/trials/javascript/src/lexer.rs) finds
+the end of a literal and checks its flags. The expression parser still decides
+whether `/` starts a literal or means division. In a literal starting with `/=`,
+the `=` is part of the pattern. Escaped slashes and slashes in character classes
+do not close the literal. All four JavaScript line terminators end the scan with an
+error, even after a backslash. See the [ECMAScript lexical grammar](https://tc39.es/ecma262/multipage/ecmascript-language-lexical-grammar.html#sec-literals-regular-expression-literals).
+
+For the [pattern grammar](https://tc39.es/ecma262/multipage/text-processing.html#sec-patterns),
+the trial now depends directly on Oxc's standalone
+[`LiteralParser`](https://docs.rs/oxc_regular_expression/0.165.1/oxc_regular_expression/struct.LiteralParser.html).
+The comparison build already included this crate. Flyrail still parses and prints
+the JavaScript itself, but it no longer has an independent implementation of every
+syntax check. V8 is the reference for acceptance.
+
+Plain characters, dots, anchors and alternatives need no pattern tree. For more
+complex literals, Flyrail passes the body and Unicode mode to the pattern parser,
+then discards the tree. It reuses the allocation arena within the file. The compiler
+does not evaluate a pattern or try to validate strings passed to `new RegExp()`.
+
+### Coverage and cost
+
+Both paths rejected all 30 invalid generated literals. The 107 valid slash cases
+ran in both output modes with unchanged emitted bytes, location maps and dependency
+lists. The [differential runner](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+also checks 30 boundary, flag and pattern examples outside the timing corpus.
+
+Across 10,376 inputs the number of invalid programs accepted fell from 242 to 208.
+The other eight corrections came from the TC39 corpus. The same 27 valid inputs
+were rejected. All 1,425 valid modules from the eight checkouts still transformed.
+No private application code ran. All 4,024 execution comparisons, 40 dependency
+probes, 90 scope probes and 12 Chromium checks passed.
+
+The table shows the median percentage change in time within 21 paired rounds
+against `bb04a3dac4`. Each round randomised binary order. Negative means faster.
+
+| Input | Passes per round | Discovery | Compact |
+| --- | ---: | ---: | ---: |
+| 11 fixture JS files | 64 | +1.1% | −1.3% |
+| 10 fixture JSX files | 64 | +0.6% | −1.4% |
+| 64 Rails JS files | 3 | +1.0% | −1.3% |
+| 64 Rails JSX files | 3 | −1.8% | +1.0% |
+| 50 generated regexp files | 16 | +48.9% | +26.2% |
+
+On the 50 regexp programs, discovery rose from 32.55 to 48.63 µs and compact
+transformation from 60.70 to 77.12 µs. Validation took longer in every round on
+that input. The Rails samples do not show a consistent change. These are native
+parser and printer times, not request times.
+
+**Next experiment:** check escapes in strings and templates. The generated
+JavaScript corpus still has seven invalid string cases and five invalid template
+cases that Flyrail accepts. Invalid escapes can be legal inside tagged templates,
+so a check that rejects them in every template would break valid programs.

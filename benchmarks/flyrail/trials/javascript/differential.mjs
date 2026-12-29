@@ -237,6 +237,36 @@ async function checkModuleGraph() {
   }
 }
 
+// Include cases outside the timing corpus. V8 parses each module without executing
+// its pattern. Discovery and both printers must agree on where the literal ends.
+function checkRegExpLiterals(cases) {
+  const literals = [
+    '/=+/dgimsy', '/=/v', '/a|^.$/u', '/[a/b]/', String.raw`/a\/b/`, '/x/ / 2',
+    String.raw`/\p{Script=Greek}+/u`, String.raw`/[\p{Letter}&&\p{ASCII}]/v`,
+    String.raw`/\k<later>(?<later>.)/u`, '/(?i-s:abc)/', '/a{2,1}/', '/a/vu',
+    '/=/gg', '/=/X', '/a/g0', '/a/_', '/a/$', '/a/π', '/a/\u200c', String.raw`/a/\u0067`,
+    '/a\u2028b/', '/a\u2029b/', '/a\\\u2028b/', '/[a\u2029b]/', '/a\\\nb/', '/[a/',
+    String.raw`/\-/`, String.raw`/\-/u`, String.raw`/\1/`, String.raw`/\1/u`,
+  ]
+  const files = literals.map((literal, i) => ({
+    path: `regexp-${i}.js`, source: `const π = ${literal}; export default π;`,
+  }))
+  const input = JSON.stringify(files)
+  const transformed = run('flyrail', input, 0, 'differential')
+  for (const [i, { source }] of files.entries()) {
+    assert.equal(!Object.hasOwn(transformed[i], 'error'), parses(source), source)
+    if (!transformed[i].error) {
+      for (const mode of modes) assert.ok(parses(transformed[i][mode]), source)
+    }
+  }
+  const discovery = files.concat(cases.filter(({ family }) =>
+    family === 'invalid/token-regexp' || family.startsWith('slash/')))
+  const results = run('flyrail', JSON.stringify(discovery))
+  for (const [i, { source }] of discovery.entries()) {
+    assert.equal(results[i].ok, parses(source), source)
+  }
+}
+
 console.log(environment)
 await checkModuleGraph()
 await compare('tc39', grammar())
@@ -244,7 +274,9 @@ const applicationFiles = Object.entries(await application()).flatMap(([family, f
 await compare('fixtures', applicationFiles)
 for (const [name, files] of checkouts()) await compare(name, files)
 const comparable = {}
-for (const [name, files] of Object.entries(generated())) comparable[name] = await compare(name, files, true)
+const programs = generated()
+checkRegExpLiterals(programs.js)
+for (const [name, files] of Object.entries(programs)) comparable[name] = await compare(name, files, true)
 const rows = Object.entries(results).map(([group, { counts }]) => ({ group, ...counts }))
 console.table(rows, ['group', 'total', 'valid', 'rejected', 'invalid', 'acceptedInvalid', 'disputed', 'badReadable', 'badCompact'])
 console.table(rows.filter(row => Object.hasOwn(comparable, row.group)),
@@ -267,11 +299,11 @@ for (const [name, family] of Object.entries(results.js.families)) {
   if (name.startsWith('invalid/class-')) assert.equal(family.acceptedInvalid, 0, name)
 }
 
-for (const name of ['invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement']) {
+for (const name of ['invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement', 'invalid/token-regexp']) {
   assert.equal(results.js.families[name].acceptedInvalid, 0, name)
 }
 for (const [name, family] of Object.entries(results.js.families)) {
-  if (name.startsWith('destructuring/') || name.startsWith('chain/') || name.startsWith('module/')) {
+  if (name.startsWith('destructuring/') || name.startsWith('chain/') || name.startsWith('module/') || name.startsWith('slash/')) {
     assert.equal(family.executed, family.valid, name)
   }
 }

@@ -1,6 +1,8 @@
 // Throwaway parser trial. Tokens borrow the input. The grammar, not the previous token,
 // decides when to switch to template, regexp or JSX text.
 use crate::emit::{Plan, Text};
+use oxc_allocator::Allocator;
+use oxc_regular_expression::LiteralParser;
 use std::borrow::Cow;
 
 pub type Result<T, E = String> = std::result::Result<T, E>;
@@ -15,6 +17,7 @@ pub struct Lexer<'a> {
     pub line_break: bool,
     pub rest: &'a str,
     pub size: usize,
+    pattern_arena: Allocator,
 }
 
 pub fn identifier(s: &str) -> bool {
@@ -120,6 +123,7 @@ impl<'a> Lexer<'a> {
             token: "",
             rest: source,
             size: source.len(),
+            pattern_arena: Allocator::default(),
             line_break: false,
         };
         if source.starts_with("#!") {
@@ -260,32 +264,95 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn regexp(&mut self) -> Result<()> {
+        // The expression parser chose this lexical goal. For `/=`, the `=` belongs
+        // to the pattern even though the operator scanner already consumed it.
+        let start = self.offset();
+        let body = &self.source[start + 1..];
         let mut class = false;
         let mut escaped = false;
-        for (i, c) in self.rest.bytes().enumerate() {
-            if matches!(c, b'\n' | b'\r') {
-                break;
-            }
-            if escaped {
-                escaped = false;
-                continue;
-            }
+        let mut needs_parser = false;
+        for (i, c) in body.char_indices() {
             match c {
-                b'\\' => escaped = true,
-                b'[' => class = true,
-                b']' => class = false,
-                b'/' if !class => {
-                    self.extend(
-                        self.rest[i + 1..].trim_start_matches(|c: char| c.is_ascii_alphabetic()),
-                    );
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => break,
+                _ if escaped => escaped = false,
+                '\\' => {
+                    escaped = true;
+                    needs_parser = true;
+                }
+                '[' => {
+                    class = true;
+                    needs_parser = true;
+                }
+                ']' => {
+                    class = false;
+                    needs_parser = true;
+                }
+                '(' | ')' | '{' | '}' | '+' | '?' | '*' => needs_parser = true,
+                '/' if !class => {
+                    let after = &body[i + 1..];
+                    let (rest, unicode) = regexp_flags(after, start + i + 2)?;
+                    // Plain characters, anchors, dots and alternatives cannot form
+                    // a syntax error by themselves. Never compile or run a pattern.
+                    if needs_parser {
+                        self.pattern_arena.reset();
+                        LiteralParser::new(
+                            &self.pattern_arena,
+                            &body[..i],
+                            unicode,
+                            Default::default(),
+                        )
+                        .parse()
+                        .map_err(|e| format!("invalid regular expression at byte {start}: {e}"))?;
+                    }
+                    self.extend(rest);
                     self.advance()?;
                     return Ok(());
                 }
-                _ => (),
+                _ => {}
             }
         }
-        Err("unclosed regular expression".into())
+        Err(format!("unclosed regular expression at byte {start}"))
     }
+}
+
+// Only u and v affect the pattern grammar. A following IdentifierPart belongs
+// to the literal, even if it cannot start an identifier on its own.
+fn regexp_flags(mut rest: &str, mut offset: usize) -> Result<(&str, Option<&'static str>)> {
+    let mut seen = 0u32;
+    let mut unicode = None;
+    while let Some(c) = rest.chars().next() {
+        match c {
+            'u' | 'v' => {
+                if unicode.is_some() {
+                    return Err(format!(
+                        "conflicting regular expression flags at byte {offset}"
+                    ));
+                }
+                unicode = Some(if c == 'u' { "u" } else { "v" });
+            }
+            'd' | 'g' | 'i' | 'm' | 's' | 'y' => {
+                let bit = 1 << (c as u8 - b'a');
+                if seen & bit != 0 {
+                    return Err(format!(
+                        "duplicate regular expression flag at byte {offset}"
+                    ));
+                }
+                seen |= bit;
+            }
+            '\\' | '$' | '_' | '\u{200c}' | '\u{200d}' => {
+                return Err(format!("invalid regular expression flag at byte {offset}"));
+            }
+            _ if c.is_ascii_alphanumeric()
+                || (!c.is_ascii() && unicode_id_start::is_id_continue_unicode(c)) =>
+            {
+                return Err(format!("invalid regular expression flag at byte {offset}"));
+            }
+            _ => break,
+        }
+        rest = &rest[1..];
+        offset += 1;
+    }
+    Ok((rest, unicode))
 }
 
 fn escaped_code(s: &mut &str, unicode: bool) -> Result<u32> {
