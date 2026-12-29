@@ -16,7 +16,7 @@ module Flyrail
     end
 
     def advance(step)
-      destination = [3, 4, 6, 7, 8].include?(step) ? @engine : @app
+      destination = [3, 4, 6, 7, 8, 9].include?(step) ? @engine : @app
       unless @right.parent == destination
         @right.rename(destination.join('right'))
         @right = destination.join('right')
@@ -72,6 +72,10 @@ module Flyrail
       when 8
         image.binwrite(@image)
         font.binwrite(@font)
+      when 9
+        # Build the newer release from scratch, without publishing intermediate versions.
+        edit_assets(6)
+        edit_assets(7)
       end
     end
 

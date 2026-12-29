@@ -71,6 +71,6 @@ export async function serveRelease(withWorker, dir, library, font, ids, visit) {
     }
     const files = await readdir(join(root, 'public/assets'))
     for (const file of files) assert.match(file, /^(?:style|index|mark|glyph)-[a-f0-9]{64}\.(?:css|js|svg|ttf)$/)
-    await visit(origin)
+    await visit(origin, root)
   }, dir)
 }

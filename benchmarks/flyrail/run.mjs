@@ -22,6 +22,7 @@ const { values } = parseArgs({ options: {
   graph: { type: 'boolean' },
   identity: { type: 'boolean' },
   parity: { type: 'boolean' },
+  rollout: { type: 'boolean' },
   modules: { type: 'string' },
   latency: { type: 'string' },
   mbps: { type: 'string' },
@@ -30,8 +31,9 @@ const { values } = parseArgs({ options: {
 const compareVersions = values.versioned || values.incremental || values.graph
 const scale = values.adaptive || values['page-local'] || compareVersions
 const experiments = [values.trials, values.aggregate, values.adaptive, values['page-local'],
-  values.versioned, values.incremental, values.graph, values.identity, values.parity].filter(Boolean)
-assert.ok(experiments.length <= 1 && (!(scale || values.aggregate || values.identity || values.parity) || !values.idle),
+  values.versioned, values.incremental, values.graph, values.identity, values.parity, values.rollout].filter(Boolean)
+const standalone = scale || values.aggregate || values.identity || values.parity || values.rollout
+assert.ok(experiments.length <= 1 && !(standalone && values.idle),
   'Run each experiment separately')
 assert.ok(scale || !(values.modules || values.latency || values.mbps), 'Network and module options require a scale experiment')
 const samples = Number(values.samples)
@@ -159,6 +161,7 @@ function report() {
       'p95 ms': times[Math.ceil(times.length * 0.95) - 1].toFixed(2),
       'min ms': times[0].toFixed(2), 'max ms': times.at(-1).toFixed(2),
       'requests (first)': results[0].requests ?? '', 'bytes (first)': results[0].bytes ?? '',
+      ...(values.rollout && { 'asset 404s': results[0].missing.length }),
       ...(scale && { '304s': results[0].validated, compiled: results[0].compiled }),
       ...((values.incremental || values.graph) && {
         'warm links ms': median(ordered(r => (r.visits.back.linkMs + r.visits.repeat.linkMs) / 2)).toFixed(2),
@@ -185,6 +188,10 @@ try {
   if (values.aggregate) {
     const { aggregate } = await import('./trials/aggregate.mjs')
     environment.aggregate = await aggregate(browser, samples, withWorker, navigate, record)
+  }
+  if (values.rollout) {
+    const { rollout } = await import('./trials/rollout.mjs')
+    environment.rollout = await rollout(browser, samples, withWorker, record)
   }
   if (values.identity || values.parity) {
     const { identity } = await import('./trials/identity.mjs')

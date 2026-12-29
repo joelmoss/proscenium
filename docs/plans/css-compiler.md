@@ -1097,3 +1097,71 @@ responses. Grouping changes what the browser can reuse even when it leaves the p
 For this fixture, keep one CSS compiler and make publication a choice of when to run it and
 how to name the outputs. The next check is whether an older page can still load its assets
 during a rolling deploy when another worker is already serving the new release.
+
+## Rolling releases without a shared cache
+
+A fingerprint identifies the bytes the page needs. It does not make those bytes available
+on a worker running another release. Can a page still load if a different worker serves its
+assets?
+
+```sh
+bundle exec ruby bench.rb flyrail --rollout --samples 3 --json tmp/flyrail-rollout.json
+```
+
+The [rollout driver](../../benchmarks/flyrail/trials/rollout.mjs) builds two releases
+independently and starts two [Rails workers](../../benchmarks/flyrail/trials/published.rb)
+at the same time. Each has its own process, directory, manifest and copy of the published
+files. The [new release](../../benchmarks/flyrail/trials/identity_fixture.rb) moves the right
+card into the engine, changes its image and changes the left font. Both CSS entries and the
+React bundle change. The left image and right font stay the same.
+
+A local HTTP proxy gives Chromium one origin. The proxy selects a worker for each request
+and forwards the actual response without caching it. The JSON records which worker answered
+each request, the URL, status, browser transfer size for the page and observed styles.
+Rails logs routing errors for the deliberate misses. The trial checks the individual URLs
+and fails if a missing file unexpectedly loads or a required file fails to load.
+
+### What a visitor sees
+
+With an empty cache, getting HTML from one release and all assets from the other left the
+Rails spans unstyled. React did not mount. Both CSS links and the script returned 404. With
+combined CSS, one stylesheet and the script returned 404. The browser never requested the
+images or fonts because it had no CSS.
+
+The driver also routed just the requests made by the CSS to the other worker. The buttons
+and styles then appeared, but the old page lost the right image. The new page lost the
+right image and left font. The old font was available in the new release because the right
+card still used the same font bytes.
+
+A repeat visit with all the files already cached looked healthy in both directions. No
+asset requests reached either worker. A warm browser can therefore miss the failure.
+The controls and repeat visits used the same browser cache. Each other visit started with
+an empty cache.
+
+### Which files each worker needs
+
+Three runs on Rails 8.1.4.1 and Chromium 161.0.8219.4 covered 96 navigations. All 12 control
+visits and 12 warm visits loaded correctly. The remaining 72 visits tested the two routing
+patterns with an empty cache, in both directions and with both stylesheet layouts. A broken
+visit means at least one required asset returned 404.
+
+| Files available on the workers | Visits | Broken visits | Asset 404s |
+| --- | ---: | ---: | ---: |
+| Each has only its own files | 24 | 24 | 48 |
+| Only the new worker has both sets | 24 | 12 | 27 |
+| Both workers have both sets | 24 | 0 | 0 |
+
+The driver copied missing files into each private directory without replacing either
+manifest. Keeping the old files added 144,545 bytes to the new worker. Adding the new files
+to the old worker took 224,941 bytes. The counts include both stylesheet layouts. They are
+specific to this fixture.
+
+Keeping the previous release on the new worker protected old pages, but it did not protect
+new pages whose requests went to the old worker. If either worker can receive any asset
+request, make both releases available on each worker before serving new HTML. A shared
+runtime cache is not required. A platform that cannot update the old workers needs another
+way to route asset requests to a server with both sets of files.
+
+These are deliberately crossed requests, not an estimate of the failure rate on a hosting
+platform. The trial did not run on Railway or Cloudflare. It does not establish how long to
+keep older files for open tabs, lazy imports or rollbacks.

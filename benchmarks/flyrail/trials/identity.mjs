@@ -211,7 +211,7 @@ async function sequence(browser, origin, mode, trial, published = false) {
   }
 }
 
-export async function identity(browser, samples, withWorker, record, parity = false) {
+export async function withIdentityTools(run) {
   const dir = await mkdtemp(join(tmpdir(), 'flyrail-'))
   try {
     const library = buildRust(dir)
@@ -222,6 +222,14 @@ export async function identity(browser, samples, withWorker, record, parity = fa
     const fonts = glob('lib/vite/**/codicon*.ttf', { cwd: core })
     const { value: font } = await fonts.next()
     assert.ok(font, 'Playwright has no bundled Codicon font')
+    return await run(dir, library, join(core, font))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+export async function identity(browser, samples, withWorker, record, parity = false) {
+  return withIdentityTools(async (dir, library, font) => {
     const modes = ['separate', 'combined']
     const ids = parity ? [0, 1, 2, 3, 6, 7, 8, 4, 5] : [...steps.keys()]
     const trial = { ids, expected: [], controls: parity ? [] : null, record }
@@ -231,10 +239,10 @@ export async function identity(browser, samples, withWorker, record, parity = fa
       const order = i % 2 ? modes.toReversed() : modes
       for (const mode of order) {
         await withWorker('identity', ({ origin }) => sequence(browser, origin, mode, trial),
-          library, mode, join(core, font))
+          library, mode, font)
       }
       if (!parity) continue
-      await serveRelease(withWorker, join(dir, `release-${i}`), library, join(core, font), ids, async origin => {
+      await serveRelease(withWorker, join(dir, `release-${i}`), library, font, ids, async origin => {
         for (const mode of order) {
           const files = await sequence(browser, origin, mode, trial, true)
           releases[mode] ??= files
@@ -243,7 +251,5 @@ export async function identity(browser, samples, withWorker, record, parity = fa
       })
     }
     return { compiler: 'rust', modes, steps: ids.map(id => scenarios[id].name), ...(parity && { releases }) }
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
+  })
 }
