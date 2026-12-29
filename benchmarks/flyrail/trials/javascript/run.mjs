@@ -82,6 +82,8 @@ const probes = [
   ['named default binding', `require('hidden'); export default function require() {}`,
     []],
   ['dynamic', `const load = () => import(/* split */ './Details.jsx')`, ['dynamic:./Details.jsx']],
+  ['constructors', `new (await import('lib')).C(); new import.meta.C(); new C(import('arg'))`,
+    ['dynamic:lib', 'dynamic:arg']],
   ['meta', `const url = new URL('image.png', import.meta.url)`, []],
   ['template', 'const s = `import("fake") ${`${import("real")}`}`', ['dynamic:real']],
   ['literal template', 'import(`lazy`); require(`sync`)', ['dynamic:lazy', 'require:sync']],

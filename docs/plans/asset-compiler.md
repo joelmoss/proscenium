@@ -1384,3 +1384,57 @@ The regular checks passed 4,024 execution comparisons, 41 dependency probes,
 accepts. Five mix `??` with `&&` or `||` without the required parentheses. Seven
 put a unary expression on the left of `**`. The last uses `new import("x")`.
 Preserve valid grouping and evaluation order in both output modes.
+
+## Expression grouping and constructors in Flyrail
+
+The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) now rejects
+`a ?? b || c` and `a && b ?? c`. Parentheses must group one of the operations,
+not just the middle operand. `a ?? (b || c)` and `(a ?? b) || c` are both valid
+and can produce different results. See [binary logical operators](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-binary-logical-operators).
+
+A unary expression on the left of `**` needs parentheses. `-x ** 2` is invalid,
+but `(-x) ** 2`, `-(x ** 2)`, `++x ** 2` and `x ** -2` are valid. See
+[the exponentiation grammar](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-exp-operator).
+
+`new import("x")` is invalid. To construct an exported class, use
+`new (await import("x")).C()`. Discovery still records `x` as a dynamic dependency.
+`new import.meta.C()` does not load a module.
+
+V8 14.6 accepted both `new import("x").C()` and `new import("x")[C]`. Under
+[ECMAScript §13.3](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-left-hand-side-expressions),
+accessing a property of an import call still gives a `CallExpression`. A constructor
+there requires a `MemberExpression`. Flyrail and Oxc rejected both examples. The
+[differential runner](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+checks these two cases against the grammar separately from 78 additional V8 probes.
+The operator probes compare values, call order and side effects in both output modes.
+The constructor probes parse the examples without loading any modules.
+
+### Coverage and cost
+
+Discovery and transformation rejected all 75 invalid JavaScript expression cases
+and all 135 invalid JSX expression cases. This corrected 13 JavaScript and six JSX
+cases. Two more invalid programs, `await a ** 2` and `new await x`, now fail too.
+Across 10,376 inputs, invalid programs accepted fell from 92 to 71. The same 25 valid
+inputs were rejected. No previously correct classification changed.
+
+Median change in native time relative to `2d990f91c6` within 21 paired rounds,
+with binary order randomised in each round. Negative means faster.
+
+| Input | Passes per round | Discovery | Compact |
+| --- | ---: | ---: | ---: |
+| 11 fixture JS files | 64 | −4.7% | −3.0% |
+| 10 fixture JSX files | 64 | −4.9% | −3.1% |
+| 64 Rails JS files | 3 | −5.3% | −0.6% |
+| 64 Rails JSX files | 3 | −3.5% | −2.2% |
+| 292 generated printing cases | 16 | −8.1% | −3.5% |
+
+Discovery was faster in 20 of 21 rounds on each Rails sample. These timings compare
+two native binaries, not Rails request latency. All five samples kept identical
+dependency lists, output bytes, location maps and binding counts. All 1,425 valid
+modules from eight Rails checkouts transformed without executing them. The regular
+checks passed 4,024 execution comparisons, 42 dependency probes, 90 scope probes
+and 12 Chromium checks.
+
+**Next experiment:** check `switch` and `throw`. The parser accepts statements
+before the first `case` or `default`, duplicate `default` clauses and `throw;`.
+The first of those also accounts for the last invalid JSX input that still passes.

@@ -589,6 +589,10 @@ impl<'a> Parser<'a> {
             }
             "import" => {
                 self.lex.advance()?;
+                // `new import.meta.C()` is a member expression, but an import call isn't.
+                if min == 16 && self.lex.token == "(" {
+                    return Err(self.lex.error("constructor expression"));
+                }
                 self.import_expr()?;
             }
             "function" | "class" => {
@@ -681,10 +685,19 @@ impl<'a> Parser<'a> {
             }
             "await" if !self.context.asynchronous() => return Err(self.lex.error("async context")),
             "!" | "~" | "+" | "-" | "++" | "--" | "typeof" | "void" | "delete" | "await" => {
+                if min == 16 {
+                    return Err(self.lex.error("constructor expression"));
+                }
                 let op = self.lex.advance()?;
                 let operand = self.expression(15)?;
-                if matches!(op, "++" | "--") && !operand.simple() {
-                    return Err(self.lex.error("update target"));
+                if matches!(op, "++" | "--") {
+                    if !operand.simple() {
+                        return Err(self.lex.error("update target"));
+                    }
+                } else if self.lex.token == "**" {
+                    return Err(self
+                        .lex
+                        .error("parentheses around unary exponentiation base"));
                 }
                 if op == "delete" && matches!(operand, PrivateAccess { .. }) {
                     return Err(self.lex.error("deletable property"));
@@ -862,12 +875,24 @@ impl<'a> Parser<'a> {
                     }
                     self.lex.advance()?;
                     let init = self.lex.mark();
-                    let right = if prec == 1 || prec == 13 {
-                        prec
-                    } else {
-                        prec + 1
+                    // Coalescing takes a bitwise OR operand, not a logical AND operand.
+                    // Leave the next short-circuit operator here to check for a mixed chain.
+                    let right = match prec {
+                        1 | 13 => prec,
+                        3 if op == "??" => 5,
+                        _ => prec + 1,
                     };
                     self.value(right, allow_in)?;
+                    if matches!(prec, 3 | 4)
+                        && matches!(
+                            (op, self.lex.token),
+                            ("??", "&&" | "||") | ("&&" | "||", "??")
+                        )
+                    {
+                        return Err(self
+                            .lex
+                            .error("parentheses between ?? and logical operators"));
+                    }
                     if op == "=" {
                         if let Some(plan) = &mut self.lex.plan {
                             plan.initializer(init);

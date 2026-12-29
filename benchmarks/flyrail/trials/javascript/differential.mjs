@@ -279,7 +279,7 @@ async function checkEscapes(cases) {
     'tag`ok${1}' + escape + '${2}tail`', 'tag`ok${`' + escape + '`}`',
     '`outer${tag`' + escape + '`[1][0]}`',
   ]).map((expr, i) => ({ path: `escape-${i}.js`, source: `${tag}export default ${expr};` }))
-  await checkLiteralValues(files)
+  await checkValues(files)
   checkDiscovery(files.concat(cases.filter(({ family }) =>
     family.startsWith('literal/') || family === 'invalid/token-string' || family === 'invalid/token-template')))
 }
@@ -306,11 +306,62 @@ async function checkNumbers(cases) {
     }
   }
   const files = numbers.map((expr, i) => ({ path: `number-${i}.js`, source: `export default ${expr};` }))
-  await checkLiteralValues(files)
+  await checkValues(files)
   checkDiscovery(files.concat(cases.filter(({ family }) => family === 'invalid/token-number')))
 }
 
-async function checkLiteralValues(files) {
+// Compare side effects as well as values. Constructor examples stay inside an
+// uncalled function: syntax is the question, and no module should be loaded.
+async function checkExpressions(cases) {
+  const expressions = [
+    'a() ?? b() ?? c()', 'a() || b() && c()', 'b() && c() || a()',
+    'a() ?? b() | c()', 'a() ?? b() ? b() && c() : c() || a()', '(a() ?? b(), c() && a())',
+    'x ??= b() || c()', 'x ||= a() ?? b()', 'x &&= b() ?? c()',
+    '++x ** 2', 'x-- ** 2', '--x ** x++', 'x ** -b()', 'x ** -(c() ** 2)',
+    'x ** -b() ** 2', 'x ** ++x ** 2', 'x ** await c()', '(-x ** 2)', 'x **= -b()',
+  ]
+  for (const [first, second] of [['??', '||'], ['??', '&&'], ['||', '??'], ['&&', '??']]) {
+    expressions.push(
+      `a() ${first} b() ${second} c()`, `a() ${first} (b()) ${second} c()`,
+      `a() ${first} b() + 1 /* gap */ ${second} c()`, `a() ${first} b() ${first} b() ${second} c()`,
+      `(a() ${first} b()) ${second} c()`, `a() ${first} (b() ${second} c())`,
+    )
+  }
+  for (const unary of ['+c()', '-c()', '!c()', '~c()', 'typeof c()', 'void c()', 'delete obj.x', 'await c()']) {
+    expressions.push(`${unary} ** 2`, `(${unary}) ** 2`, `2 ** ${unary}`)
+  }
+  const files = expressions.map((expr, i) => ({ path: `operator-${i}.js`, source: `
+    const log = [], obj = { x: 1 };
+    const a = () => (log.push('a'), null), b = () => (log.push('b'), 0), c = () => (log.push('c'), 3);
+    let x = 2;
+    const result = ${expr};
+    export default [result, x, log, 'x' in obj];` }))
+  for (const expr of [
+    'new import("x")', 'new import /* gap */ ("x")', 'new new import("x")', 'new (import("x").C)()',
+    'new await import("x")', 'new (import("x"))()', 'new (await import("x")).C()',
+    'new import.meta.C()', 'new obj.import("x")', 'new C(import("x"))', 'new C[import("x")]()',
+  ]) {
+    files.push({ path: `constructor-${files.length}.js`,
+      source: `async function read() { return ${expr}; } export default typeof read;` })
+  }
+  await checkValues(files)
+  checkDiscovery(files.concat(cases.filter(({ family }) =>
+    family === 'invalid/expression' || family.startsWith('print/'))))
+
+  // V8 14.6 accepts property access after the import call here. Under ECMA-262
+  // §13.3 that is still a CallExpression, not a MemberExpression for `new`.
+  const invalid = ['new import /* gap */ ("x").C()', 'new import("x")[C]'].map((source, i) =>
+    ({ path: `import-member-${i}.js`, source }))
+  const input = JSON.stringify(invalid)
+  const discovery = run('flyrail', input)
+  const output = run('flyrail', input, 0, 'differential')
+  for (const [i, { source }] of invalid.entries()) {
+    assert.equal(discovery[i].ok, false, source)
+    assert.ok(output[i].error, source)
+  }
+}
+
+async function checkValues(files) {
   const output = run('flyrail', JSON.stringify(files), 0, 'differential')
   for (const [i, { source }] of files.entries()) {
     const valid = parses(source)
@@ -339,6 +390,7 @@ const programs = generated()
 checkRegExpLiterals(programs.js)
 await checkEscapes(programs.js)
 await checkNumbers(programs.js)
+await checkExpressions(programs.js)
 for (const [name, files] of Object.entries(programs)) comparable[name] = await compare(name, files, true)
 const rows = Object.entries(results).map(([group, { counts }]) => ({ group, ...counts }))
 console.table(rows, ['group', 'total', 'valid', 'rejected', 'invalid', 'acceptedInvalid', 'disputed', 'badReadable', 'badCompact'])
@@ -364,16 +416,17 @@ for (const [name, family] of Object.entries(results.js.families)) {
 
 for (const name of [
   'invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement',
-  'invalid/token-regexp', 'invalid/token-string', 'invalid/token-template', 'invalid/token-number',
+  'invalid/token-regexp', 'invalid/token-string', 'invalid/token-template', 'invalid/token-number', 'invalid/expression',
 ]) {
   assert.equal(results.js.families[name].acceptedInvalid, 0, name)
 }
 for (const [name, family] of Object.entries(results.js.families)) {
-  if (/^(destructuring|chain|module|slash|literal)\//.test(name)) {
+  if (/^(destructuring|chain|module|slash|literal|print)\//.test(name)) {
     assert.equal(family.executed, family.valid, name)
   }
 }
 assert.equal(results.jsx.families['jsx-invalid-targets'].acceptedInvalid, 0, 'JSX targets')
+assert.equal(results.jsx.families['jsx-invalid-expressions'].acceptedInvalid, 0, 'JSX expressions')
 
 for (const [name, family] of Object.entries(results.jsx.families)) {
   if (family.valid) assert.equal(family.executed, family.valid, name)
