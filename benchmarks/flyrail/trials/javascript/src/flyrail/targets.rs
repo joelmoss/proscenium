@@ -45,7 +45,8 @@ impl Pattern {
 pub(super) enum Shape<'a> {
     Literal(&'a str),
     Name(&'a str),
-    GroupedRequire,
+    // Grouping preserves an identifier reference for delete and require, but not a binding.
+    GroupedName(&'a str),
     Member,
     PrivateAccess {
         optional: bool,
@@ -63,8 +64,8 @@ pub(super) enum Shape<'a> {
 impl Shape<'_> {
     pub fn simple(self) -> bool {
         match self {
-            Name(name) => !reserved(name),
-            GroupedRequire | Member | PrivateAccess { optional: false } => true,
+            Name(name) | GroupedName(name) => !reserved(name),
+            Member | PrivateAccess { optional: false } => true,
             _ => false,
         }
     }
@@ -111,9 +112,8 @@ impl Shape<'_> {
 
     fn grouped(self) -> Self {
         match self {
-            Name("require") | GroupedRequire => GroupedRequire,
-            Literal(_) | PrivateAccess { .. } => self,
-            _ if self.simple() => Member,
+            Name(name) => GroupedName(name),
+            GroupedName(_) | Literal(_) | Member | PrivateAccess { .. } => self,
             _ => Other,
         }
     }

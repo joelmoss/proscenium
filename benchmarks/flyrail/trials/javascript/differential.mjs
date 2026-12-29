@@ -391,6 +391,38 @@ async function checkStatements(cases) {
     family === 'invalid/statement' || family.startsWith('control/') || family === 'throws/module')))
 }
 
+async function checkStrictMode(cases) {
+  const sources = [
+    'return', 'return 1;', 'if (false) { return; }', 'switch (1) { default: return; }',
+    'try {} finally { return 2 }', 'const f = () => { return 1 }; return f();',
+    'class C { static { return; } }', 'function f() { class C { static { return 1; } } }',
+    'function f() { if (true) { return 3 } } export default f();',
+    'function f() { return\n42 } export default f();',
+    'const f = () => { return (1, 2) }; export default f();',
+    'class C { static { this.x = (() => { return 4 })() } m() { return C.x } } export default new C().m();',
+    'async function f() { return await 5 } export default await f();',
+    'function* f() { return 6 } export default f().next();',
+    'let x = 1; ((x)) = 2; ++(x); export default x;',
+    'const f = ((x)) => x;', 'let x; ((x)) => 1;',
+  ]
+  for (const operand of [
+    'x', 'missing', 'π', 'eval', 'arguments', 'require', 'async', 'undefined',
+    'this', 'true', 'false', 'null', '0', 'x.key', '(x).key', 'x["key"]', 'x?.key',
+    'null?.key', 'x[count++ ? "a" : "key"]', '0, x', 'x = 7', 'x && x.key', 'read()',
+  ]) {
+    for (const target of [operand, `(${operand})`, `((/* gap */ ${operand}))`]) {
+      sources.push(`let x = { key: 1 }, count = 0;
+        const read = () => (count++, x);
+        const result = (delete ${target});
+        export default [result, x, count];`)
+    }
+  }
+  const files = sources.map((source, i) => ({ path: `strict-${i}.js`, source }))
+  await checkValues(files)
+  checkDiscovery(files.concat(cases.filter(({ family }) =>
+    family === 'invalid/strict' || family === 'asi/restricted' || family === 'chain/optional')))
+}
+
 async function checkValues(files) {
   const output = run('flyrail', JSON.stringify(files), 0, 'differential')
   for (const [i, { source }] of files.entries()) {
@@ -422,6 +454,7 @@ await checkEscapes(programs.js)
 await checkNumbers(programs.js)
 await checkExpressions(programs.js)
 await checkStatements(programs.js)
+await checkStrictMode(programs.js)
 for (const [name, files] of Object.entries(programs)) comparable[name] = await compare(name, files, true)
 const rows = Object.entries(results).map(([group, { counts }]) => ({ group, ...counts }))
 console.table(rows, ['group', 'total', 'valid', 'rejected', 'invalid', 'acceptedInvalid', 'disputed', 'badReadable', 'badCompact'])
@@ -448,7 +481,7 @@ for (const [name, family] of Object.entries(results.js.families)) {
 for (const name of [
   'invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement',
   'invalid/token-regexp', 'invalid/token-string', 'invalid/token-template', 'invalid/token-number',
-  'invalid/expression', 'invalid/statement',
+  'invalid/expression', 'invalid/statement', 'invalid/strict',
 ]) {
   assert.equal(results.js.families[name].acceptedInvalid, 0, name)
 }

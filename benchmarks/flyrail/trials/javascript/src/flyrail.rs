@@ -425,14 +425,11 @@ impl<'a> Parser<'a> {
                 }
                 return Ok(());
             }
+            "return" if !self.context.returning => {
+                return Err(self.lex.error("return inside a function"));
+            }
             "break" | "continue" | "return" | "throw" => {
                 let keyword = self.lex.advance()?;
-                if keyword == "return"
-                    && !self.context.returning
-                    && self.context.owner == Owner::Initializer
-                {
-                    return Err(self.lex.error("static block statement"));
-                }
                 let argument = !self.lex.line_break && !matches!(self.lex.token, "" | ";" | "}");
                 if keyword == "throw" && !argument {
                     return Err(self.lex.error("throw argument"));
@@ -705,8 +702,10 @@ impl<'a> Parser<'a> {
                         .lex
                         .error("parentheses around unary exponentiation base"));
                 }
-                if op == "delete" && matches!(operand, PrivateAccess { .. }) {
-                    return Err(self.lex.error("deletable property"));
+                if op == "delete"
+                    && matches!(operand, Name(_) | GroupedName(_) | PrivateAccess { .. })
+                {
+                    return Err(self.lex.error("deletable operand"));
                 }
             }
             "yield" => {
@@ -722,9 +721,10 @@ impl<'a> Parser<'a> {
                     self.value(1, allow_in)?;
                 }
             }
-            s if reserved(s)
-                && !matches!(s, "this" | "true" | "false" | "null" | "eval" | "arguments") =>
-            {
+            "this" | "true" | "false" | "null" => {
+                self.lex.advance()?;
+            }
+            s if reserved(s) && !matches!(s, "eval" | "arguments") => {
                 return Err(self.lex.error("expression"));
             }
             s if quoted(s) => {
@@ -763,7 +763,7 @@ impl<'a> Parser<'a> {
             }
             match self.lex.token {
                 "(" if min == 16 => break,
-                "(" if matches!(shape, Name("require") | GroupedRequire) => {
+                "(" if matches!(shape, Name("require") | GroupedName("require")) => {
                     self.dependency("require")?
                 }
                 "(" => self.arguments()?,

@@ -1486,3 +1486,50 @@ identical dependency lists, output bytes, location maps and binding counts.
 **Next experiment:** check the six remaining generated strict mode cases. Reject
 `return` outside functions and `delete` on a bare identifier, even inside nested
 parentheses. Keep function returns and property deletion valid.
+
+## Return and delete in Flyrail modules
+
+The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) rejects
+`return` at module level, including inside blocks, loops and `switch` clauses.
+A class static block cannot return, even inside a function. An arrow or method
+inside the class can return. The trial parses modules, not a CommonJS function
+wrapper. See the ECMAScript rules for [return statements](https://tc39.es/ecma262/multipage/ecmascript-language-statements-and-declarations.html#sec-return-statement).
+
+In strict code, `delete ((x))` is invalid because parentheses preserve the
+identifier reference. `delete ((x).key)` removes a property and `delete (0, x)`
+evaluates a value. Both are valid. The [grouping rules](../../benchmarks/flyrail/trials/javascript/src/flyrail/targets.rs)
+also preserve calls through `((require))` without turning a grouped identifier
+into a legal arrow parameter. See [the delete operator](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-delete-operator).
+
+### Coverage and cost
+
+Discovery and transformation rejected all 21 generated strict mode cases and the
+nine TC39 cases that previously passed. Across 10,376 inputs, invalid programs
+accepted fell from 64 to 49. Six generated JavaScript cases and nine TC39 cases
+changed. The same 25 valid programs were rejected. No correct classification changed.
+
+The [differential runner](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+compares 86 extra examples with V8. Valid examples check the observed result in
+both print modes, including property removal and computed key side effects. All
+4,024 regular execution comparisons, 44 dependency probes, 90 scope probes and
+12 Chromium checks passed. All 1,425 valid modules from eight Rails checkouts
+transformed without executing them.
+
+Median change in native time relative to `49dec91b93` within 21 paired rounds,
+with binary order randomised in each round. Negative means faster.
+
+| Input | Passes per round | Discovery | Compact |
+| --- | ---: | ---: | ---: |
+| 11 fixture JS files | 64 | +4.7% | +1.0% |
+| 10 fixture JSX files | 64 | −0.8% | +2.7% |
+| 64 Rails JS files | 3 | +0.3% | −3.0% |
+| 64 Rails JSX files | 3 | −0.9% | +3.9% |
+| 74 restricted production and optional chain cases | 16 | +1.2% | −1.2% |
+
+The middle half of paired compact timings spanned both faster and slower runs
+on every sample. All five samples kept identical dependency lists, output bytes,
+location maps and binding counts.
+
+**Next experiment:** check duplicate `__proto__` setters in object literals.
+Two generated cases and 13 TC39 cases still pass. Distinguish a second setter
+from a computed key, a method, a shorthand property or a destructuring pattern.

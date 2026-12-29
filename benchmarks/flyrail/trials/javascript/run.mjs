@@ -103,6 +103,9 @@ const probes = [
   ['arrow binding', `const run = ({ require }) => require('hidden'); require('shown')`, ['require:shown']],
   ['default parameter', `const f = (load = require('local'), require) => load()`, []],
   ['parenthesized import', `import(('nested'))`, ['dynamic:nested']],
+  ['grouped require', `function load() { return ((require))('nested') }
+    function hidden(require) { return (require)('local') }
+    delete (require('object')).key`, ['require:nested', 'require:object']],
   ['import binding', `import { load as require } from 'custom'; require('hidden')`, ['static:custom']],
   ['jsx text', `<><X.Button data-x="import('no')">require('no'){/* gap */}</X.Button>{import('yes')}</>`, ['dynamic:yes']],
   ['jsx expression', `const node = <X {...props} child={<Y onClick={() => import('lazy')} />} />`, ['dynamic:lazy']],
