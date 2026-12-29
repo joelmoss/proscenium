@@ -11,6 +11,8 @@ macro_rules! phase {
     };
 }
 
+#[cfg(feature = "rails")]
+mod contexts;
 mod emit;
 mod flyrail;
 mod lexer;
@@ -20,6 +22,8 @@ mod oxc_emit;
 #[cfg(feature = "profile")]
 mod profile;
 mod sourcemap;
+#[cfg(feature = "rails")]
+mod styles;
 
 use oxc_allocator::Allocator;
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
@@ -173,6 +177,18 @@ fn differential<'a>(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "rails")]
+    if env::args().nth(1).as_deref() == Some("rails") {
+        let args = env::args_os().skip(2).collect::<Vec<_>>();
+        let [config, entry, output] = args.as_slice() else {
+            return Err("expected rails CONFIG ENTRY OUTPUT".into());
+        };
+        return linker::rails::build(
+            config.as_ref(),
+            entry.to_str().ok_or("invalid entry")?,
+            output.as_ref(),
+        );
+    }
     if env::args().nth(1).as_deref() == Some("bundle") {
         let mut paths = env::args().skip(2);
         let entry = paths.next().ok_or("expected entry path")?;

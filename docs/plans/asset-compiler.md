@@ -3130,3 +3130,76 @@ To repeat the Linux measurements, place the locked release builds
 linux.py` from the scratch directory. The driver compares JavaScript
 and map hashes across Flyrail versions before timing. Use disposable
 copies: the tools write their outputs inside each graph.
+
+## Rails entries without rewriting imports
+
+The optional `rails` trial built the 60-module layout above directly from
+the checkout. All 60 canonical input paths matched the stock esbuild
+metafile. Every embedded source matched the original file byte for byte.
+No specifiers were edited, and the benchmark never ran application JavaScript.
+
+On the M5 Pro, the native processes alternated order for 12 timed pairs
+after a warmup. The medians include process startup, loading the graph,
+minification and writing files with external JS maps. Flyrail also reads
+its configuration and writes a CSS sibling, empty on these entries.
+Neither time includes a Rails boot or obtaining the configuration.
+
+| Unchanged entry | Flyrail ms | esbuild 0.28.2 ms |
+| --- | ---: | ---: |
+| Layout with 60 modules | 9.735 | 12.482 |
+| Single file A | 5.513 | 5.216 |
+| Single file B | 3.645 | 5.159 |
+
+Only three of the same 21 candidate entries built. The 1.28× result on
+one layout is not a full application speedup. Counting the first error
+per remaining entry, 13 reached dynamic `import()`, one reached `require()`,
+one needed top-level await, one referenced an RJS asset and two could not
+resolve packages. Fixing a first error may expose another. No failing
+graph was timed with a dependency removed or replaced.
+
+### What the trial supports
+
+The [configuration exporter](../../benchmarks/flyrail/trials/javascript/rails_config.rb)
+uses Bundler and Proscenium's adoption, install and stale checks. Two
+checkouts provided live development aliases through Rails runner. The
+other three with candidate entries used Bundler without booting Rails.
+The snapshot is local, contains absolute paths and must be regenerated
+after a dependency or configuration change.
+
+The [loader](../../benchmarks/flyrail/trials/javascript/src/linker/rails.rs)
+resolves root paths, exact aliases, `@rubygems` paths, scoped npm
+subpaths and conditional exports with `oxc_resolver`. Resolution uses
+`browser`, `import`, `proscenium` and the configured environment, with
+`module`, `browser`, `main` as the entry field order. A mapped gem uses
+its [dependency context](../../benchmarks/flyrail/trials/javascript/src/contexts.rs).
+This is a single static graph trial: `unbundle:` targets are included
+in that graph, not published at separate URLs.
+
+The [CSS adapter](../../benchmarks/flyrail/trials/javascript/src/styles.rs)
+uses Lightning CSS to compile stylesheets. A JS import of a CSS module
+gets a default class proxy and named exports. The linker emits one CSS
+file in module evaluation order, once per directly imported stylesheet.
+The caller must load it. This is not the engine's style injection path.
+The probes cover JSX, composition, plain CSS, URL rebasing, and agreement
+with the Ruby class helpers for app and gem files. The JS map describes
+the generated CSS facades, not CSS positions. Proscenium mixins and npm
+exports in CSS `@import` are not implemented.
+
+### Reproduction
+
+From the repository root, with the trial's Node dependencies installed:
+
+```sh
+trial=benchmarks/flyrail/trials/javascript
+cargo build --release --locked --features rails --manifest-path "$trial/Cargo.toml" --target-dir tmp/flyrail-js
+node "$trial/rails.mjs"
+```
+
+From each app checkout, run `bin/rails runner -e development /absolute/path/to/rails_config.rb`
+and save its JSON in a private temporary file. Without Rails aliases use
+`bundle exec ruby /absolute/path/to/rails_config.rb`. From this repository,
+pass one or more such files to `node "$trial/rails.mjs"` for aggregate
+coverage and raw timings. For one build, run
+`tmp/flyrail-js/release/flyrail-js rails CONFIG ENTRY OUTPUT.js` with an
+entry relative to the app root. This writes `OUTPUT.js`, `OUTPUT.js.map`
+and `OUTPUT.css`. The trial does not change the installed Rails engine.

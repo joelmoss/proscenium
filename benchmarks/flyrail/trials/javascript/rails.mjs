@@ -1,0 +1,160 @@
+// The only JavaScript evaluated here is the synthetic graph below. Private
+// checkouts contribute aggregate timings and counts, never paths or diagnostics.
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { runInNewContext } from 'node:vm'
+
+const base = realpathSync(mkdtempSync(join(tmpdir(), 'flyrail-rails-')))
+const output = join(base, 'out.js')
+const bin = resolve(import.meta.dirname, '../../../../tmp/flyrail-js/release', process.platform === 'win32' ? 'flyrail-js.exe' : 'flyrail-js')
+const compile = (config, entry) => spawnSync(bin, ['rails', config, entry, output], { encoding: 'utf8' })
+const read = ext => readFileSync(join(base, `out.${ext}`), 'utf8')
+
+function probes() {
+  function put(path, content) {
+    const file = join(base, path)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content))
+    return file
+  }
+  const config = put('config.json', { root: 'app', gems: { ui: '../ui', 'ui-tools': '../ui/tools' }, contexts: { ui: '.proscenium/packages/ui' },
+    aliases: { theme: '/styles/main.module.css', '/lib/old.js': '/lib/new.js', components: 'unbundle:@rubygems/ui/index' }, conditions: ['development'] })
+  const context = 'app/.proscenium/packages/ui'
+  put('ui/tools/package.json', { peerDependencies: { hoisted: '*' } })
+  put(`${context}/package.json`, { name: '@rubygems/ui', dependencies: { '@scope/color': '*' } })
+  for (const [dir, value] of [['app', 'app'], [context, 'gem']]) {
+    const pkg = `${dir}/node_modules/@scope/color`
+    put(`${pkg}/package.json`, { exports: { './token': { development: './dev.js', default: './other.js' } } })
+    put(`${pkg}/dev.js`, `export default '${value}'`)
+    put(`${pkg}/other.js`, `export default 'wrong condition'`)
+  }
+  put('app/node_modules/choice/package.json', { module: './esm.js', main: './other.js' })
+  put('app/node_modules/choice/esm.js', 'export default 42')
+  put('app/lib/old.js', 'export default 0')
+  put('app/lib/new.js', 'export default 7')
+  put('ui/index.js', `import token from '@scope/color/token'; import s from './gem.module.css'; export const value = [token, s.head]`)
+  const gem = put('ui/gem.module.css', '.head { color: blue }')
+  put('app/styles/reset.css', '@import "./parts/base.css"; .reset{color:black}')
+  put('app/styles/parts/base.css', '.base{background:url(../icon.svg)}')
+  const main = put('app/styles/main.module.css', '.title { color: red } .active { composes: title; display: flex }')
+  put('app/view.js', `import '/styles/reset.css'; import {value} from 'components'; import '/styles/reset.css';
+    import styles, {title} from 'theme'; import app from '@scope/color/token';import old from './lib/old';
+    import choice from 'choice'; export const result = [app, ...value, old, choice, title, styles.title, styles.active]`)
+  const result = compile(config, '/view.js')
+  assert.equal(result.status, 0, result.stderr)
+  const [head, title] = JSON.parse(execFileSync('ruby', ['-rjson', '-rpathname', '-rdigest', '-r' + resolve(import.meta.dirname, '../../../../lib/proscenium/utils.rb'), '-e', `
+    root = Pathname(ARGV.shift)
+    puts JSON.generate(ARGV.map { |file| Proscenium::Utils.css_module_digest(file) + '_' + Proscenium::Utils.css_module_suffix(Pathname(file).relative_path_from(root)) })`, join(base, 'app'), gem, main]))
+  const values = Array.from(runInNewContext(`${read('js')};FlyrailBundle.result`))
+  assert.deepEqual(values.slice(0, 7), ['app', 'gem', `head_${head}`, 7, 42, `title_${title}`, `title_${title}`])
+  assert.equal(values[7], `active_${title} title_${title}`)
+  const css = read('css')
+  assert.equal(css.match(/\.reset\{/g)?.length, 1)
+  assert.ok(css.includes('/styles/icon.svg'), css)
+  const order = ['.base', '.reset', `.head_${head}`, `.title_${title}`].map(s => css.indexOf(s))
+  assert.ok(order.every((n, i) => n >= 0 && (!i || n > order[i - 1])), css)
+  assert.ok(!read('js.map').includes(base))
+  for (const request of ['@scope/color/hidden', '@rubygems/missing/x', '/../../outside.js', '/bad.css']) {
+    put('outside.js', 'export default 1')
+    put('outside.css', '.outside{}')
+    put('app/bad.css', '@import "../outside.css";')
+    put('app/bad.js', `import '${request}'`)
+    assert.notEqual(compile(config, 'bad.js').status, 0, request)
+  }
+  put('app/node_modules/other/item.js', 'export default 9')
+  put(`${context}/node_modules/other/package.json`, { name: 'other' })
+  put('ui/bad.js', `import 'other/item.js'`)
+  assert.notEqual(compile(config, '@rubygems/ui/bad.js').status, 0)
+  put('app/node_modules/hoisted/index.js', 'export default 3')
+  put(`${context}/node_modules/main/index.js`, `export {default} from 'nested'`)
+  put(`${context}/node_modules/main/node_modules/nested/index.js`, 'export default 4')
+  put('ui/tools/node_modules/hoisted/index.js', 'export default 0')
+  put('ui/tools/index.js', `export {default as peer} from 'hoisted'`)
+  put('ui/deps.js', `export {default as hoisted} from 'hoisted'; export {default as nested} from 'main';
+    export {peer} from '/node_modules/@rubygems/ui-tools/index'`)
+  const deps = compile(config, '@rubygems/ui/deps')
+  assert.equal(deps.status, 0, deps.stderr)
+  assert.deepEqual(Array.from(runInNewContext(`${read('js')};[FlyrailBundle.hoisted,FlyrailBundle.nested,FlyrailBundle.peer]`)), [3, 4, 3])
+  assert.equal(read('css'), '')
+  put('app/node_modules/react/package.json', { exports: { './jsx-runtime': { proscenium: './runtime.js', default: './missing.js' } } })
+  put('app/node_modules/react/runtime.js', 'export const jsx = (tag, props) => props.className')
+  put('app/styles/shared.module.css', '.shared { display: flex }')
+  put('app/styles/card.module.css', '.card { composes: shared from \"./shared.module.css\"; color: red }')
+  put('app/card.jsx', `import s from './styles/card.module.css'; export const card = <div className={s.card}/>`)
+  const jsx = compile(config, 'card.jsx')
+  assert.equal(jsx.status, 0, jsx.stderr)
+  const classes = runInNewContext(`${read('js')};FlyrailBundle.card`).split(' ')
+  assert.equal(classes.length, 2)
+  for (const name of classes) assert.ok(read('css').includes(`.${name}{`), name)
+  put('app/.proscenium/installing', '')
+  assert.match(compile(config, 'view.js').stderr, /installation in progress/)
+  console.log('Rails aliases, scoped conditions, context isolation, CSS ordering, Ruby class names and boundaries passed')
+}
+
+function classify(message) {
+  if (/dynamic import|import\.meta|only static/.test(message)) return 'nonstatic'
+  if (/top-level await/.test(message)) return 'async'
+  if (/unknown gem/.test(message)) return 'gem'
+  if (/\.rjs\b/.test(message)) return 'rjs'
+  if (/Cannot find|not found|resolve/i.test(message)) return 'resolution'
+  return 'other'
+}
+
+const native = createRequire(import.meta.resolve('esbuild')).resolve(
+  `@esbuild/${process.platform}-${process.arch}/${process.platform === 'win32' ? 'esbuild.exe' : 'bin/esbuild'}`)
+
+function sample(config, entry, cwd) {
+  const flyrail = () => compile(config, entry)
+  const esbuild = () => spawnSync(native, [entry, '--bundle', '--minify', '--target=esnext', '--jsx=automatic',
+    '--format=iife', '--global-name=FlyrailBundle', '--sourcemap=external', '--log-level=error',
+    `--outfile=${join(base, 'esbuild.js')}`], { cwd, encoding: 'utf8' })
+  const first = flyrail()
+  if (first.error) throw first.error
+  if (first.signal) throw Error(`compiler stopped: ${first.signal}`)
+  if (first.status !== 0) return classify(first.stderr)
+  const modules = Number(first.stdout)
+  assert.ok(Number.isInteger(modules) && modules > 0)
+  const tools = [flyrail]
+  const comparison = esbuild()
+  if (comparison.error) throw comparison.error
+  if (comparison.status === 0) tools.push(esbuild)
+  const times = { flyrail: [], esbuild: [] }
+  for (let i = 0; i < 12; i++) {
+    for (const tool of tools) {
+      const start = performance.now()
+      const result = tool()
+      times[tool.name].push(performance.now() - start)
+      assert.equal(result.status, 0, 'inconsistent application build')
+    }
+    tools.reverse()
+  }
+  return { modules, times, cssBytes: Buffer.byteLength(read('css')) }
+}
+
+function benchmark(config) {
+  config = resolve(config)
+  const { root } = JSON.parse(readFileSync(config))
+  const cwd = resolve(dirname(config), root)
+  const files = execFileSync('git', ['ls-files', '-z', '--', 'app', 'lib'], { cwd, encoding: 'utf8' }).split('\0')
+  const entries = files.filter(p => /(?:\/layouts\/.*|\/application)\.(?:m?js|jsx)$/.test(p) && !/\/(?:node_modules|vendor)\//.test(p))
+  const builds = []
+  const failures = {}
+  for (const entry of entries) {
+    const result = sample(config, entry, cwd)
+    if (typeof result === 'string') failures[result] = (failures[result] || 0) + 1
+    else builds.push(result)
+  }
+  return { candidates: entries.length, builds, failures }
+}
+
+try {
+  const configs = process.argv.slice(2)
+  if (configs.length) console.log(JSON.stringify(configs.map(benchmark)))
+  else probes()
+} finally {
+  rmSync(base, { recursive: true, force: true })
+}

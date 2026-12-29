@@ -1,0 +1,237 @@
+//! Opt-in file trial. Resolve each edge once, before the ordinary static linker sees it.
+use super::{Input, Unit, assemble_ordered, flyrail};
+use crate::{contexts::Contexts, styles};
+use oxc_resolver::{ResolveOptions, Resolver};
+use rayon::prelude::*;
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::{error::Error, fs};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    root: PathBuf,
+    #[serde(default)]
+    aliases: BTreeMap<String, String>,
+    #[serde(default)]
+    gems: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    conditions: Vec<String>,
+    #[serde(default)]
+    contexts: BTreeMap<String, PathBuf>,
+}
+
+struct Project {
+    config: Config,
+    contexts: Contexts,
+    resolver: Resolver,
+}
+
+struct Asset {
+    input: Input,
+    unit: Unit,
+    deps: Vec<PathBuf>,
+    css: Option<String>,
+}
+
+impl Project {
+    fn load(file: &Path) -> Result<Self, Box<dyn Error>> {
+        let mut config: Config = serde_json::from_slice(&fs::read(file)?)?;
+        config.root = file.parent().unwrap().join(&config.root).canonicalize()?;
+        for root in config.gems.values_mut() {
+            *root = config.root.join(&*root).canonicalize()?;
+        }
+        let contexts = Contexts::load(
+            &config.root,
+            &config.gems,
+            std::mem::take(&mut config.contexts),
+        )?;
+        let mut condition_names = std::mem::take(&mut config.conditions);
+        condition_names.extend(["browser", "import", "proscenium"].map(String::from));
+        let resolver = Resolver::new(ResolveOptions {
+            condition_names,
+            main_fields: ["module", "browser", "main"].map(String::from).into(),
+            alias_fields: vec![vec!["browser".into()]],
+            extensions: [".js", ".jsx", ".mjs", ".css"].map(String::from).into(),
+            node_path: false,
+            ..Default::default()
+        });
+        Ok(Self {
+            config,
+            contexts,
+            resolver,
+        })
+    }
+
+    // Canonical paths deduplicate pnpm symlinks. Only logical names reach the map.
+    fn identity<'a>(&'a self, file: &Path) -> Result<(&'a Path, String), String> {
+        let (root, prefix) = match self.contexts.owner(file) {
+            Some((root, name)) => (root, format!("/node_modules/@rubygems/{name}")),
+            None => (self.config.root.as_path(), String::new()),
+        };
+        let suffix = file
+            .strip_prefix(root)
+            .map_err(|_| "outside application and gem roots")?;
+        let suffix = suffix
+            .to_str()
+            .ok_or("non-UTF8 asset path")?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        Ok((root, format!("{prefix}/{suffix}")))
+    }
+
+    fn locate(&self, importer: &Path, request: &str) -> Result<PathBuf, String> {
+        let config = &self.config;
+        // This trial measures the entire graph in one output. `unbundle:` is
+        // a delivery instruction, not part of a package or filesystem name.
+        let request = request.strip_prefix("unbundle:").unwrap_or(request);
+        let relative = request.starts_with("./") || request.starts_with("../");
+        let target = if relative {
+            request
+        } else {
+            config.aliases.get(request).map_or(request, String::as_str)
+        };
+        let target = target.strip_prefix("unbundle:").unwrap_or(target);
+        let stripped = target.trim_start_matches('/');
+        let gem = stripped
+            .strip_prefix("node_modules/")
+            .unwrap_or(stripped)
+            .strip_prefix("@rubygems/");
+        let result = if let Some(spec) = gem {
+            let (name, rest) = spec.split_once('/').unwrap_or((spec, ""));
+            let root = config
+                .gems
+                .get(name)
+                .ok_or_else(|| format!("unknown gem {name}"))?;
+            let found = self
+                .resolver
+                .resolve(root, &format!("./{rest}"))
+                .map_err(|e| e.to_string())?;
+            if !found.path().starts_with(root) {
+                return Err(format!("outside gem {name}"));
+            }
+            found
+        } else if target.starts_with('/') {
+            self.resolver
+                .resolve(&config.root, &format!("./{stripped}"))
+                .map_err(|e| e.to_string())?
+        } else {
+            let (base, installed) =
+                if target.starts_with("./") || target.starts_with("../") || target.starts_with('#')
+                {
+                    (importer.parent().ok_or("missing importer directory")?, None)
+                } else {
+                    self.contexts.package_base(importer, target)?
+                };
+            let found = self
+                .resolver
+                .resolve(base, target)
+                .map_err(|e| e.to_string())?;
+            if installed.is_some_and(|dir| !found.path().starts_with(dir)) {
+                return Err("resolved outside context package".into());
+            }
+            found
+        };
+        if result.query().is_some() || result.fragment().is_some() {
+            return Err(format!("unsupported asset query: {request}"));
+        }
+        let path = result.path();
+        let (_, logical) = self.identity(path)?;
+        if let Some(alias) = config.aliases.get(&logical) {
+            let alias = alias.strip_prefix("unbundle:").unwrap_or(alias);
+            let replaced = self
+                .resolver
+                .resolve(
+                    &config.root,
+                    &format!("./{}", alias.trim_start_matches('/')),
+                )
+                .map_err(|e| e.to_string())?;
+            self.identity(replaced.path())?;
+            return Ok(replaced.path().to_owned());
+        }
+        Ok(path.to_owned())
+    }
+
+    fn load_asset(&self, file: PathBuf) -> Result<Asset, String> {
+        let (root, path) = self.identity(&file)?;
+        let source = fs::read_to_string(&file).map_err(|e| format!("{path}: {e}"))?;
+        let (source, css) = match file.extension().and_then(|ext| ext.to_str()) {
+            Some("css") => {
+                let (js, css) = styles::compile(&file, &path, &source, root, &self.config.root)?;
+                (js, Some(css))
+            }
+            Some("js" | "jsx" | "mjs") => (source, None),
+            _ => return Err(format!("unsupported asset: {path}")),
+        };
+        let mut unit =
+            flyrail::link(&source, path.ends_with(".jsx")).map_err(|e| format!("{path}: {e}"))?;
+        let mut deps = Vec::with_capacity(unit.records.requests.len());
+        for request in &mut unit.records.requests {
+            let resolved = self
+                .locate(&file, request)
+                .map_err(|e| format!("{path}: {request}: {e}"))?;
+            *request = self.identity(&resolved)?.1;
+            deps.push(resolved);
+        }
+        Ok(Asset {
+            input: Input { path, source },
+            unit,
+            deps,
+            css,
+        })
+    }
+}
+
+pub(crate) fn build(config: &Path, entry: &str, output: &Path) -> Result<(), Box<dyn Error>> {
+    if output.extension().is_none_or(|ext| ext != "js") {
+        return Err("expected a .js output path".into());
+    }
+    let project = Project::load(config)?;
+    let entry = project.locate(
+        &project.config.root,
+        &format!("/{}", entry.trim_start_matches('/')),
+    )?;
+    let mut seen = HashSet::from([entry.clone()]);
+    let mut pending = vec![entry];
+    let mut inputs = Vec::new();
+    let mut units = Vec::new();
+    let mut sheets = HashMap::new();
+    while !pending.is_empty() {
+        let batch: Vec<_> = std::mem::take(&mut pending)
+            .into_par_iter()
+            .map(|file| project.load_asset(file))
+            .collect();
+        for asset in batch {
+            let Asset {
+                input,
+                unit,
+                deps,
+                css,
+            } = asset?;
+            for dep in deps {
+                if seen.insert(dep.clone()) {
+                    pending.push(dep);
+                }
+            }
+            if let Some(css) = css {
+                sheets.insert(input.path.clone(), css);
+            }
+            inputs.push(input);
+            units.push(Ok(unit));
+        }
+    }
+    let mut css = String::new();
+    let mut bundle = assemble_ordered(&inputs, units, |path| {
+        if let Some(sheet) = sheets.remove(path) {
+            css.push_str(&sheet);
+            css.push('\n');
+        }
+    })?;
+    bundle.map.finish(&bundle.code, true);
+    let map = bundle.map.json(true)?;
+    fs::write(output.with_added_extension("map"), map)?;
+    fs::write(output.with_extension("css"), css)?;
+    fs::write(output, bundle.code)?;
+    println!("{}", bundle.modules);
+    Ok(())
+}

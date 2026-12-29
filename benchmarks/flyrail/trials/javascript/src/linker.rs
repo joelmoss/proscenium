@@ -1,6 +1,8 @@
 //! Trial only: link a closed, synchronous ES module graph into one strict IIFE.
 //! Shared declarations give cycles native function hoisting and lexical TDZ checks.
 //! Only modules that need their own lexical environment use a suspended generator.
+#[cfg(feature = "rails")]
+pub(super) mod rails;
 mod scope;
 use crate::{Input, flyrail, sourcemap::SourceMap};
 use rayon::{ThreadPool, prelude::*};
@@ -342,6 +344,14 @@ pub fn files(entry: &str, output: &str) -> Result<(), Box<dyn std::error::Error>
 }
 
 fn assemble(inputs: &[Input], units: Vec<Result<Unit, String>>) -> Result<Bundle<'_>, String> {
+    assemble_ordered(inputs, units, |_| {})
+}
+
+fn assemble_ordered<'a>(
+    inputs: &'a [Input],
+    units: Vec<Result<Unit, String>>,
+    mut visit: impl FnMut(&'a str),
+) -> Result<Bundle<'a>, String> {
     phase!(graph_clock);
     let mut paths = HashMap::with_capacity(inputs.len());
     for (id, input) in inputs.iter().enumerate() {
@@ -381,6 +391,7 @@ fn assemble(inputs: &[Input], units: Vec<Result<Unit, String>>) -> Result<Bundle
     let mut order = Vec::with_capacity(graph.len());
     while let Some((id, finish)) = stack.pop() {
         if finish {
+            visit(&graph[id].input.path);
             order.push(id);
             continue;
         }
