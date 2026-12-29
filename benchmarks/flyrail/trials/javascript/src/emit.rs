@@ -1,7 +1,7 @@
 // Trial only. Tokens borrow the input. The parser annotates identifier roles, so the printer
 // never has to infer a declaration from the spelling of a word or parse JavaScript again.
 use crate::lexer::{Names, matches_key};
-use crate::linker::{Binding as Export, Class, Records, Sites, Unit};
+use crate::linker::{Binding as Export, Class, Records, Sites, Unit, letter};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -65,6 +65,7 @@ struct Scope {
     head: u32,        // One-based slot index. Zero ends the chain.
     declarations: u8, // Saturates above the small scope limit.
     short_names: u8,  // Upper bound on letters needed, excluding fixed names.
+    letters: u64,     // Actual one-character bindings after local renaming.
     function: bool,
     body: bool,
 }
@@ -199,6 +200,7 @@ impl<'a> Plan<'a> {
                 head: 0,
                 declarations: 0,
                 short_names: 0,
+                letters: 0,
                 function: true,
                 body: false,
             }],
@@ -317,6 +319,7 @@ impl<'a> Plan<'a> {
             head: 0,
             declarations: 0,
             short_names: 0,
+            letters: 0,
             function,
             body: false,
         });
@@ -535,14 +538,6 @@ impl<'a> Plan<'a> {
             // A plain token can also be a string, which has different escapes.
             if t.role != Role::Plain {
                 name = identifiers.get(name);
-                if let Some(link) = &mut self.link
-                    && (name.starts_with('$') || name.contains('\\'))
-                {
-                    let spelling = crate::lexer::cook(name)?;
-                    link.dollars = link
-                        .dollars
-                        .max(spelling.bytes().take_while(|&b| b == b'$').count());
-                }
                 if t.role != Role::Reference {
                     let target = t.binding_scope(&self.scopes);
                     if target == 1
@@ -637,6 +632,13 @@ impl<'a> Plan<'a> {
             } else {
                 t.short_name(&self.scopes, target, &letters)
             };
+            if target > 1 && self.link.is_some() {
+                if short != 0 {
+                    self.scopes[target].letters |= letter(short);
+                } else if name.len() == 1 {
+                    self.scopes[target].letters |= letter(name.as_bytes()[0]);
+                }
+            }
             names.insert(&mut self.scopes, target, name, (t.role, short));
             t.replacement = short;
             self.bindings += 1;
@@ -680,18 +682,34 @@ impl<'a> Plan<'a> {
                     t.replacement = replacement;
                     if t.role == Role::Reference {
                         self.references += 1;
-                        // Local liveness needs the binding's scope, not the read's scope.
-                        t.scope = scope as u32;
+                        // Liveness needs the local binding's scope. A module patch instead
+                        // needs the use site to see all the locals that could capture it.
+                        if scope != 1 {
+                            t.scope = scope as u32;
+                        }
                     }
                     break;
                 }
                 scope = self.scopes[scope].parent;
+            }
+            if scope == 0 {
+                t.scope = 0; // Free read: reserve even a single letter across the bundle.
             }
         }
         if !self.locals.is_empty() {
             self.prune_locals(identifiers);
         }
         Ok(())
+    }
+
+    fn shadow(&self, token: &Token<'_>) -> u64 {
+        let mut scope = token.scope as usize;
+        let mut mask = 0;
+        while scope > 1 {
+            mask |= self.scopes[scope].letters;
+            scope = self.scopes[scope].parent;
+        }
+        mask
     }
 
     fn helper(&self, out: &mut String, index: usize, compact: bool) {
@@ -831,16 +849,19 @@ impl<'a> Plan<'a> {
                                 // Keep import assignment a runtime TypeError, including
                                 // updates and destructuring, without mutating its owner.
                                 out.push_str("({get v(){return ");
-                                sites.put(&mut out, s);
+                                sites.put(&mut out, s, self.shadow(t));
                                 out.push_str("}}).v");
                             } else {
-                                sites.put(&mut out, s);
+                                sites.put(&mut out, s, self.shadow(t));
                             }
                         } else {
                             out.push(char::from(t.replacement));
                         }
                     } else {
-                        if self.link.is_some() && t.role != Role::Plain && s.len() > 1 {
+                        if self.link.is_some()
+                            && t.role != Role::Plain
+                            && (s.len() > 1 || t.scope == 0)
+                        {
                             sites.reserved.push((out.len(), s.len()));
                         }
                         out.push_str(s);
@@ -849,7 +870,7 @@ impl<'a> Plan<'a> {
                 Text::Default => {
                     let function = self.link.as_ref().unwrap().anonymous_function;
                     out.push_str(if function { " " } else { "const " });
-                    sites.put(&mut out, "*default*");
+                    sites.put(&mut out, "*default*", self.shadow(t));
                     if !function {
                         out.push_str("={default:");
                     }
@@ -895,7 +916,7 @@ impl<'a> Plan<'a> {
                     }
                 }
                 Text::Runtime(h) if self.link.is_some() => {
-                    sites.put(&mut out, RUNTIME[*h as usize])
+                    sites.put(&mut out, RUNTIME[*h as usize], self.shadow(t))
                 }
                 Text::Runtime(h) => self.helper(&mut out, *h as usize, compact),
                 Text::Layout(_) => unreachable!(),

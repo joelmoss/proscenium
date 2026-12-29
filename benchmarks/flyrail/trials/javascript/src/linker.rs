@@ -24,7 +24,6 @@ pub struct Records {
     pub stars: Vec<usize>,
     pub isolated: bool,
     pub functions: Vec<String>,
-    pub dollars: usize,
     pub anonymous_function: bool,
     pub runtime: Option<usize>,
     pub removable: Vec<Range<usize>>,
@@ -45,10 +44,33 @@ pub struct Class {
 #[derive(Default)]
 pub struct Sites {
     names: BTreeMap<String, usize>,
-    patches: Vec<(usize, usize)>,
+    patches: Vec<Patch>,
     // Byte offset and width of an unrenamed binding or free name in the compact body.
     pub reserved: Vec<(usize, usize)>,
     parts: Vec<Part>,
+}
+
+struct Patch {
+    offset: usize,
+    slot: usize,
+    // Single-character bindings visible at this use, including enclosing closures.
+    shadow: u64,
+}
+
+const DIGITS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ$_0123456789";
+const FIRST: usize = DIGITS.len() - 10;
+
+pub fn letter(byte: u8) -> u64 {
+    const MASKS: [u64; 256] = {
+        let mut masks = [0; 256];
+        let mut i = 0;
+        while i < FIRST {
+            masks[DIGITS[i] as usize] = 1 << i;
+            i += 1;
+        }
+        masks
+    };
+    MASKS[byte as usize]
 }
 
 struct Part {
@@ -72,7 +94,7 @@ impl Sites {
         }
     }
 
-    pub fn put(&mut self, out: &mut String, name: &str) {
+    pub fn put(&mut self, out: &mut String, name: &str, shadow: u64) {
         let slot = match self.names.get(name) {
             Some(slot) => *slot,
             None => {
@@ -81,7 +103,11 @@ impl Sites {
                 slot
             }
         };
-        self.patches.push((out.len(), slot));
+        self.patches.push(Patch {
+            offset: out.len(),
+            slot,
+            shadow,
+        });
         // Keep token separation correct until the final spelling is known.
         out.push('$');
     }

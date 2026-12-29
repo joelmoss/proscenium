@@ -5,31 +5,6 @@ use shake::{Reachable, Target};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 
-// Every generated binding starts with more dollars than any identifier in the
-// graph, including free reads, escaped names and nested parameters. The local
-// minifier generates single letters, so it cannot capture a linked import.
-struct Names {
-    prefix: String,
-    next: usize,
-}
-
-impl Names {
-    fn fresh(&mut self) -> String {
-        const DIGITS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$";
-        let mut n = self.next;
-        self.next += 1;
-        let mut name = self.prefix.clone();
-        loop {
-            name.push(char::from(DIGITS[n % DIGITS.len()]));
-            n /= DIGITS.len();
-            if n == 0 {
-                return name;
-            }
-            n -= 1;
-        }
-    }
-}
-
 struct Scope {
     slots: Vec<String>,
     generator: Option<String>,
@@ -37,23 +12,11 @@ struct Scope {
 }
 
 impl Scope {
-    fn new(module: &Module<'_>, reachable: &Reachable, names: &mut Names) -> Self {
-        let unit = &module.unit;
-        let mut slots = vec![String::new(); unit.sites.names.len()];
-        for (name, &slot) in &unit.sites.names {
-            if !reachable.live[slot] || unit.records.imports.contains_key(name) {
-                continue;
-            }
-            slots[slot] = if unit.records.isolated && name != "*default*" {
-                name.clone()
-            } else {
-                names.fresh()
-            };
-        }
+    fn new(module: &Module<'_>, reachable: &Reachable) -> Self {
         Self {
-            slots,
-            generator: unit.records.isolated.then(|| names.fresh()),
-            namespace: reachable.exports.as_ref().map(|_| names.fresh()),
+            slots: vec![String::new(); module.unit.sites.names.len()],
+            generator: module.unit.records.isolated.then(String::new),
+            namespace: reachable.exports.as_ref().map(|_| String::new()),
         }
     }
 
@@ -74,13 +37,14 @@ impl Scope {
         let unit = &mut module.unit;
         let mut cursor = 0;
         let mut locations = unit.locations.iter_mut().peekable();
-        for &(offset, slot) in &unit.sites.patches {
+        for patch in &unit.sites.patches {
+            let offset = patch.offset;
             let shift = code.len() - start - cursor;
             while locations.peek().is_some_and(|point| point[0] <= offset) {
                 locations.next().unwrap()[0] += shift;
             }
             code.push_str(&unit.body[cursor..offset]);
-            code.push_str(&self.slots[slot]);
+            code.push_str(&self.slots[patch.slot]);
             cursor = offset + 1;
         }
         let shift = code.len() - start - cursor;
@@ -151,11 +115,6 @@ pub(super) fn emit<'a>(
     mut graph: Vec<Module<'a>>,
     order: Vec<usize>,
 ) -> Result<Bundle<'a>, String> {
-    let dollars = graph.iter().map(|m| m.unit.records.dollars).max().unwrap();
-    let mut names = Names {
-        prefix: "$".repeat(dollars + 1),
-        next: 0,
-    };
     let mut reachable = shake::trace(&graph, &order)?;
     let mut removed = 0;
     let mut trimmed = 0;
@@ -164,11 +123,9 @@ pub(super) fn emit<'a>(
         let (whole, bodies) = shake::prune(&mut module.unit, uses);
         removed += whole;
         trimmed += bodies;
-        scopes.push(Scope::new(module, uses, &mut names));
+        scopes.push(Scope::new(module, uses));
     }
-    let namespace = names.fresh();
-    let rename = names.fresh();
-    let restore = names::preserve(&graph, &reachable, &mut scopes, &rename)?;
+    let (namespace, rename) = names::allocate(&graph, &reachable, &mut scopes)?;
     for (id, uses) in reachable.iter().enumerate() {
         for &(slot, target) in &uses.imports {
             if uses.live[slot] {
@@ -202,12 +159,8 @@ pub(super) fn emit<'a>(
     }
     let mut map = SourceMap::default();
     let mut wrappers = 0;
-    if restore {
-        write!(
-            code,
-            "const {rename}=(f,n)=>Object.defineProperty(f,'name',{{value:n}});"
-        )
-        .unwrap();
+    if !rename.is_empty() {
+        write!(code, "const {rename}{};", names::RENAME).unwrap();
     }
     for (id, (scope, module)) in scopes.iter().zip(&mut graph).enumerate() {
         if let Some(g) = &scope.generator {

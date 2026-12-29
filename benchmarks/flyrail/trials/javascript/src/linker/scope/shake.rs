@@ -109,12 +109,12 @@ pub(super) fn trace(graph: &[Module<'_>], order: &[usize]) -> Result<Vec<Reachab
         let uses = |range: Range<usize>| {
             sites.patches[range]
                 .iter()
-                .map(|&(_, slot)| Target::Slot(id, slot))
+                .map(|patch| Target::Slot(id, patch.slot))
         };
         if !unit.records.isolated {
             for part in &sites.parts {
                 pending.extend(uses(cursor..part.patches.start));
-                let slot = sites.patches[part.patches.start].1;
+                let slot = sites.patches[part.patches.start].slot;
                 edges[slot].extend(uses(part.patches.start + 1..part.patches.end));
                 cursor = part.patches.end;
             }
@@ -159,7 +159,7 @@ pub(super) fn prune(unit: &mut Unit, uses: &mut Reachable) -> (usize, usize) {
         let class = &unit.records.classes[index];
         dead[class.part].bytes = class.body.clone();
     }
-    dead.retain(|part| !uses.live[sites.patches[part.patches.start].1]);
+    dead.retain(|part| !uses.live[sites.patches[part.patches.start].slot]);
     if dead.is_empty() {
         return (0, 0);
     }
@@ -204,7 +204,7 @@ pub(super) fn prune(unit: &mut Unit, uses: &mut Reachable) -> (usize, usize) {
         }
     };
     let mut patches = filter();
-    sites.patches.retain_mut(|(at, _)| patches(at));
+    sites.patches.retain_mut(|patch| patches(&mut patch.offset));
     let mut reserved = filter();
     sites.reserved.retain_mut(|(at, _)| reserved(at));
     let mut locations = filter();

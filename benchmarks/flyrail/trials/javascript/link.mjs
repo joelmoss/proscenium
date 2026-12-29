@@ -7,6 +7,7 @@ import { SourceMap } from 'node:module'
 import { availableParallelism, platform, tmpdir } from 'node:os'
 import { join, posix, resolve } from 'node:path'
 import { SourceTextModule, createContext, runInContext } from 'node:vm'
+import { parseSync } from '@swc/core'
 import * as esbuild from 'esbuild'
 import { build, run } from './run.mjs'
 
@@ -18,9 +19,91 @@ const timeout = 5000
 const attempt = `export const attempt = read => { try { return read() } catch (error) { return error.name } }`
 const state = `log.push('state'); export let count = 1; export const bump = (by = 1) => { count += by; return count }`
 
+const letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ$_'
+const free = [...letters].filter(c => c !== 't').map(c => `typeof ${c}`).join(',')
+
+// Leave one short spelling available. Neither alias individually outweighs warm. Together
+// they do, unless a closure reading the second alias would capture that spelling.
+function allocationCase(shadowed) {
+  const repeat = (name, count) => Array(count).fill(name).join(',')
+  return {
+    name: `frequency through aliases, ${shadowed ? 'captured' : 'available'} short name`,
+    files: {
+      'entry.js': `
+        import { left } from './left.js'; import { right } from './right.js';
+        const warm = 201;
+        const unrelated = t => t * 2;
+        export const result = [[${free}], unrelated(5), ${repeat('warm', 8)}, left(), right(7)()];`,
+      'left.js': `import { hot as first } from './data.js'; export const left = () => [${repeat('first', 6)}]`,
+      'right.js': `import { alias as second } from './barrel.js';
+        export const right = ${shadowed ? 'parameter' : 'x'} => () => [${shadowed ? 'parameter' : 'x'}, ${repeat('second', 6)}]`,
+      'barrel.js': `export { hot as alias } from './data.js'`,
+      'data.js': `export const hot = 202`,
+    },
+    probe: 'B.result',
+    inspect(code) {
+      const script = parseSync(code, { syntax: 'ecmascript' })
+      const body = script.body[0].declarations[0].init.callee.expression.body.stmts
+      const declarations = body.flatMap(stmt => stmt.declarations ?? [])
+      const width = value => declarations.find(decl => decl.init?.value === value).id.value.length
+      assert.equal(width(shadowed ? 201 : 202), 1, 'the highest frequency eligible binding should fit in one byte')
+      assert.ok(width(shadowed ? 202 : 201) > 1)
+    },
+  }
+}
+
 // The first file is the entry. Modules append to a global log; the probe then reads the entry
 // namespace B in strict code. `reference` replaces a source which V8 cannot parse.
 const cases = [
+  allocationCase(false),
+  allocationCase(true),
+
+  { name: 'all short names shadowed inside nested defaults and a class', files: {
+    'entry.js': `
+      import { answer } from './values.js';
+      const make = (${[...letters].join(',')}) => class View {
+        field = answer;
+        read(get = () => answer) { try { throw answer } catch (caught) { return [caught, get(), this.field, a, t] } }
+      };
+      const View = make(${[...letters].map((_, i) => i).join(',')});
+      export const result = new View().read();`,
+    'values.js': `export const answer = 824;`,
+  }, probe: 'B.result' },
+
+  { name: 'short names cannot capture namespace or generator references', files: {
+    'entry.js': `
+      import * as values from './values.js'; import { read } from './isolated.js';
+      const fetch = (${[...letters].join(',')}) => [values.answer, read(), read.name];
+      export const result = fetch(7);`,
+    'values.js': `export const answer = 314;`,
+    'isolated.js': `
+      import { answer } from './values.js';
+      using a = { [Symbol.dispose]() { log.push('disposed') } };
+      export function read() { return answer }`,
+  }, probe: 'B.result' },
+
+  { name: 'a hoisted var avoids inner lexical declarations even at the write site', files: {
+    'entry.js': `
+      { const t = 12; var result = t + 3; log.push(t) }
+      export { result };
+      export const reads = [${free}, result, result, result];`,
+  }, probe: '[B.result, B.reads]' },
+
+  { name: 'JSX runtime references avoid parameter capture', files: {
+    'entry.jsx': `export const view = (${[...letters].join(',')}) => <section><p>{a}</p><p>{t}</p></section>`,
+    'react/jsx-runtime': `export const jsx = (type, props) => [type, props.children]; export { jsx as jsxs }`,
+  }, reference: { 'entry.jsx': `export const view = (a, ...rest) => ['section', [['p', a], ['p', rest[18]]]]` },
+    probe: 'B.view(...Array.from({length:54}, (_, i) => i))' },
+
+  { name: 'wide graph skips reserved words, escaped free names and unrenamed locals', files: {
+    'entry.js': `
+      import { value } from './local.js';
+      ${Array.from({ length: 900 }, (_, i) => `const item${i} = ${i};`).join('')}
+      export const all = [${Array.from({ length: 900 }, (_, i) => `item${i}`).join(',')}];
+      export const result = [typeof \\u0061a, typeof ab, typeof ac, value()];`,
+    'local.js': `function longer() { return 42 } export function value() { function da() { return longer() } return da() }`,
+  }, probe: '[B.all, B.result]' },
+
   { name: 'shared state through a diamond', files: {
     'entry.js': `
       import { left } from './left.js'; import { right } from './right.js'; import { count, bump } from './state.js';
@@ -707,11 +790,12 @@ function bundle(files) {
 }
 
 async function checkCases() {
-  for (const { name, files, reference = {}, throws, probe, absent = [] } of cases) {
+  for (const { name, files, reference = {}, throws, probe, absent = [], inspect } of cases) {
     const expected = observe(await native(list({ ...files, ...reference })), probe)
     assert.equal(expected.throws, throws, `${name}: unexpected native outcome`)
     const { code } = bundle(list(files))
     assert.deepEqual(observe(execute(code), probe), expected, name)
+    inspect?.(code)
     for (const literal of absent) assert.ok(!code.includes(literal), `${name}: retained ${literal}`)
   }
 }
