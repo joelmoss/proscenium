@@ -470,11 +470,64 @@ async function checkPrototypeSetters(cases) {
     String.raw`class A { constructor() {} c\u006fnstructor() {} }`,
     String.raw`class A { static prot\u006ftype() {} }`,
     String.raw`class C { __pr\u006fto__() { return 4 } } export default new C().__proto__();`,
+    String.raw`export default ({get \u005f_proto__(){return 4}}).__proto__;`,
+    String.raw`let v; const o = {set \u0078(n){v = n}}; o.x = 5; export default v;`,
+    String.raw`export default await ({async \u0078(){return 6}}).x();`,
+    String.raw`class C {static \u0078(){return 7}} export default C.x();`,
   )
   const files = sources.map((source, i) => ({ path: `prototype-${i}.js`, source }))
   await checkValues(files)
   checkDiscovery(files.concat(cases.filter(({ family }) =>
     family === 'invalid/object-literal' || family.startsWith('object/') || family.startsWith('destructuring/'))))
+}
+
+function suspensionFamily(name) {
+  return /^suspend\/(await|top-level-await|yield|async-yield|details)$/.test(name)
+}
+
+async function checkSuspension(cases) {
+  const sources = [
+    'yield: ;', 'next: yield: ;', 'await: ;', 'function* g() { yield: break yield; }',
+    'eval: { break eval; } arguments: { break arguments; } export default 1;',
+    'const f = (x = async () => await 3) => x(); export default await f();',
+    'const f = async (x = function* () { yield 4 }) => [...x()]; export default await f();',
+    'const f = (x = { async m() { return await 5 } }) => x.m(); export default await f();',
+    'const f = (x = class { *m() { yield 6 } }) => [...new x().m()]; export default f();',
+    'const f = (x = class { [await 1]() {} }) => x;',
+    'const f = (x = { [await 1]() {} }) => x;',
+    'const async = x => x; export default async(await 7);',
+    'await 1; const f = (x = 2) => x; export default f();',
+    'function* g() { yield 1; const f = (x = 2) => x; yield f(); } export default [...g()];',
+    'function* g() { const async = x => x; return async(yield 1); } const i = g(); export default [i.next(), i.next(2)];',
+  ]
+  for (const expr of ['yield', 'yield 1', 'yield* [1]', 'await 1']) {
+    for (const param of [`x = ${expr}`, `{x = ${expr}}`, `[x = ${expr}]`, `{[${expr}]: x}`, `x = f((${expr}))`]) {
+      for (const prefix of ['', 'async ']) {
+        sources.push(`async function* g() { const f = ${prefix}(${param}) => x; }`)
+      }
+    }
+  }
+  for (const op of ['+', '*', '**', '&&', '||', '??', '===', '<', '|', '<<']) {
+    for (const rhs of ['yield 2', '(yield 2)']) {
+      sources.push(`function* g() { return 1 ${op} ${rhs} }
+        const it = g(); export default [it.next(), it.next(3)];`)
+    }
+  }
+  for (const gap of ['', ' ', '/**/', '\r', '\n', '\r\n', '\u2028', '\u2029', '/*\n*/', '// stop\n']) {
+    sources.push(`function* g() { yield${gap}* [1, 2] } export default [...g()];`)
+  }
+  for (const body of [
+    'yield*\n[1, 2]', 'yield\n+1; yield 2', 'yield\n(1); yield 2', 'yield\n, yield 3',
+    'yield\n/abc/.test("abc"); yield 4', 'yield yield 1', 'yield* (yield [1, 2])',
+    'return true ? yield 1 : yield 2', 'let x; x = yield 2; return x', 'return !(yield 2)',
+    'return !yield 2', 'return typeof yield 2', 'return (yield 1) * 2',
+  ]) {
+    sources.push(`function* g() { ${body} }
+      const it = g(); export default [it.next(), it.next([3]), it.next(4), it.next()];`)
+  }
+  const files = sources.map((source, i) => ({ path: `suspension-${i}.js`, source }))
+  await checkValues(files)
+  checkDiscovery(files.concat(cases.filter(({ family }) => suspensionFamily(family))))
 }
 
 async function checkValues(files) {
@@ -510,6 +563,7 @@ await checkExpressions(programs.js)
 await checkStatements(programs.js)
 await checkStrictMode(programs.js)
 await checkPrototypeSetters(programs.js)
+await checkSuspension(programs.js)
 for (const [name, files] of Object.entries(programs)) comparable[name] = await compare(name, files, true)
 const rows = Object.entries(results).map(([group, { counts }]) => ({ group, ...counts }))
 console.table(rows, ['group', 'total', 'valid', 'rejected', 'invalid', 'acceptedInvalid', 'disputed', 'badReadable', 'badCompact'])
@@ -536,12 +590,12 @@ for (const [name, family] of Object.entries(results.js.families)) {
 for (const name of [
   'invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement',
   'invalid/token-regexp', 'invalid/token-string', 'invalid/token-template', 'invalid/token-number',
-  'invalid/expression', 'invalid/statement', 'invalid/strict', 'invalid/object-literal',
+  'invalid/expression', 'invalid/statement', 'invalid/strict', 'invalid/object-literal', 'invalid/suspend',
 ]) {
   assert.equal(results.js.families[name].acceptedInvalid, 0, name)
 }
 for (const [name, family] of Object.entries(results.js.families)) {
-  if (/^(destructuring|chain|module|slash|literal|print|control|throws|object)\//.test(name)) {
+  if (suspensionFamily(name) || /^(destructuring|chain|module|slash|literal|print|control|throws|object)\//.test(name)) {
     assert.equal(family.executed, family.valid, name)
   }
 }

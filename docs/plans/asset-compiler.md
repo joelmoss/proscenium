@@ -1585,3 +1585,58 @@ The local shorthand example that changed output is outside the timing samples.
 **Next experiment:** check `yield` and `await` in arrow parameters, `yield` as a
 label or a binary operand, and a line break before the `*` in `yield*`. These
 account for four generated cases and 13 TC39 cases.
+
+## Yield and await in Flyrail
+
+The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/targets.rs)
+waits for `=>` before treating parentheses as arrow parameters. That lets
+`async(await x)` call a function named `async`, but rejects `async (a = await x) => a`.
+It tracks `yield` and `await` in the enclosing function. A nested function body
+can use them without invalidating an outer parameter list. Computed property keys
+in a parameter still belong to the outer context. See the ECMAScript rules for
+[arrows](https://tc39.es/ecma262/multipage/ecmascript-language-functions-and-classes.html#sec-arrow-function-definitions)
+and [async arrows](https://tc39.es/ecma262/multipage/ecmascript-language-functions-and-classes.html#sec-async-arrow-function-definitions).
+
+A generator can use `1 + (yield 2)` but not `1 + yield 2`. A line break between
+`yield` and `*` ends the yield expression, even inside a comment. A line break
+after `*` is legal. The parser also rejects `yield` as a label in modules. See
+[generator syntax](https://tc39.es/ecma262/multipage/ecmascript-language-functions-and-classes.html#sec-generator-function-definitions).
+
+The [compact printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs)
+now keeps a space before an escaped property name after `get`, `set`, `async`
+or `static`. Without it, `get \u0061()` would become a method named `geta`
+instead of a getter for `a`.
+
+### Coverage and cost
+
+Both discovery and transformation rejected the four generated and 13 TC39
+programs that previously passed. Across 10,376 inputs, invalid programs accepted
+fell from 34 to 17. The same 25 valid inputs were rejected. No previously correct
+classification changed.
+
+The [differential runner](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+checks 98 additional generator and async examples and four escaped property names
+against V8. All 4,024 regular execution comparisons, 46 dependency probes, 90 scope
+probes and 12 Chromium checks passed. All 1,425 valid modules across eight Rails
+checkouts transformed without executing them.
+
+Median change in native time relative to `621897c3c9` within 21 paired rounds,
+with binary order randomised in each round. Positive means slower.
+
+| Input | Passes per round | Discovery | Compact |
+| --- | ---: | ---: | ---: |
+| 11 fixture JS files | 64 | +3.4% | +0.4% |
+| 10 fixture JSX files | 64 | +2.0% | +0.1% |
+| 64 Rails JS files | 3 | +1.5% | +0.6% |
+| 64 Rails JSX files | 3 | +1.0% | +0.8% |
+| 86 generator and async cases | 16 | +2.0% | +0.4% |
+
+Discovery took longer in 16 of 21 rounds on the generator and async sample.
+The middle half of paired compact timings included both faster and slower runs
+on all five samples. Those samples kept identical dependency lists, output bytes,
+location maps and binding counts.
+
+**Next experiment:** check declaration conflicts in blocks, switch clauses and
+catch bodies, and reject an async function declaration as the unbraced body of
+an `if`. These account for all eight remaining invalid generated JavaScript
+inputs and five TC39 cases.

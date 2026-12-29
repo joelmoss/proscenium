@@ -161,6 +161,7 @@ impl<'a> Parser<'a> {
     // Only `=>` distinguishes parameters from grouping or a call to an identifier named async.
     pub(super) fn parentheses(&mut self, asynchronous: bool) -> Result<Shape<'a>> {
         let start = self.edges.len();
+        let open = self.lex.offset();
         self.lex.expect("(")?;
         let mut params = Pattern::EMPTY;
         let mut simple = true;
@@ -186,6 +187,12 @@ impl<'a> Parser<'a> {
             grouping &= self.lex.token != ")";
         }
         if self.lex.token == "=>" {
+            if self.context.last_suspend > open {
+                return Err(format!(
+                    "yield or await in arrow parameters at byte {}",
+                    self.context.last_suspend
+                ));
+            }
             if !params.binding() {
                 return Err(self.lex.error("arrow parameters"));
             }

@@ -103,6 +103,11 @@ const probes = [
   ['arrow binding', `const run = ({ require }) => require('hidden'); require('shown')`, ['require:shown']],
   ['default parameter', `const f = (load = require('local'), require) => load()`, []],
   ['parenthesized import', `import(('nested'))`, ['dynamic:nested']],
+  ['suspension', `async function* load() {
+    yield* require('items'); yield await import('lazy')
+    const read = (f = async () => await import('nested')) => f()
+    return (yield require('last')) + 1
+  }`, ['require:items', 'dynamic:lazy', 'dynamic:nested', 'require:last']],
   ['prototype keys', `const o = { __proto__: require('base'), ['__proto__']: import('own') };
     let a, b; ({ __proto__: a, "__proto__": b } = require('source'))`,
     ['require:base', 'dynamic:own', 'require:source']],

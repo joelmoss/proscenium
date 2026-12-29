@@ -312,7 +312,11 @@ impl<'a> Parser<'a> {
             label if identifier(label) && self.lex.rest.trim_start().starts_with(':') => {
                 let start = self.targets.len();
                 while identifier(self.lex.token) && self.lex.rest.trim_start().starts_with(':') {
-                    let label = self.lex.advance()?;
+                    let label = self.lex.token;
+                    if reserved(label) && !matches!(label, "eval" | "arguments") {
+                        return Err(self.lex.error("label identifier"));
+                    }
+                    self.lex.advance()?;
                     self.lex.expect(":")?;
                     if self.targets[self.target_base..]
                         .iter()
@@ -691,6 +695,9 @@ impl<'a> Parser<'a> {
                 if min == 16 {
                     return Err(self.lex.error("constructor expression"));
                 }
+                if self.lex.token == "await" {
+                    self.context.last_suspend = self.lex.offset();
+                }
                 let op = self.lex.advance()?;
                 let operand = self.expression(15)?;
                 if matches!(op, "++" | "--") {
@@ -712,13 +719,21 @@ impl<'a> Parser<'a> {
                 if !matches!(self.context.kind, Kind::Generator | Kind::AsyncGenerator) {
                     return Err(self.lex.error("generator context"));
                 }
+                if min > 1 {
+                    return Err(self.lex.error("parenthesized yield expression"));
+                }
+                self.context.last_suspend = self.lex.offset();
                 self.lex.advance()?;
-                let delegated = !self.lex.line_break && self.lex.eat("*")?;
-                if delegated
-                    || (!self.lex.line_break
-                        && !matches!(self.lex.token, ";" | "}" | "" | "," | ")" | "]" | ":"))
+                if !self.lex.line_break
+                    && !matches!(self.lex.token, ";" | "}" | "" | "," | ")" | "]" | ":")
                 {
+                    self.lex.eat("*")?;
                     self.value(1, allow_in)?;
+                }
+                // Yield is an assignment expression. Only a sequence can continue it;
+                // in particular, a star after a line break cannot be multiplication.
+                if min > 0 || self.lex.token != "," {
+                    return Ok(Other);
                 }
             }
             "this" | "true" | "false" | "null" => {

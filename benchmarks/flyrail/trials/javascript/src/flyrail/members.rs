@@ -42,6 +42,9 @@ pub(super) struct Context {
     pub owner: Owner,
     pub kind: Kind,
     pub returning: bool,
+    // A parenthesized expression may turn out to be an arrow parameter list.
+    // Restoring the enclosing context also hides suspensions in nested functions.
+    pub last_suspend: usize,
 }
 
 impl Context {
@@ -49,11 +52,13 @@ impl Context {
         owner: Owner::Module,
         kind: Kind::Async,
         returning: false,
+        last_suspend: 0,
     };
     const INITIALIZER: Self = Self {
         owner: Owner::Initializer,
         kind: Kind::Plain,
         returning: false,
+        last_suspend: 0,
     };
 
     pub fn asynchronous(self) -> bool {
@@ -424,6 +429,7 @@ impl<'a> Parser<'a> {
             owner,
             kind: Kind::Plain,
             returning: true,
+            last_suspend: 0,
         };
         self.scope(true, binds, |p| {
             p.lex.expect("(")?;
