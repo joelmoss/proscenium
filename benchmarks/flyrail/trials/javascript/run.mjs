@@ -259,6 +259,12 @@ const expressionProbe = {
 }
 
 const scopeProbes = [
+  [`function read() {
+      const first = (local = later) => local + later;
+      const second = (local = later + 1) => () => local + later;
+      { var later = 7 }
+      return [first(), second()()];
+    } export default read()`, [14, 15]],
   [`function update(source) {
       let hits = 0;
       const key = () => (hits++, 'count');
@@ -380,7 +386,10 @@ function validateLocations(input, result) {
       assert.ok(result[mode].includes(`const ${component}`))
       const atUnicode = source.indexOf('second.props.children')
       const [access] = locations.find(([, offset]) => offset === atUnicode)
-      assert.equal(output.subarray(access, access + 6).toString(), 'second')
+      const binding = source.indexOf('second, outer')
+      const [declared] = locations.find(([, pos]) => pos === binding)
+      const second = output.subarray(declared).toString().split(',')[0]
+      assert.equal(output.subarray(access).toString().split('.')[0], second)
     }
   }
 }

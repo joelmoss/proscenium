@@ -133,11 +133,16 @@ impl<'a> Parser<'a> {
     }
 
     fn end(&mut self) -> Result<()> {
-        if self.lex.eat(";")? || self.lex.line_break || matches!(self.lex.token, "}" | "") {
-            Ok(())
-        } else {
-            Err(self.lex.error("end of statement"))
+        if self.lex.eat(";")? || matches!(self.lex.token, "}" | "") {
+            return Ok(());
         }
+        if !self.lex.line_break {
+            return Err(self.lex.error("end of statement"));
+        }
+        if let Some(plan) = &mut self.lex.plan {
+            plan.implicit_semicolon();
+        }
+        Ok(())
     }
 
     fn block_scope(&mut self, body: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
@@ -416,7 +421,9 @@ impl<'a> Parser<'a> {
                         }
                         let role = if identifier(p.lex.token) {
                             if let Some(plan) = &mut p.lex.plan {
-                                plan.catch_parameter(p.lex.token);
+                                // In catch (x) { var x = value }, var declares a function
+                                // binding but the initializer writes to the catch binding.
+                                plan.preserve(p.lex.token);
                             }
                             Role::Binding
                         } else {

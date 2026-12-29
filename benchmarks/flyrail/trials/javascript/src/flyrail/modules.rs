@@ -132,6 +132,13 @@ impl<'a> Parser<'a> {
         at: usize,
     ) -> Result<()> {
         self.blocks.declare(name, role, at)?;
+        if decl == Declaration::Exported
+            && matches!(role, Role::Var | Role::Lexical)
+            && let Some(plan) = &mut self.lex.plan
+        {
+            // An earlier var may already have declared the same export.
+            plan.preserve(name);
+        }
         self.module.declare(name, decl, role == Role::Var, at)
     }
 
@@ -148,10 +155,10 @@ impl<'a> Parser<'a> {
     fn import_binding(&mut self) -> Result<()> {
         let at = self.lex.offset();
         let name = self.lex.name()?;
-        self.bind_import(name, at)
+        self.bind_import(name, at, Role::Lexical)
     }
 
-    fn bind_import(&mut self, name: &'a str, at: usize) -> Result<()> {
+    fn bind_import(&mut self, name: &'a str, at: usize, role: Role) -> Result<()> {
         let expected = || format!("expected import alias at byte {at}");
         if quoted(name) {
             return Err(expected());
@@ -163,7 +170,7 @@ impl<'a> Parser<'a> {
         self.module.declare(name, Declaration::Local, false, at)?;
         self.shadowed |= name == "require";
         if let Some(plan) = &mut self.lex.plan {
-            plan.role(Role::Fixed);
+            plan.role(role);
         }
         Ok(())
     }
@@ -191,7 +198,8 @@ impl<'a> Parser<'a> {
                     spelling(name)?;
                     self.import_binding()?;
                 } else {
-                    self.bind_import(name, at)?;
+                    // Without an alias this token is also the external name.
+                    self.bind_import(name, at, Role::Fixed)?;
                 }
                 if !self.lex.eat(",")? {
                     self.lex.expect("}")?;
@@ -231,6 +239,11 @@ impl<'a> Parser<'a> {
             self.module.pending.truncate(start);
             self.specifier()
         } else {
+            if let Some(plan) = &mut self.lex.plan {
+                for &(name, _) in &self.module.pending[start..] {
+                    plan.preserve(name);
+                }
+            }
             self.end()
         }
     }

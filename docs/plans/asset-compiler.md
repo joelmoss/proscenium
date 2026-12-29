@@ -2039,3 +2039,60 @@ the other nine copies had identical sources. The standard 21-sample
 **Next experiment:** account for the 79,948 extra Brotli bytes over Oxc on
 Rails modules. Measure the effects of retained line breaks and local name
 reuse separately, with the same execution and scope checks.
+
+## Smaller standalone modules
+
+Flyrail removed **52,257 of the 79,948 extra Brotli bytes** on the same 689 JS
+and 736 JSX files. The remaining gap is 3.6% against Oxc and 1.3% against
+esbuild. As above, each file was compressed separately at Brotli quality 9.
+
+| Cumulative change | Raw bytes | Brotli bytes | Brotli bytes saved in this step |
+| --- | ---: | ---: | ---: |
+| Previous printer | 2,337,712 | 856,670 | |
+| Keep only required statement boundaries | 2,292,237 | 839,704 | 16,966 |
+| Reuse short names in sibling scopes | 2,264,098 | 824,847 | 14,857 |
+| Shorten private module bindings and import aliases | 2,177,971 | 806,933 | 17,914 |
+| Reserve letters only for names eligible to change | 2,171,864 | 804,413 | 2,520 |
+
+The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) marks
+where a line break actually ended a statement or class field. The compact
+printer writes a semicolon there. It leaves line breaks inside strings and
+templates alone.
+
+The [resolver](../../benchmarks/flyrail/trials/javascript/src/emit.rs) reserves
+letters for enclosing scopes before naming a closure's locals. This includes
+later declarations and hoisted variables. Sibling scopes can start at the
+same letter. Reserving a letter for every declaration, even one that had to
+keep its name, cost 2,719 Brotli bytes on one copy of Three.js alone.
+
+The [module parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/modules.rs)
+protects public names, including later exports of earlier variables. A default
+import, namespace import or explicit alias can change without changing the
+imported name. Named imports without an alias keep their spelling. We also
+preserve inferred names on logical assignments and leave names alone in
+modules that reference `eval`.
+
+### Compact transforms
+
+These are median native milliseconds over nine rounds rotating engine order.
+Three.js here means **one copy** of the 369 reachable library files, without
+the synthetic entry. No timing includes bundling or compression.
+
+| Input | Flyrail | Oxc | esbuild | Flyrail Brotli | Oxc Brotli | esbuild Brotli |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rails JS | 14.67 | 15.41 | 133.95 | 456,620 | 439,561 | 449,962 |
+| Rails JSX | 7.23 | 11.27 | 140.03 | 347,793 | 337,161 | 343,987 |
+| Three.js | 7.61 | 7.06 | 76.89 | 228,676 | 224,335 | 228,675 |
+
+We also alternated the previous and new release binaries for ten rounds,
+timing two passes per batch. Compact medians changed by less than 1% in all
+three batches. Readable medians rose by 1.4% to 2.1%. Both modes still pay
+for resolving short names. Readable output and discovery results were
+identical to the previous binary on all 1,794 files.
+
+The [differential trial](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+kept the same classifications on 10,387 inputs. All 4,037 generated execution
+comparisons passed. The linked module check now covers a repeated exported
+`var`, a destructured export and an export list before its declaration.
+The [fixture trials](../../benchmarks/flyrail/trials/javascript/run.mjs)
+passed 48 dependency probes, 96 scope probes and 12 Chromium checks.

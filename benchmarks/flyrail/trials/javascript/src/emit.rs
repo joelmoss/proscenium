@@ -1,6 +1,6 @@
 // Trial only. Tokens borrow the input. The parser annotates identifier roles, so the printer
 // never has to infer a declaration from the spelling of a word or parse JavaScript again.
-use crate::lexer::{LINE_ENDS, Names, matches_key};
+use crate::lexer::{Names, matches_key};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -44,11 +44,13 @@ struct Token<'a> {
 
 const SHORTHAND: u8 = 1;
 const INITIALIZER: u8 = 2;
+const SEMICOLON: u8 = 4;
 
 struct Scope {
     parent: usize,
     head: u32,        // One-based slot index. Zero ends the chain.
     declarations: u8, // Saturates above the small scope limit.
+    short_names: u8,  // Upper bound on letters needed, excluding fixed names.
     function: bool,
     body: bool,
 }
@@ -62,6 +64,18 @@ impl Token<'_> {
             }
         }
         target
+    }
+
+    // Siblings share letters. Reserve an ancestor's range even for declarations
+    // after a closure or a var hoisted from another block.
+    fn short_name(&self, scopes: &[Scope], target: usize, letters: &[u8]) -> u8 {
+        let mut index = self.replacement as usize - 1;
+        let mut parent = scopes[target].parent;
+        while parent != 0 && index < letters.len() {
+            index += scopes[parent].short_names as usize;
+            parent = scopes[parent].parent;
+        }
+        letters.get(index).copied().unwrap_or(0)
     }
 }
 
@@ -164,6 +178,7 @@ impl<'a> Plan<'a> {
                 parent: 0,
                 head: 0,
                 declarations: 0,
+                short_names: 0,
                 function: true,
                 body: false,
             }],
@@ -200,6 +215,7 @@ impl<'a> Plan<'a> {
             parent,
             head: 0,
             declarations: 0,
+            short_names: 0,
             function,
             body: false,
         });
@@ -241,7 +257,10 @@ impl<'a> Plan<'a> {
             start -= 1;
         }
         if start >= 2
-            && matches!(self.tokens[start - 1].text, Text::Source("="))
+            && matches!(
+                self.tokens[start - 1].text,
+                Text::Source("=" | "&&=" | "||=" | "??=")
+            )
             && self.tokens[start - 2].role != Role::Plain
             && let Text::Source(name) = self.tokens[start - 2].text
         {
@@ -249,9 +268,7 @@ impl<'a> Plan<'a> {
         }
     }
 
-    // In catch (x) { var x = value }, the declaration introduces a function binding
-    // but its initializer writes to the catch binding. Preserve both names together.
-    pub fn catch_parameter(&mut self, name: &'a str) {
+    pub fn preserve(&mut self, name: &'a str) {
         self.preserved.insert(name);
     }
 
@@ -265,6 +282,11 @@ impl<'a> Plan<'a> {
 
     pub fn role(&mut self, role: Role) {
         self.tokens.last_mut().unwrap().role = role;
+    }
+
+    // Only the parser knows which line breaks separate statements or class fields.
+    pub fn implicit_semicolon(&mut self) {
+        self.tokens.last_mut().unwrap().flags |= SEMICOLON;
     }
 
     pub fn shorthand(&mut self) {
@@ -306,15 +328,15 @@ impl<'a> Plan<'a> {
         self.pattern(start, Role::Binding);
     }
 
-    // Top-level names, named functions, and all names in an eval-using file stay intact.
-    // Use a distinct short name per binding across the module, never capturing a free read.
+    // Public names, named functions, and all names in an eval-using file stay intact.
+    // Exclude original single letters and runtime helpers from every scope's alphabet.
     pub fn resolve(&mut self, identifiers: &mut Names<'a>) -> Result<(), String> {
         if identifiers.escaped() {
             let preserved = std::mem::take(&mut self.preserved);
             self.preserved = preserved.into_iter().map(|n| identifiers.get(n)).collect();
         }
         let mut taken = [false; 128];
-        for t in &self.tokens {
+        for t in &mut self.tokens {
             if let Text::Runtime(h) = t.text {
                 self.used[h as usize] = true;
             }
@@ -328,6 +350,14 @@ impl<'a> Plan<'a> {
                     let target = t.binding_scope(&self.scopes);
                     let scope = &mut self.scopes[target];
                     scope.declarations = scope.declarations.saturating_add(1);
+                    if !matches!(t.role, Role::Fixed | Role::Class)
+                        && name.len() > 1
+                        && !self.preserved.contains(name)
+                    {
+                        scope.short_names = scope.short_names.saturating_add(1);
+                        // One-based local slot until we know every enclosing scope's size.
+                        t.replacement = scope.short_names;
+                    }
                 }
             }
             if name.len() == 1 {
@@ -350,6 +380,10 @@ impl<'a> Plan<'a> {
             if !self.direct_eval {
                 self.aliases[i] = available.next().map(char::from);
             }
+        }
+        let mut letters = [0; 52];
+        for (slot, letter) in letters.iter_mut().zip(available) {
+            *slot = letter;
         }
         let mut names = Bindings::new(&self.scopes);
         for t in &mut self.tokens {
@@ -388,15 +422,10 @@ impl<'a> Plan<'a> {
                 t.replacement = replacement;
                 continue;
             }
-            let short = if self.direct_eval
-                || target <= 1
-                || matches!(t.role, Role::Fixed | Role::Class)
-                || name.len() <= 1
-                || self.preserved.contains(name)
-            {
+            let short = if self.direct_eval || t.replacement == 0 {
                 0
             } else {
-                available.next().unwrap_or(0)
+                t.short_name(&self.scopes, target, &letters)
             };
             names.insert(&mut self.scopes, target, name, (t.role, short));
             t.replacement = short;
@@ -486,9 +515,6 @@ impl<'a> Plan<'a> {
             }
             if !compact {
                 out.push_str(gap);
-            } else if !gap.is_empty() && gap.contains(LINE_ENDS) {
-                // Keep line terminators, including those inside comments, for ASI and return.
-                out.push('\n');
             } else if !gap.is_empty() && !out.is_empty() {
                 let next = match &t.text {
                     Text::Runtime(_) => b'$',
@@ -557,6 +583,9 @@ impl<'a> Plan<'a> {
                 }
                 Text::Runtime(h) => self.helper(&mut out, *h as usize, compact),
                 Text::Layout(_) => unreachable!(),
+            }
+            if compact && t.flags & SEMICOLON != 0 {
+                out.push(';');
             }
         }
         out

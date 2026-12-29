@@ -221,6 +221,9 @@ async function checkModuleGraph() {
     { path: 'state.js', source: String.raw`
       export { count as 'current value', count as '\ud835\udc00' };
       export let count = 1;
+      var repeated;
+      export var repeated = 5;
+      export const { publicValue } = { publicValue: 7 };
       export default function advance() { count += 2 }
       export { advance };
     ` },
@@ -232,6 +235,8 @@ async function checkModuleGraph() {
     { path: 'entry.js', source: `
       import current, { 'current value' as alias, change, state, count, '𝐀' as unicode } from 'relay.js';
       export { current, change };
+      export { localValue as value };
+      const localValue = state.publicValue + state.repeated;
       export const read = () => [current, alias, state.count, count, unicode];
     ` },
   ]
@@ -245,6 +250,7 @@ async function checkModuleGraph() {
     await entry.link(name => modules.get(name))
     await entry.evaluate()
     const ns = entry.namespace
+    assert.equal(ns.value, 12, mode)
     assert.deepEqual(ns.read(), [1, 1, 1, 1, 1], mode)
     ns.change()
     assert.equal(ns.current, 3, mode)
@@ -662,6 +668,9 @@ async function checkNamesAndResources(cases) {
     raw`let \u{110000}`,
     raw`let \uD800`,
     raw`let \u{}`,
+    `let fallback; fallback ??= () => 1; export default fallback.name`,
+    `let action = true; action &&= function () {}; export default action.name`,
+    `let model = false; model ||= class {}; export default model.name`,
     'const using = x => x; export default using(3)',
     'let using = 0; using++; export default using',
     'using x = null; export default x',
