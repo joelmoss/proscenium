@@ -3024,3 +3024,42 @@ All five workloads matched the previous JavaScript and maps. All 70
 profiled outputs matched ordinary builds. A large JSX graph with Unicode,
 mixed line endings and reordered positions also matched with one and four
 workers. The linker passed 73 graphs, 16 rejections and four map positions.
+
+## File lookup and parallel source content
+
+On macOS the [file loader](../../benchmarks/flyrail/trials/javascript/src/linker.rs)
+opens ordinary relative paths with Darwin's `O_NOFOLLOW_ANY`. The kernel
+checks every component for symlinks during the open. A failed open, an
+absolute path or a parent component still goes through canonicalization
+and the entry directory check. Other platforms keep the previous loader.
+
+For maps with at least two sources and 256 KiB of source text, the
+[writer](../../benchmarks/flyrail/trials/javascript/src/sourcemap.rs)
+escapes batches of source strings while another worker writes the map
+prefix. It joins the array interiors in source order. This trades temporary
+buffers for less serial work. Small maps keep the direct writer.
+
+The same profile command ran 14 rounds on the M5 Pro with `FLYRAIL_BEFORE`
+pointing to `cb032ce628`. Times are medians in milliseconds. The previous
+binary also ran faster than in the earlier trial, so compare within rows.
+
+| Entry | Previous | New | esbuild | esbuild / new | Rounds at least 2× |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| React inbox | 3.269 | 3.211 | 6.913 | 2.15× | 11/14 |
+| React shop | 3.304 | 3.296 | 6.906 | 2.10× | 13/14 |
+| React pricing | 2.526 | 2.459 | 5.825 | 2.37× | 14/14 |
+| Three.js, full | 74.148 | 58.642 | 141.089 | 2.41× | 14/14 |
+| Three.js, four names | 82.871 | 68.354 | 174.678 | 2.56× | 11/14 |
+
+The large builds beat the previous binary in 26 of 28 rounds. Mean map
+serialization took 2.05 and 2.94 ms. Loading and compiling the files took
+27.68 and 30.78 ms. The canonicalization counter now includes the cheap
+path check. It recorded 1.69 and 2.05 ms summed over workers. Opening
+files still took 242 and 258 ms across overlapping workers.
+
+All five workloads matched the previous code and maps, and all 70
+instrumented builds matched ordinary output. Twelve path cases ran with
+one and four workers, including file and directory symlinks inside and
+outside the root, absolute paths, traversal, loops and missing files.
+Large maps with escaped Unicode text and failure messages matched the
+previous binary. These filesystem results apply to macOS only.

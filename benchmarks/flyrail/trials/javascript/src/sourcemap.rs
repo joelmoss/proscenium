@@ -142,17 +142,50 @@ impl<'a> SourceMap<'a> {
         }
     }
 
-    pub(crate) fn json(&self) -> serde_json::Result<Vec<u8>> {
+    pub(crate) fn json(&self, parallel: bool) -> serde_json::Result<Vec<u8>> {
         let content: usize = self.sources_content.iter().map(|s| s.len()).sum();
-        let mut out = Vec::with_capacity(self.mappings.len() + content + content / 4 + 128);
+        if !parallel || content < 256 * 1024 || self.sources_content.len() < 2 {
+            let mut out = self.prefix(content + content / 4)?;
+            serde_json::to_writer(&mut out, &self.sources_content)?;
+            out.push(b'}');
+            return Ok(out);
+        }
+
+        // Escape independent arrays while copying the mappings. Ordered collection
+        // keeps source ids stable. Join the array interiors without reparsing strings.
+        let width = self
+            .sources_content
+            .len()
+            .div_ceil(rayon::current_num_threads() * 4);
+        let (prefix, parts) = rayon::join(
+            || self.prefix(content + content / 4),
+            || {
+                self.sources_content
+                    .par_chunks(width)
+                    .map(serde_json::to_vec)
+                    .collect::<serde_json::Result<Vec<_>>>()
+            },
+        );
+        let mut out = prefix?;
+        out.push(b'[');
+        for (i, part) in parts?.into_iter().enumerate() {
+            if i != 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(&part[1..part.len() - 1]);
+        }
+        out.extend_from_slice(b"]}");
+        Ok(out)
+    }
+
+    fn prefix(&self, capacity: usize) -> serde_json::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.mappings.len() + capacity + 128);
         out.extend_from_slice(br#"{"version":3,"sources":"#);
         serde_json::to_writer(&mut out, &self.sources)?;
         // Base64 VLQ, commas and semicolons never need JSON escaping.
         out.extend_from_slice(br#","names":[],"mappings":""#);
         out.extend_from_slice(self.mappings.as_bytes());
         out.extend_from_slice(br#"","sourcesContent":"#);
-        serde_json::to_writer(&mut out, &self.sources_content)?;
-        out.push(b'}');
         Ok(out)
     }
 }

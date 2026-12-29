@@ -228,7 +228,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let pass = || -> Result<usize, String> {
             let bundle = linker::build(&inputs, pool.as_ref())?;
-            let map = bundle.map.json().map_err(|e| e.to_string())?;
+            let map = match &pool {
+                Some(pool) => pool.install(|| bundle.map.json(true)),
+                None => bundle.map.json(false),
+            }
+            .map_err(|e| e.to_string())?;
             Ok(black_box(bundle.code).len() + black_box(map).len())
         };
         pass()?;

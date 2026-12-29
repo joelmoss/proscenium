@@ -228,6 +228,43 @@ pub fn build<'a>(inputs: &'a [Input], pool: Option<&ThreadPool>) -> Result<Bundl
     Ok(bundle)
 }
 
+// Bare requests can be absolute or contain "..". Only ordinary relative paths can
+// skip canonicalization, and only if the kernel checks every component for links.
+fn open_source(root: &std::path::Path, path: &str) -> Result<std::fs::File, String> {
+    phase!(lookup);
+    let file = root.join(path);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::path::Component;
+        // Darwin sys/fcntl.h. O_NOFOLLOW alone checks just the last component.
+        const O_NOFOLLOW_ANY: i32 = 0x20000000;
+        if std::path::Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            phase!(lookup, CANONICALIZE);
+            let result = std::fs::File::options()
+                .read(true)
+                .custom_flags(O_NOFOLLOW_ANY)
+                .open(&file);
+            phase!(lookup, OPEN);
+            // Resolve links and report ordinary failures through the same path as other hosts.
+            if let Ok(file) = result {
+                return Ok(file);
+            }
+        }
+    }
+    let file = file.canonicalize().map_err(|e| format!("{path}: {e}"))?;
+    if !file.starts_with(root) {
+        return Err(format!("outside entry directory: {path}"));
+    }
+    phase!(lookup, CANONICALIZE);
+    let file = std::fs::File::open(file).map_err(|e| format!("{path}: {e}"))?;
+    phase!(lookup, OPEN);
+    Ok(file)
+}
+
 // File-to-file trial. Read and compile each newly discovered frontier in parallel.
 // The directory containing the entry is the logical root, not a package resolver.
 pub fn files(entry: &str, output: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -250,17 +287,8 @@ pub fn files(entry: &str, output: &str) -> Result<(), Box<dyn std::error::Error>
         let loaded: Vec<Result<_, String>> = std::mem::take(&mut pending)
             .into_par_iter()
             .map(|path| {
+                let file = open_source(&root, &path)?;
                 phase!(read);
-                let file = root
-                    .join(&path)
-                    .canonicalize()
-                    .map_err(|e| format!("{path}: {e}"))?;
-                if !file.starts_with(&root) {
-                    return Err(format!("outside entry directory: {path}"));
-                }
-                phase!(read, CANONICALIZE);
-                let file = std::fs::File::open(file).map_err(|e| format!("{path}: {e}"))?;
-                phase!(read, OPEN);
                 let source = std::io::read_to_string(file).map_err(|e| format!("{path}: {e}"))?;
                 phase!(read, READ);
                 let unit = flyrail::link(&source, path.ends_with(".jsx"))
@@ -287,7 +315,7 @@ pub fn files(entry: &str, output: &str) -> Result<(), Box<dyn std::error::Error>
     phase!(output_clock);
     bundle.map.finish(&bundle.code, true);
     phase!(output_clock, MAP);
-    let map = bundle.map.json()?;
+    let map = bundle.map.json(true)?;
     phase!(output_clock, MAP_JSON);
     std::fs::write(format!("{output}.map"), map)?;
     std::fs::write(output, bundle.code)?;
