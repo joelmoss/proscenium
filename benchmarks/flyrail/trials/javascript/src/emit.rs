@@ -4,6 +4,8 @@ use crate::lexer::{Names, matches_key};
 use crate::linker::{Binding as Export, Records, Sites, Unit};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+mod optimize;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Role {
@@ -27,8 +29,9 @@ pub enum Helper {
 pub enum Text<'a> {
     Source(&'a str),
     Boolean(bool),
+    Integer(u32),
     Default,
-    NamedInitializer(&'a str),
+    NamedInitializer { name: &'a str, compact: bool },
     Generated(&'a str),
     Quoted(Cow<'a, str>),
     Runtime(Helper),
@@ -162,6 +165,8 @@ pub struct TokenBuffer<'a>(Vec<Token<'a>>);
 
 pub struct Plan<'a> {
     pub link: Option<Box<Records>>,
+    passes: optimize::Passes,
+    locals: Vec<optimize::Local>,
     source: &'a str,
     tokens: Vec<Token<'a>>,
     scopes: Vec<Scope>,
@@ -185,6 +190,8 @@ impl<'a> Plan<'a> {
         tokens.reserve_exact(source.len() / 4);
         Ok(Self {
             link: None,
+            passes: Default::default(),
+            locals: Vec::new(),
             source,
             tokens,
             scopes: vec![Scope {
@@ -217,7 +224,7 @@ impl<'a> Plan<'a> {
     // A single declaration can mix unused values with observable initializers.
     // Give each declarator a complete statement without changing its scope.
     pub fn split_declaration(&mut self, comma: usize, keyword: &'a str) {
-        self.tokens[comma - 1].flags |= SEMICOLON;
+        self.terminate_before(comma);
         self.tokens[comma].text = Text::Generated(match keyword {
             "const" => "const ",
             "let" => "let ",
@@ -371,8 +378,9 @@ impl<'a> Plan<'a> {
         {
             binding.flags &= !INFERRED;
             let offset = binding.offset as usize;
-            self.tokens[start - 1].text = Text::NamedInitializer(name);
-            self.generated("}).", offset);
+            let compact = self.passes.fold && name != "__proto__" && !name.contains('\\');
+            self.tokens[start - 1].text = Text::NamedInitializer { name, compact };
+            self.generated(if compact { "}." } else { "})." }, offset);
             self.generated(name, offset);
         }
     }
@@ -400,6 +408,7 @@ impl<'a> Plan<'a> {
     }
 
     pub fn move_key(&mut self, key: std::ops::Range<usize>) {
+        self.move_locals(&key);
         self.tokens[key.start..].rotate_left(key.len());
     }
 
@@ -439,7 +448,19 @@ impl<'a> Plan<'a> {
 
     // Only the parser knows which line breaks separate statements or class fields.
     pub fn implicit_semicolon(&mut self) {
-        self.tokens.last_mut().unwrap().flags |= SEMICOLON;
+        self.terminate_before(self.tokens.len());
+    }
+
+    // Grouping parentheses and layout disappear in compact output. The separator belongs
+    // to the preceding declarator, even if the next one is removed by the linker.
+    fn terminate_before(&mut self, end: usize) {
+        if let Some(token) = self.tokens[..end]
+            .iter_mut()
+            .rev()
+            .find(|t| t.flags & OMIT == 0 && !matches!(t.text, Text::Layout(_)))
+        {
+            token.flags |= SEMICOLON;
+        }
     }
 
     pub fn shorthand(&mut self) {
@@ -650,11 +671,16 @@ impl<'a> Plan<'a> {
                     t.replacement = replacement;
                     if t.role == Role::Reference {
                         self.references += 1;
+                        // Local liveness needs the binding's scope, not the read's scope.
+                        t.scope = scope as u32;
                     }
                     break;
                 }
                 scope = self.scopes[scope].parent;
             }
+        }
+        if !self.locals.is_empty() {
+            self.prune_locals(identifiers);
         }
         Ok(())
     }
@@ -743,8 +769,9 @@ impl<'a> Plan<'a> {
                 let next = match &t.text {
                     Text::Runtime(_) => b'$',
                     Text::Boolean(_) => b'!',
+                    Text::Integer(_) => b'0',
                     Text::Default => b'c',
-                    Text::NamedInitializer(_) => b'=',
+                    Text::NamedInitializer { .. } => b'=',
                     Text::Source(s) | Text::Generated(s) => {
                         s.as_bytes().first().copied().unwrap_or(b' ')
                     }
@@ -807,11 +834,18 @@ impl<'a> Plan<'a> {
                         out.push_str("={default:");
                     }
                 }
-                Text::NamedInitializer(name) => {
-                    out.push_str("=({[\"");
-                    out.push_str(name);
-                    out.push_str("\"]:");
+                Text::NamedInitializer { name, compact } => {
+                    if *compact {
+                        out.push_str("={");
+                        out.push_str(name);
+                        out.push(':');
+                    } else {
+                        out.push_str("=({[\"");
+                        out.push_str(name);
+                        out.push_str("\"]:");
+                    }
                 }
+                Text::Integer(value) => write!(out, "{value}").unwrap(),
                 Text::Boolean(value) => out.push_str(match (compact, value) {
                     (true, true) => "!0",
                     (true, false) => "!1",

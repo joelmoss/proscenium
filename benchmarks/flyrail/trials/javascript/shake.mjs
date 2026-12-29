@@ -42,14 +42,22 @@ async function measure({ name, files, check }) {
       { engine: 'flyrail', bin: flyrail, args: ['bundle', entry, 'flyrail.js'] },
     ]
     if (before) tools.push({ engine: 'before', bin: resolve(before), args: ['bundle', entry, 'before.js'] })
-    const compile = tool => execFileSync(tool.bin, tool.args, { cwd, stdio: 'inherit' })
+    if (jsx) {
+      for (const engine of ['none', 'annotations', 'locals', 'fold']) {
+        tools.push({ engine, bin: flyrail, args: ['bundle', entry, `${engine}.js`], only: engine })
+      }
+    }
+    for (const tool of tools) {
+      tool.options = { cwd, stdio: 'inherit', env: { ...process.env, FLYRAIL_ONLY: tool.only ?? '' } }
+    }
+    const compile = tool => execFileSync(tool.bin, tool.args, tool.options)
     const rows = []
     for (const tool of tools) {
       compile(tool)
       const path = join(cwd, `${tool.engine}.js`)
       const code = await readFile(path, 'utf8')
       await check(code)
-      if (jsx) assert.equal(code.includes(marker), tool.engine === 'before', `${name}: unused component`)
+      if (jsx && tool.engine !== 'before') assert.ok(!code.includes(marker), `${name}: unused component`)
       const mapBytes = (await stat(`${path}.map`)).size
       const row = { engine: tool.engine, bytes: Buffer.byteLength(code), gzip: gzipSync(code, { level: 9 }).length, mapBytes, ms: [] }
       if (tool.engine === 'flyrail') {

@@ -2436,3 +2436,82 @@ All 31 execution comparisons, 16 rejections and four source positions passed.
 The differential counts matched the prior trial on 10,387 inputs, including
 4,037 executions. The 48 dependency probes, 96 scope probes and 12 Chromium
 checks passed.
+
+## Minification after tree shaking
+
+The [React trials](../../benchmarks/flyrail/trials/javascript/react-shake.mjs)
+now measure three optimizations separately. The inbox and shop inputs are
+unchanged. A new pricing component calculates monthly and annual prices.
+It includes an unused renewal helper and a debug expression to exercise
+the local and constant passes. React and its JSX runtime remain external.
+
+### Which changes reduced JavaScript size?
+
+Each row shows bytes after gzip level 9. Each individual pass starts from
+the same baseline with module tree shaking enabled. The combined result can
+differ from the sum of the savings. For example, folding the debug expression
+in the pricing component lets Flyrail remove the unused local that holds it.
+
+| Build | Inbox | Shop | Pricing |
+| --- | ---: | ---: | ---: |
+| Previous Flyrail (`6d99f35c78`) | 2,230 | 2,611 | 630 |
+| Pure annotations only | 1,977 | 2,408 | 552 |
+| Local declarations only | 2,230 | 2,611 | 578 |
+| Constant folding and shorter expressions only | 2,212 | 2,600 | 603 |
+| All three | 1,960 | 2,396 | 459 |
+| esbuild 0.28.2 | 1,577 | 1,953 | 519 |
+
+Pure annotations accounted for most of the savings in the inbox and shop.
+The combined builds were still 24.3% and 22.7% larger than esbuild.
+Flyrail produced 11.6% fewer bytes for the pricing component. The smaller
+example deliberately exercises these passes, so it says little about a
+typical application. The full and selective Three.js bundles saved just
+14 and 15 compressed bytes respectively.
+
+### What Flyrail can remove
+
+The [passes](../../benchmarks/flyrail/trials/javascript/src/emit/optimize.rs)
+run only when linking a bundle.
+
+* Flyrail trusts a `/* @__PURE__ */` or `/* #__PURE__ */` comment on a
+  direct call or constructor with a simple name. The author promises that
+  skipping the call is safe. Flyrail keeps the call if an argument might
+  have effects, including a spread. It also keeps property lookups and
+  subsequent calls on the result.
+* Flyrail follows references from live code into nested functions. It can
+  remove unused function declarations and simple `let` and `const`
+  declarations with safe initializers. It leaves `var`, destructuring,
+  loop headers and resource declarations alone.
+* Flyrail folds exact arithmetic on unsigned 32 bit decimal integers.
+  It preserves fractions, overflow and negative results as expressions.
+  It removes unreachable operands after `false &&` and `true ||`. It also
+  shortens the expression that preserves an anonymous function's name.
+
+### Native build times
+
+Median milliseconds across 14 builds per tool on an Apple M5 Pro. The
+[runner](../../benchmarks/flyrail/trials/javascript/shake.mjs) rotates the
+order after warming each tool once. Times include startup, reading files
+and writing JavaScript and an external source map.
+
+| Entry | Previous Flyrail | All three | esbuild |
+| --- | ---: | ---: | ---: |
+| Inbox | 4.45 | 4.35 | 9.56 |
+| Shop | 4.37 | 4.47 | 9.63 |
+| Pricing | 3.16 | 3.34 | 7.85 |
+| Three.js, full | 135.60 | 131.72 | 211.93 |
+| Three.js, four names | 132.62 | 129.33 | 214.44 |
+
+Run `bundle exec ruby bench.rb flyrail --shake --samples 14`. The React
+runs include each pass alone and a control with all three off. To compare
+with the previous binary, set `FLYRAIL_BEFORE` to a release build from
+`6d99f35c78`. The control matched that binary's JavaScript and map sizes
+on all three React inputs. Use the same `FLYRAIL_THREE` directory as above
+to include the library runs.
+
+All variants passed the runtime checks. The [linker checks](../../benchmarks/flyrail/trials/javascript/link.mjs)
+matched 39 executions against native modules, rejected 16 graphs and
+verified four source positions. They include grouped JSX followed by
+another declaration, whether the second declaration survives or not.
+The differential counts matched the previous run on 10,387 inputs.
+All 48 dependency probes, 96 scope probes and 12 Chromium checks passed.

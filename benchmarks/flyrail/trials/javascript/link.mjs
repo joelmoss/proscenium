@@ -303,6 +303,99 @@ const cases = [
       export const view = several('section', { id: 'a', children: [one('b', { children: label }), scoped] });`,
   }, probe: `[B.view, B.jsx, B.answer]` },
 
+  { name: 'grouped JSX before retained and discarded declarators', files: {
+    'entry.jsx': `
+      export const a = (<div/>), b = 1;
+      const c = (<span/>), discarded = 'unused-tail'
+      log.push(c);
+      const d = (<p/>)
+      log.push(d);`,
+    'react/jsx-runtime': `export function jsx(type) { return type }`,
+  }, reference: { 'entry.jsx': `
+    export const a = 'div', b = 1;
+    log.push('span', 'p');`,
+  }, probe: '[B.a, B.b]', absent: ['unused-tail'] },
+
+  { name: 'pure direct calls with unused results', files: {
+    'entry.js': `
+      import { memo, forwardRef, createContext } from './react.js';
+      const a = /*@__PURE__*/ memo(function Dead() { return 'dead-memo' });
+      const b = /* #__PURE__ */ forwardRef(() => 'dead-ref');
+      const c = /* @__PURE__ */ createContext({ tag: 'dead-context' });
+      const d = /*#__PURE__*/ new Map([['dead-map', 1]]);
+      export const live = /*@__PURE__*/ memo(() => 'live-memo');`,
+    'react.js': `
+      log.push('loaded');
+      export function memo(f) { return f }
+      export function forwardRef(f) { return f }
+      export function createContext(value) { return { value } }`,
+  }, probe: 'B.live()', absent: ['dead-memo', 'dead-ref', 'dead-context', 'dead-map'] },
+
+  { name: 'pure annotation does not cover arguments, iterators, accessors or the next call', files: {
+    'entry.js': `
+      function identity(x) { return x }
+      const obj = { get value() { log.push('getter') }, get f() { log.push('lookup'); return identity } };
+      const a = /* @__PURE__ */ identity(log.push('first'), log.push('second'));
+      const b = /* @__PURE__ */ identity(obj.value);
+      const c = /* @__PURE__ */ identity(...{ *[Symbol.iterator]() { log.push('spread'); yield 1 } });
+      const d = /* @__PURE__ */ obj.f(1);
+      const e = /* @__PURE__ */ identity(() => log.push('second call'))();
+      function impure() { log.push('impure') }
+      const f = /* not @__PURE__ */ impure();
+      const g = // /* @__PURE__ */
+        impure();
+      const h = /* @__PURE__ */ new Map(log.push('throws'));`,
+  }, throws: 'TypeError' },
+
+  { name: 'unused function locals, recursion, shadowing, writes and closures', files: {
+    'entry.js': `
+      export function make(value) {
+        const head = 'unused-head', kept = 8, middle = 'unused-middle', last = 3, tail = 'unused-end'
+        let state = 0
+        const outer = 'unused-shadow'
+        function unusedA() { return ['unused-cycle', unusedB()] }
+        function unusedB() { return unusedA() }
+        async function* unusedAsync() { yield 'unused-generator' }
+        const helper = () => 'unused-closure';
+        const unused = () => helper();
+        function step() { state += value; return state }
+        { const outer = 'shadow'; log.push(outer) }
+        const effect = log.push('init');
+        const dead = /* @__PURE__ */ Boolean('unused-call')
+        return () => [step(), kept, last]
+      }
+      const read = make(2); export const result = [read(), read()];`,
+  }, probe: 'B.result', absent: ['unused-head', 'unused-middle', 'unused-end', 'unused-cycle',
+    'unused-generator', 'unused-closure', 'unused-call', 'unused-shadow'] },
+
+  { name: 'a local initializer may read this before super', throws: 'ReferenceError', files: {
+    'entry.js': `class Derived extends Object { constructor() { const unused = this; super() } } new Derived()`,
+  } },
+
+  { name: 'unused local can still see the temporal dead zone', throws: 'ReferenceError', files: {
+    'entry.js': `function run() { const a = () => later; const value = a(); const later = 1 } run()`,
+  } },
+
+  { name: 'local ranges move with JSX keys', files: {
+    'entry.jsx': `export const view = <p key={(() => { const unused = 'unused-key'; return 8 })()}
+      onClick={() => { const unused = 'unused-event'; return 12 }}>Label</p>`,
+    'react/jsx-runtime': `export const jsx = (type, props, key) => ({ type, props, key })`,
+  }, reference: { 'entry.jsx': `export const view = { type: 'p', key: 8, props: { onClick: () => 12 } }` },
+    probe: '[B.view.key, B.view.props.onClick()]', absent: ['unused-key', 'unused-event'] },
+
+  { name: 'integer folding, short circuits and inferred names', files: {
+    'entry.js': `
+      const __proto__ = () => 2;
+      const arrow = () => 3;
+      const exact = 7 * 6 + 2 * 50;
+      const seconds = 24 * 60 * 60
+      const never = false && log.push('unused-debug')
+      const always = true || log.push('unused-branch');
+      export const result = [exact, seconds, never, always, __proto__.name, arrow.name, __proto__(),
+        4 - 9, 3 / 2, 9 % 4, 2 ** 4, 1 / 0, 0 / 0, 1 / -0, 4294967295 + 1,
+        2 * 3 + 'x', '2' + 4, String(2n * 3n), 4 + log.push('live')];`,
+  }, probe: 'B.result', absent: ['unused-debug', 'unused-branch', '7*6', '24*60', '2*50'] },
+
   { name: 'shaking follows aliases and drops an unreachable recursive group', files: {
     'entry.js': `
       import { read, tick } from './barrel.js';
@@ -525,11 +618,17 @@ async function checkMap() {
       const unused = 'removed before mapped text 😀';
       const lines = \`☃
         😀 \${inner.name}\`; export const text = ['é😀', 'marker-entry-literal', lines];
-      export const outer = () => { const snow = '☃😀'; return [snow, new Error('outer')][1] }; export { inner };`,
+      export const outer = () => {
+        const debug = false && log.push('removed before mapped local');
+        const snow = '☃😀'; return [snow, new Error('outer')][3 - 2]
+      }; export { inner };`,
     'lib/inner.js': `/* 😀 é */ export const mark = '𝐀☃'; export const literal = ['😀', 'marker-inner-literal'];
       function removed() { return 'removed before mapped stack' }
 
-      export function inner(label = 'é😀') { return label && new Error(label) }`,
+      export function inner(label = 'é😀') {
+        const unused = /* @__PURE__ */ Boolean('removed before mapped call');
+        return label && new Error(label)
+      }`,
   })
   const { code, map } = bundle(files)
   assert.ok(!code.includes('removed before mapped'))

@@ -161,16 +161,18 @@ impl<'a> Parser<'a> {
         Ok(pattern)
     }
 
-    pub(super) fn arguments(&mut self) -> Result<()> {
+    pub(super) fn arguments(&mut self) -> Result<bool> {
         self.lex.expect("(")?;
+        let mut pure = true;
         while !self.lex.eat(")")? {
-            self.lex.eat("...")?;
-            self.expression(1)?;
+            pure &= !self.lex.eat("...")?;
+            pure &= self.expression(1)?.pure();
             if !self.lex.eat(",")? {
-                return self.lex.expect(")");
+                self.lex.expect(")")?;
+                break;
             }
         }
-        Ok(())
+        Ok(pure)
     }
 
     // Only `=>` distinguishes parameters from grouping or a call to an identifier named async.

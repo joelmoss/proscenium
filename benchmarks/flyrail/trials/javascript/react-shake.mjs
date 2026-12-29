@@ -673,9 +673,41 @@ function checkShop(code) {
   assert.equal(bundle.discounts(), 1, 'shop discount closure')
 }
 
+// An independent pricing example exercises locals and folding without changing the two
+// existing inputs. Keep the annual price in cents and only round when displaying it.
+const pricing = {
+  'pricing.jsx': `
+import { memo } from 'react';
+const TrialBanner = /* @__PURE__ */ memo(function TrialBanner() {
+  return <p>Your free trial ends in a week.</p>;
+});
+const monthly = seats => seats * 1250;
+export function App({ seats, annual }) {
+  const plans = ['starter', 'team', 'enterprise'];
+  const trialPeriod = 14 * 24 * 60 * 60;
+  function renewalNotice() { return plans.join(' / ') + ': ' + trialPeriod; }
+  const cents = monthly(seats);
+  const yearly = 12 - 2;
+  const price = annual ? cents * yearly : cents;
+  const debug = false && log.push('pricing', seats, price);
+  const label = annual ? 'year' : 'month';
+  return <output>{seats} seats: \${(price / 100).toFixed(2)} per {label}</output>;
+}`,
+  react: library.react,
+  'react/jsx-runtime': library['react/jsx-runtime'],
+}
+
+function checkPricing(code) {
+  const { render, log } = execute(code)
+  assert.equal(render({ seats: 3, annual: false }), '<output>3 seats: $37.50 per month</output>')
+  assert.equal(render({ seats: 5, annual: true }), '<output>5 seats: $625.00 per year</output>')
+  assert.deepEqual(log, [])
+}
+
 export async function workloads() {
   return [
     { name: 'React inbox', files: list({ ...inbox, ...library }), check: checkInbox },
     { name: 'React shop', files: list({ ...shop, ...library }), check: checkShop },
+    { name: 'React pricing', files: list(pricing), check: checkPricing },
   ]
 }

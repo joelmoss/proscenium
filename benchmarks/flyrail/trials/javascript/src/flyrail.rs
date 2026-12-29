@@ -71,6 +71,7 @@ fn program<'a>(
         let mut plan = Box::new(Plan::new(source, tokens)?);
         if link {
             plan.link = Some(Box::default());
+            plan.enable_optimizations();
         }
         parser.lex.plan = Some(plan);
     }
@@ -598,8 +599,17 @@ impl<'a> Parser<'a> {
                     plan.named_initializer(start);
                 }
             }
-            if split && !pattern && pure {
-                self.lex.plan.as_mut().unwrap().removable(mark);
+            if !pattern && pure {
+                if split {
+                    self.lex.plan.as_mut().unwrap().removable(mark);
+                } else if !in_loop
+                    && !using
+                    && role == Role::Lexical
+                    && decl == Declaration::Nested
+                    && let Some(plan) = &mut self.lex.plan
+                {
+                    plan.local(mark, mark + 1);
+                }
             }
             if in_loop && matches!(self.lex.token, "of" | "in") {
                 if using && self.lex.token == "in" {
@@ -638,6 +648,10 @@ impl<'a> Parser<'a> {
             && plan.link.is_some()
         {
             plan.removable(start - 1 - usize::from(asynchronous));
+        } else if decl == Declaration::Nested
+            && let Some(plan) = &mut self.lex.plan
+        {
+            plan.local_function(start, asynchronous);
         }
         Ok(())
     }
@@ -871,9 +885,16 @@ impl<'a> Parser<'a> {
                     }
                     // Parse the constructor up to its argument list. A property after that
                     // belongs to the constructed value and can be a write target.
-                    self.expression(16)?;
-                    if self.lex.token == "(" {
-                        self.arguments()?;
+                    let constructor = self.expression(16)?;
+                    let annotated = matches!(constructor, Name(_))
+                        && self
+                            .lex
+                            .plan
+                            .as_ref()
+                            .is_some_and(|plan| plan.annotated(mark));
+                    let pure = self.lex.token != "(" || self.arguments()?;
+                    if annotated && pure {
+                        shape = Pure;
                     }
                 }
             }
@@ -948,8 +969,11 @@ impl<'a> Parser<'a> {
                 }
             }
             "this" | "null" => {
-                self.lex.advance()?;
-                shape = Pure;
+                // A derived constructor can read `this` before super(), even through an arrow.
+                if self.lex.advance()? == "null" || self.context.owner != Owner::DerivedConstructor
+                {
+                    shape = Pure;
+                }
             }
             s if quoted(s) => {
                 shape = Literal(&s[1..s.len() - 1]);
@@ -991,7 +1015,20 @@ impl<'a> Parser<'a> {
                 "(" if matches!(shape, Name("require") | GroupedName("require")) => {
                     self.dependency("require")?
                 }
-                "(" => self.arguments()?,
+                "(" => {
+                    // The annotation covers only this direct call, not an argument, property
+                    // lookup, subsequent invocation or spread iterator.
+                    let annotated = matches!(shape, Name(_))
+                        && self
+                            .lex
+                            .plan
+                            .as_ref()
+                            .is_some_and(|plan| plan.annotated(mark));
+                    if self.arguments()? && annotated {
+                        shape = Pure;
+                        continue;
+                    }
+                }
                 "." | "?." => {
                     let optional = self.lex.advance()? == "?.";
                     if optional && min == 16 {
@@ -1117,7 +1154,7 @@ impl<'a> Parser<'a> {
                         3 if op == "??" => 5,
                         _ => prec + 1,
                     };
-                    self.value(right, allow_in)?;
+                    let rhs = self.value(right, allow_in)?;
                     if matches!(prec, 3 | 4)
                         && matches!(
                             (op, self.lex.token),
@@ -1136,6 +1173,13 @@ impl<'a> Parser<'a> {
                         if min > 0 || self.lex.token != "," {
                             break;
                         }
+                        continue;
+                    }
+                    if shape.pure()
+                        && let Some(plan) = &mut self.lex.plan
+                        && plan.fold(mark, op, init, rhs.pure())
+                    {
+                        shape = Pure;
                         continue;
                     }
                 }
