@@ -596,10 +596,16 @@ function* invalidExpressions() {
   }
 }
 
-function* invalidUses() {
+function* invalidTargets() {
   yield* [
     '<a/> = 1', '<a/>++', '--<a/>', '<a/> += 1', '[<a/>] = [1]', '({ x: <a/> } = {})', 'for (<a/> of []) ;', 'for (<a/> in {}) ;',
-    'const <a/> = 1', 'let f = (<a/>) => 1', 'function f(<a/>) {}', 'function <a/>() {}', 'class <a/> {}', 'class A extends <a> {}',
+    'const <a/> = 1', 'let f = (<a/>) => 1', 'function f(<a/>) {}',
+  ]
+}
+
+function* invalidUses() {
+  yield* [
+    'function <a/>() {}', 'class <a/> {}', 'class A extends <a> {}',
     'const x = { <a/> }', 'const x = { <a/>: 1 }', 'const x = { get <a/>() {} }', 'class A { <a/> = 1 }', 'import <a/> from "x"',
     'export <a/>', 'export { <a/> }', 'export const <a/> = 1', 'const x = y.<a/>', 'const x = y?.<a/>', 'const x = <a/> <b/>',
     'const x = 1 <a/>', 'const x = <a/> 1', 'const x = <a/> y', 'if <a/> {}', 'while <a/> ;', 'try { } catch (<a/>) { }',
@@ -635,6 +641,7 @@ const valid = {
 const invalid = {
   'jsx-invalid-elements': invalidElements,
   'jsx-invalid-expressions': invalidExpressions,
+  'jsx-invalid-targets': invalidTargets,
   'jsx-invalid-uses': invalidUses,
 }
 

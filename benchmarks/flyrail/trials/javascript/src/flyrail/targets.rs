@@ -1,0 +1,209 @@
+// One pass through the cover grammar. `[x]` may still become a value, a binding or an
+// assignment pattern. Keep the most restrictive element until the following token decides.
+use super::{Parser, reserved};
+use crate::lexer::Result;
+use Shape::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Target {
+    Binding,
+    Assignment,
+    Invalid,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Pattern {
+    target: Target,
+    pub binds_require: bool,
+    // `{x = 1}` must eventually be consumed as a pattern, never as an object literal.
+    pub shorthand_default: bool,
+}
+
+impl Pattern {
+    const EMPTY: Self = Self {
+        target: Target::Binding,
+        binds_require: false,
+        shorthand_default: false,
+    };
+    pub const INVALID: Self = Self {
+        target: Target::Invalid,
+        ..Self::EMPTY
+    };
+
+    fn include(&mut self, item: Self) {
+        self.target = self.target.max(item.target);
+        self.binds_require |= item.binds_require;
+        self.shorthand_default |= item.shorthand_default;
+    }
+
+    pub fn binding(self) -> bool {
+        self.target == Target::Binding
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Shape<'a> {
+    Literal(&'a str),
+    Name(&'a str),
+    GroupedRequire,
+    Member,
+    PrivateAccess {
+        optional: bool,
+    },
+    Destructure(Pattern),
+    Default(Pattern),
+    Parameters {
+        asynchronous: bool,
+        simple: bool,
+        binds: bool,
+    },
+    Other,
+}
+
+impl Shape<'_> {
+    pub fn simple(self) -> bool {
+        match self {
+            Name(name) => !reserved(name),
+            GroupedRequire | Member | PrivateAccess { optional: false } => true,
+            _ => false,
+        }
+    }
+
+    pub fn assignable(self) -> bool {
+        self.simple() || matches!(self, Destructure(p) if p.target != Target::Invalid)
+    }
+
+    pub fn value(self) -> bool {
+        !matches!(self, Destructure(p) if p.shorthand_default)
+    }
+
+    pub fn item(self) -> Pattern {
+        match self {
+            Destructure(p) | Default(p) => p,
+            Name(name) if !reserved(name) => Pattern {
+                binds_require: name == "require",
+                ..Pattern::EMPTY
+            },
+            _ if self.simple() => Pattern {
+                target: Target::Assignment,
+                ..Pattern::EMPTY
+            },
+            _ => Pattern::INVALID,
+        }
+    }
+
+    pub fn with_default(self) -> Self {
+        // The assignment has consumed any nested shorthand defaults, so it can stand
+        // alone as an expression, or be the default for an enclosing pattern.
+        Default(Pattern {
+            shorthand_default: false,
+            ..self.item()
+        })
+    }
+
+    fn rest(self, object: bool, last: bool) -> Pattern {
+        let mut p = self.item();
+        if !last || matches!(self, Default(_)) || (object && !self.simple()) {
+            p.target = Target::Invalid;
+        }
+        p
+    }
+
+    fn grouped(self) -> Self {
+        match self {
+            Name("require") | GroupedRequire => GroupedRequire,
+            Literal(_) | PrivateAccess { .. } => self,
+            _ if self.simple() => Member,
+            _ => Other,
+        }
+    }
+}
+
+impl<'a> Parser<'a> {
+    pub(super) fn aggregate(&mut self) -> Result<Pattern> {
+        let object = self.lex.advance()? == "{";
+        let close = if object { "}" } else { "]" };
+        let mut pattern = Pattern::EMPTY;
+        while !self.lex.eat(close)? {
+            if !object && self.lex.eat(",")? {
+                continue;
+            }
+            let item = if self.lex.eat("...")? {
+                let shape = self.cover(1, true)?;
+                shape.rest(object, self.lex.token == close)
+            } else if object {
+                self.object_member()?
+            } else {
+                self.cover(1, true)?.item()
+            };
+            pattern.include(item);
+            if !self.lex.eat(",")? {
+                self.lex.expect(close)?;
+                break;
+            }
+        }
+        Ok(pattern)
+    }
+
+    pub(super) fn arguments(&mut self) -> Result<()> {
+        self.lex.expect("(")?;
+        while !self.lex.eat(")")? {
+            self.lex.eat("...")?;
+            self.expression(1)?;
+            if !self.lex.eat(",")? {
+                return self.lex.expect(")");
+            }
+        }
+        Ok(())
+    }
+
+    // Only `=>` distinguishes parameters from grouping or a call to an identifier named async.
+    pub(super) fn parentheses(&mut self, asynchronous: bool) -> Result<Shape<'a>> {
+        let start = self.edges.len();
+        self.lex.expect("(")?;
+        let mut params = Pattern::EMPTY;
+        let mut simple = true;
+        let mut single = Other;
+        let mut count = 0;
+        let mut grouping = true;
+        while !self.lex.eat(")")? {
+            let rest = self.lex.eat("...")?;
+            let item = self.cover(1, true)?;
+            simple &= !rest && matches!(item, Name(_));
+            params.include(if rest {
+                item.rest(false, self.lex.token == ")")
+            } else {
+                item.item()
+            });
+            count += 1;
+            single = item;
+            grouping &= !rest;
+            if !self.lex.eat(",")? {
+                self.lex.expect(")")?;
+                break;
+            }
+            grouping &= self.lex.token != ")";
+        }
+        if self.lex.token == "=>" {
+            if !params.binding() {
+                return Err(self.lex.error("arrow parameters"));
+            }
+            if params.binds_require {
+                self.remove_shadowed(start);
+            }
+            return Ok(Parameters {
+                asynchronous,
+                simple,
+                binds: params.binds_require,
+            });
+        }
+        if params.shorthand_default || (!asynchronous && (!grouping || count == 0)) {
+            return Err(self.lex.error("parenthesized expression"));
+        }
+        Ok(if count == 1 && !asynchronous {
+            single.grouped()
+        } else {
+            Other
+        })
+    }
+}

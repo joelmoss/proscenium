@@ -119,6 +119,9 @@ const probes = [
   ['invalid number', `const bad = 1abc`, null],
   ['malformed import', `import {x from 'oops'`, null],
   ['malformed expression', `const x = a + ;`, null],
+  ['assignment pattern', `let target = {};
+    ({ [require('key')]: target.value = import('default'), ...target.rest } = source)
+    for (target[require('index')] of items) target.value++`, ['require:key', 'dynamic:default', 'require:index']],
   ['unterminated literal', `import('unfinished)`, null],
   ['mismatched element', `const x = <A><B /></C>`, null],
   ['unterminated template', 'const label = `${foo`', null],
@@ -223,6 +226,31 @@ const expressionProbe = {
 }
 
 const scopeProbes = [
+  [`function update(source) {
+      let hits = 0;
+      const key = () => (hits++, 'count');
+      const old = (source?.child)[key()]++;
+      const next = --(source?.child).count;
+      source.child.count ??= 100;
+      source.child.count &&= 9;
+      return [old, next, hits, source.child.count];
+    }
+    export default update({child: {count: 4}})`, [4, 4, 1, 9]],
+  [`class Box {
+      #value = 2;
+      change() { this.#value **= 2; return this.#value++ + this.#value }
+    }
+    const box = new Box();
+    const target = {};
+    let rest;
+    [{ value: (target.n) = 3 }, ...[target.x, ...rest]] = [{}, 4, 5, 6];
+    const direct = new Box().count = 7;
+    export default [box.change(), target.n, target.x, rest, direct]`, [9, 3, 4, [5, 6], 7]],
+  [`const output = {}, log = [];
+    for ({ n: output.n = 2 } of [{}, { n: 5 }]) log.push(output.n);
+    for (output.key in { first: 1, last: 2 }) log.push(output.key);
+    for (let yes = ('n' in output); yes; yes = false) log.push(yes);
+    export default log`, [2, 5, 'first', 'last', true]],
   [`function create(value, property) {
       const Parent = class { constructor(input) { this.input = input } };
       const Child = class Named extends Parent {
@@ -338,6 +366,17 @@ async function candidates(groups) {
   for (const mode of ['readable', 'compact']) {
     const mod = await import(`data:text/javascript;base64,${Buffer.from(named[mode]).toString('base64')}`)
     assert.deepEqual(mod.default, ['handleClick', 'handleChange', 'Controller', 'Named'])
+  }
+  const invalidWrites = [
+    'a?.b.c = 1', 'a?.[key]++', '--a?.().b', 'a?.b().c ??= 1', '(a?.b) ||= 1',
+    '({ value: a?.b } = source)', '[...a?.b] = source', 'for (a?.b in source);',
+    'for (let a = 0 of items);', 'for (a, b of items);', 'for ([...a,] of items);',
+    'call() += 1', 'new Box()++', '++a++', '({ x = 1 })', 'let { x: a.b } = source',
+    '(<X />) = 3', '({ value: <X /> } = source)', 'for (<X /> of items);',
+  ].map((source, i) => ({ source, path: `invalid-write-${i}.jsx` }))
+  for (const mode of [undefined, 'differential']) {
+    const results = run('flyrail', JSON.stringify(invalidWrites), 0, mode)
+    for (const [i, file] of invalidWrites.entries()) assert.ok(results[i].error, file.source)
   }
   const invalid = 'const icon = <i>☃</b>'
   const [diagnostic] = run('flyrail', JSON.stringify([{ source: invalid, path: 'mismatch.jsx' }]))

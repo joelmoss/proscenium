@@ -1,6 +1,7 @@
 // Keep native class elements in source order. Computed names run in the enclosing context,
 // methods introduce functions, and each static block has a separate var environment.
-use super::{Parser, identifier, quoted};
+use super::targets::{Pattern, Shape};
+use super::{Parser, identifier, quoted, reserved};
 use crate::emit::Role;
 use crate::lexer::{Result, cook};
 use std::borrow::Cow;
@@ -303,29 +304,31 @@ impl<'a> Parser<'a> {
         })
     }
 
-    pub(super) fn object_member(&mut self) -> Result<bool> {
+    pub(super) fn object_member(&mut self) -> Result<Pattern> {
         let Member { name, kind, .. } = self.member(false)?;
         if kind != Kind::Plain || self.lex.token == "(" {
             self.callable(Owner::Method, kind, false)?;
-            return Ok(false);
+            return Ok(Pattern::INVALID);
         }
         if self.lex.eat(":")? {
-            return Ok(self.expression(1)?.binds());
+            return Ok(self.cover(1, true)?.item());
         }
-        if !identifier(name) {
+        if !identifier(name) || (reserved(name) && !matches!(name, "arguments" | "eval")) {
             return Err(self.lex.error("property value"));
         }
         if let Some(plan) = &mut self.lex.plan {
             plan.shorthand();
         }
+        let mut item = Shape::Name(name).item();
         if self.lex.eat("=")? {
+            item.shorthand_default = true;
             let mark = self.lex.mark();
             self.expression(1)?;
             if let Some(plan) = &mut self.lex.plan {
                 plan.initializer(mark);
             }
         }
-        Ok(name == "require")
+        Ok(item)
     }
 
     pub(super) fn callable(&mut self, owner: Owner, kind: Kind, binds: bool) -> Result<()> {

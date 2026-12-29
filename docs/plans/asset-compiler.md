@@ -885,3 +885,59 @@ The application coverage gain did not make every transform faster.
 updates and JSX in assignment positions. Require the valid equivalents to keep their
 results in both modes. The current parser accepts all 53 invalid assignment targets in
 the JavaScript family.
+
+## Assignment targets in Flyrail
+
+Flyrail rejected all 53 invalid JavaScript assignment targets, 48 invalid patterns
+and 11 invalid JSX targets in the existing corpus. The JSX cases now have their own
+group. No inputs were added or removed. Both forms still parsed for all 1,425 valid
+modules across the eight checkouts. We did not run those applications.
+
+The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/targets.rs) keeps
+enough information to tell a binding from a write without building an AST. For example,
+`[box.value] = source` writes a property, but `let [box.value] = source` cannot declare
+one. A shorthand default like `{ x = 1 }` needs a pattern context. A rest element must
+come last in a pattern, even though a spread can appear anywhere in an array literal.
+
+An optional chain cannot receive a write. Parentheses can end the chain, so
+`obj?.child.count++` fails but `(obj?.child).count++` parses. The latter still throws
+if the grouped expression returns `undefined`. Similarly, a JSX element cannot be a
+target, but a property of the resulting value can be. The compiler leaves evaluation
+and any runtime errors to JavaScript.
+
+### Checks
+
+* Both outputs matched the references for all 4,020 generated programs that ran,
+  including 88 destructuring programs and 70 optional chain and assignment programs.
+* A separate cross check paired 34 expressions with 16 assignment operators and six
+  update, loop and destructuring contexts. Discovery and transformation each agreed
+  with V8 on all 242 valid and 506 invalid combinations.
+* The fixture runs passed 37 dependency probes, 90 scope checks and 12 Chromium checks.
+  They also checked 19 invalid writes in both parser paths.
+
+Across the same 10,376 inputs, Flyrail accepted 440 of 3,104 invalid inputs, down
+from 922. It rejected 31 of 7,272 inputs that the references accepted, up from 30.
+The difference was [a write to a call result](https://github.com/tc39/test262-parser-tests/blob/0e808c74fbec780646434cad17bb22dc52461003/fail/a8beb1480f385441.js).
+V8 parsed `func() = 4`. In a separate module with a defined function, V8 called it
+once and then threw `ReferenceError`. Flyrail, Oxc and esbuild rejected the source.
+We kept the V8 parse verdict in the denominator.
+
+### Cost on the same programs
+
+Median native times in milliseconds for nine samples, using the previous JSX trial's
+1,923 JavaScript programs and 2,096 JSX programs.
+
+| Batch | Flyrail before | Flyrail now | Oxc now |
+| --- | ---: | ---: | ---: |
+| JavaScript readable | 3.801 | 4.114 | 3.833 |
+| JavaScript compact | 4.008 | 4.353 | 4.319 |
+| JSX readable | 12.871 | 14.242 | 14.301 |
+| JSX compact | 13.061 | 14.461 | 19.770 |
+
+On the unchanged application fixtures with 24 samples, Flyrail's compact JSX time
+rose from 47.45 to 49.71 µs. Oxc took 75.26 µs. These measurements include parsing
+and printing, not linking or Rails requests. They do not isolate which checks cost most.
+
+**Next experiment:** validate module declarations and exports. Flyrail still accepts
+43 invalid programs in the JavaScript module family. Check duplicate exports, missing
+local bindings and reexports before relying on that information for tree shaking.

@@ -228,6 +228,16 @@ for (const [name, family] of Object.entries(results.js.families)) {
   if (name.startsWith('invalid/class-')) assert.equal(family.acceptedInvalid, 0, name)
 }
 
+for (const name of ['invalid/assignment-target', 'invalid/pattern', 'invalid/super']) {
+  assert.equal(results.js.families[name].acceptedInvalid, 0, name)
+}
+for (const [name, family] of Object.entries(results.js.families)) {
+  if (name.startsWith('destructuring/') || name.startsWith('chain/')) {
+    assert.equal(family.executed, family.valid, name)
+  }
+}
+assert.equal(results.jsx.families['jsx-invalid-targets'].acceptedInvalid, 0, 'JSX targets')
+
 for (const [name, family] of Object.entries(results.jsx.families)) {
   if (family.valid) assert.equal(family.executed, family.valid, name)
 }

@@ -143,7 +143,6 @@ impl<'a> Plan<'a> {
     // In catch (x) { var x = value }, the declaration introduces a function binding
     // but its initializer writes to the catch binding. Preserve both names together.
     pub fn catch_parameter(&mut self, start: usize) {
-        self.pattern(start, Role::Binding);
         for token in &self.tokens[start..] {
             if token.role == Role::Binding
                 && let Text::Source(name) = token.text
