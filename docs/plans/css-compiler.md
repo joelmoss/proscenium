@@ -720,3 +720,115 @@ against reading every source on every render. Include missed changes, a worker w
 requests and a save during a render. The production question is different: with precompilation,
 a manifest can supply versions and retained files can serve older links. This trial measured
 neither that setup nor compressed HTTP/2 delivery.
+
+## Reusing module digests across renders
+
+Can we skip reading unchanged files without trusting a notification that might not arrive?
+This trial keeps the same two delivery options and the same seven visits. The browser uses
+versioned URLs throughout. One worker reads all the inputs on each visit. Another caches
+the source bytes and module digests. Neither needs another process or a development build.
+
+### Which files changed?
+
+Rails 8.1.4.1 [defaults to ActiveSupport::FileUpdateChecker](https://github.com/rails/rails/blob/v8.1.4.1/railties/lib/rails/application/configuration.rb#L62).
+Its [polling check](https://github.com/rails/rails/blob/v8.1.4.1/activesupport/lib/active_support/file_update_checker.rb)
+compares the file count and the newest modification time. A callback means something changed,
+not which path changed. The optional [evented checker](https://github.com/rails/rails/blob/v8.1.4.1/activesupport/lib/active_support/evented_file_update_checker.rb)
+also exposes a flag. It needs `listen`, which is not in the benchmark bundle.
+
+The [probe](../../benchmarks/flyrail/trials/invalidation.rb) watches 500 modules and one mixin
+with the real polling checker. An ordinary save advanced the newest timestamp and triggered
+a callback. Two further saves did not. One rewrote a module in place. The other replaced the
+mixin by renaming a new file over it. Both preserved size and restored the original modification
+time. These are missed changes in the polling checker, not a simulation of native OS events.
+
+The [input cache](../../benchmarks/flyrail/trials/input_cache.rb) therefore checks each file the
+page needs. It compares device, inode, size, modification time and change time. It reuses a
+module digest only while both the source and its mixin still have the same cached bytes.
+It reads a changed mixin once, then updates its consumers as they appear. The fixture still
+supplies each module's mixin path. The trial does not discover new import edges.
+
+The worker checks the metadata again before publishing the snapshot. In the concurrency probe
+the main thread changes a module and its mixin after the rendering thread has captured its
+first module. The second pass detects the change and the render starts over. After three
+unstable attempts the trial raises rather than returning a version it could not verify.
+This check caught both missed saves and the concurrent edit on the test machine. It cannot
+distinguish two revisions with identical metadata or promise atomic reads across files.
+
+### Comparison with full reads
+
+Both paths now use [version 2](../../benchmarks/flyrail/trials/versions.rb) of the URL format.
+Hash each module with its public path and definitions, then hash the ordered module digests
+with the compiler and format version. The earlier results used one digest over the raw inputs
+at commit `0ec9edfbbe`. Rerun the full read control alongside the cache rather than subtracting
+the earlier timings. The cached path also retains resolved file names, so a saving is not solely
+the cost of hashing.
+
+The [driver](../../benchmarks/flyrail/trials/adaptive.mjs) requires both workers to produce
+identical URLs for every visit, including each edit. It measures the Rails link generation
+time separately from the full navigation. It also checks the number of file reads and module
+digests, then repeats the replacement worker and delayed CSS request checks.
+
+```sh
+bundle exec ruby bench.rb flyrail --incremental --samples 4 --modules 100,500 \
+  --latency 0 --mbps 0 --json tmp/flyrail-incremental.json
+bundle exec ruby bench.rb flyrail --incremental --samples 4 --modules 500 \
+  --latency 20 --mbps 10 --json tmp/flyrail-incremental-network.json
+```
+
+### Incremental results on localhost
+
+All times are medians in milliseconds on macOS arm64. The first four timing columns measure
+only link construction in Rails. The last two measure full browser loads. Each row pools three
+layouts and four runs per layout. The unchanged columns cover both return visits per run.
+The last column takes the median of the seven visit totals, not a sum of medians.
+
+| Modules | Sheets | Inputs | Cold | Unchanged | Module edit | Mixin edit | Unchanged load | Seven loads |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | One | Full | 3.33 | 2.30 | 2.34 | 2.40 | 13.95 | 196.0 |
+| 100 | Groups | Full | 4.27 | 2.68 | 2.30 | 3.68 | 29.00 | 195.4 |
+| 100 | One | Cached | 5.28 | 0.62 | 0.83 | 0.71 | 11.15 | 177.5 |
+| 100 | Groups | Cached | 6.15 | 0.66 | 0.92 | 2.06 | 25.90 | 195.5 |
+| 500 | One | Full | 13.06 | 11.30 | 12.16 | 11.01 | 40.90 | 439.4 |
+| 500 | Groups | Full | 14.11 | 11.48 | 11.27 | 11.31 | 44.60 | 476.5 |
+| 500 | One | Cached | 14.81 | 3.09 | 3.21 | 3.38 | 35.50 | 400.2 |
+| 500 | Groups | Cached | 16.79 | 3.42 | 3.51 | 4.04 | 33.15 | 453.0 |
+
+Caching made the first render more expensive. After that, at 500 modules with one sheet,
+it cut unchanged link construction by 73%. The browser saved less: the median unchanged
+load fell by 5.4 ms. One sheet with cached inputs had the lowest median for seven visits
+in each local layout at both sizes.
+
+An unchanged return read no CSS content, computed no module digests and made no CSS requests.
+It still checked each file twice and combined the digests into group versions. The Rails
+checker alone took 1.46 ms for 501 files, the median of 21 unchanged polls in the local run.
+That is not a substitute for the work in the table. It neither identified the changed path nor
+caught the two saves with restored timestamps.
+
+### Incremental results with network limits
+
+Median total milliseconds for seven visits at 20 ms latency and 10 Mbps, four runs per row:
+
+| Modules | Layout | One, full | Groups, full | One, cached | Groups, cached |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 500 | Shared ends | 2466.4 | 1262.1 | 2415.8 | 1219.8 |
+| 500 | Shifted | 2091.0 | 1457.0 | 2060.5 | 1415.0 |
+| 500 | Interleaved | 2463.5 | 2190.4 | 2416.7 | 2141.7 |
+
+The input cache saved tens of milliseconds over the sequence. Which bytes the browser had to
+download mattered more. With shared ends, changing one control read one file, recomputed one
+module digest and fetched one group. Changing a mixin read one file, recomputed 100 digests
+and fetched six groups. With interleaved consumers that mixin edit fetched 24 groups on A.
+On the next visit to B the worker reused the mixin bytes, recomputed the 40 remaining consumer
+digests and the browser fetched 29 groups.
+
+Keep the per-file check and one versioned sheet as the next local development comparison.
+Do not skip the checks solely because Rails reported no change. The trial keeps the latest
+bytes for every module the worker has seen, plus two page snapshots. It serializes snapshot
+capture inside a worker. Neither retained memory nor contention under simultaneous page
+requests is measured here.
+
+The next correctness question is whether Flyrail can discover dependencies as it reads each
+module, then keep that graph current when an edit adds, removes or redirects an import. Compare
+the resulting links and CSS with a fresh worker after each edit. Keep the graph and the
+cascade the same whether the browser gets one sheet or several.

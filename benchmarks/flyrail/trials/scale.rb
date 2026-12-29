@@ -4,6 +4,7 @@ require_relative 'delivery'
 require_relative 'grouping'
 require_relative 'local_grouping'
 require_relative 'versions'
+require_relative 'input_cache'
 
 module Flyrail
   # Synthetic Rails component pages, using the original control and card sources. Only the
@@ -19,9 +20,13 @@ module Flyrail
         registered = []
         Proscenium::Importer.each_stylesheet(delete: true) { |path, _| registered << path }
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        @links = delivery.links(registered)
+        @links, snapshot = delivery.links(registered)
         elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
         response.set_header('Server-Timing', "links;dur=#{(elapsed * 1000).round(3)}")
+        if snapshot
+          response.set_header('X-Flyrail-Reads', snapshot.reads.to_s)
+          response.set_header('X-Flyrail-Digests', snapshot.digests.to_s)
+        end
         render 'pages/scale', layout: false
       end
     end
@@ -35,17 +40,25 @@ module Flyrail
       if mode.end_with?('-versioned')
         mode = mode.delete_suffix('-versioned')
         @versions = Versions.new(library)
+        if mode.end_with?('-cached')
+          mode = mode.delete_suffix('-cached')
+          @input_cache = InputCache.new(Rails.root, @sheets)
+        end
       end
       @grouping = LocalGrouping.new if mode == 'local'
       @grouping = Grouping.new([paths('first'), paths('second')], @sheets) if mode == 'adaptive'
     end
 
     def links(paths)
-      runs = runs(paths)
-      return runs.map(&:first) unless @versions
+      groups = runs(paths)
+      return [groups.map(&:first), nil] unless @versions
 
-      definitions = {}
-      @versions.links(runs) { |members| inputs(members, definitions) }
+      snapshot = @input_cache&.snapshot(paths)
+      definitions = {} unless snapshot
+      links = @versions.links(groups) do |members|
+        snapshot ? snapshot.inputs.fetch_values(*members) : inputs(members, definitions)
+      end
+      [links, snapshot]
     end
 
     # Only the all-pages comparison asks for either list before a page is rendered.
@@ -76,7 +89,9 @@ module Flyrail
 
     def inputs(members, definitions = {})
       result = []
-      each_input(members, definitions) { |path, source, defs| result << [path, source, defs] }
+      each_input(members, definitions) do |path, source, defs|
+        result << Versions.input(path, source, defs)
+      end
       result
     end
 

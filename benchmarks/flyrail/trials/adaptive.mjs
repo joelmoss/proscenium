@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -109,7 +110,7 @@ async function race(page, worker, links) {
 }
 
 async function session(page, count, mode, options, withWorker, library, record) {
-  const { layout, pageLocal, restart, compareVersions } = options
+  const { layout, pageLocal, restart, compareVersions, references } = options
   const immutable = mode.endsWith('-versioned')
   const cached = new Set()
   const responses = await network(page, options.latency, options.mbps)
@@ -126,6 +127,22 @@ async function session(page, count, mode, options, withWorker, library, record) 
     assert.equal(response.status(), 200)
     const { ms, html, linkMs, links, order, items, winner, minimum } = await page.evaluate(inspect)
     const requests = responses.length
+    const work = {}
+    if (references) {
+      // The same library and public paths must produce identical links in two unrelated roots,
+      // including after both edits. Compare every link, not just how many requests were made.
+      const key = `${mode.split('-')[0]} ${step}`
+      const paths = links.map(link => link.slice(worker.origin.length))
+      if (references.has(key)) assert.deepEqual(paths, references.get(key), key)
+      else references.set(key, paths)
+      if (mode.includes('-cached-')) {
+        work.reads = Number(response.headers()['x-flyrail-reads'])
+        work.digests = Number(response.headers()['x-flyrail-digests'])
+        const reads = { cold: count + 2, overlap: newModules, local: 1, mixin: 1 }
+        assert.equal(work.reads, reads[step] ?? 0, `${step}: source reads`)
+        assert.equal(work.digests, expected, `${step}: module fingerprints`)
+      }
+    }
     if (immutable) {
       assert.ok(links.every(link => /\?v=[a-f0-9]{64}$/.test(link)))
       const misses = links.filter(link => !cached.has(link))
@@ -160,7 +177,7 @@ async function session(page, count, mode, options, withWorker, library, record) 
     if (step === 'cold') assert.equal(validated, 0)
     if (step === 'local' && !immutable) assert.equal(validated, requests - 1)
     if (step === 'revisit' && !pageLocal && mode !== 'combined') assert.equal(validated, requests)
-    const result = { ms, html, linkMs, sheets: links.length, requests, validated, compiled, bytes }
+    const result = { ms, html, linkMs, sheets: links.length, requests, validated, compiled, bytes, ...work }
     if (!pageLocal) record(`${count} ${mode} ${step}`, result)
     return result
   }
@@ -210,10 +227,13 @@ async function session(page, count, mode, options, withWorker, library, record) 
 }
 
 export async function adaptive(browser, samples, withWorker, values, record) {
-  const compareVersions = Boolean(values.versioned)
+  const compareVersions = Boolean(values.versioned || values.incremental)
   const pageLocal = Boolean(values['page-local']) || compareVersions
   let modes = pageLocal ? ['combined', 'adaptive', 'local'] : ['separate', 'combined', 'adaptive']
   if (compareVersions) modes = ['combined', 'local', 'combined-versioned', 'local-versioned']
+  if (values.incremental) {
+    modes = ['combined-versioned', 'local-versioned', 'combined-cached-versioned', 'local-cached-versioned']
+  }
   const layouts = pageLocal ? ['shared', 'shifted', 'interleaved'] : ['shared']
   const sizes = (values.modules ?? '100,250,500').split(',').map(Number)
   const latency = Number(values.latency ?? 20)
@@ -225,18 +245,22 @@ export async function adaptive(browser, samples, withWorker, values, record) {
   const dir = await mkdtemp(join(tmpdir(), 'flyrail-'))
   try {
     const library = buildRust(dir)
+    const invalidation = values.incremental && JSON.parse(execFileSync(process.env.RUBY,
+      [join(import.meta.dirname, 'invalidation.rb')], { encoding: 'utf8' }))
     for (let i = 0; i < samples; i++) {
       const order = [...modes.slice(i % modes.length), ...modes.slice(0, i % modes.length)]
       for (const count of sizes) {
         console.log(`Sample ${i + 1}/${samples}: ${count} modules at ${latency} ms, ${mbps || 'unlimited'} Mbps`)
         for (const layout of layouts) {
+          const references = values.incremental && new Map()
           for (const mode of order) {
-            const checkWorker = compareVersions ? mode.endsWith('-versioned') : mode === 'local'
+            let checkWorker = compareVersions ? mode.endsWith('-versioned') : mode === 'local'
+            if (values.incremental) checkWorker = mode.includes('-cached-')
             const restart = checkWorker && i === 0
             const page = await browser.newPage()
             try {
-              await session(page, count, mode, { latency, mbps, layout, pageLocal, restart, compareVersions },
-                withWorker, library, record)
+              const options = { latency, mbps, layout, pageLocal, restart, compareVersions, references }
+              await session(page, count, mode, options, withWorker, library, record)
             } finally {
               await page.close()
             }
@@ -244,7 +268,7 @@ export async function adaptive(browser, samples, withWorker, values, record) {
         }
       }
     }
-    return { compiler: 'rust', modes, layouts, sizes, latency, mbps }
+    return { compiler: 'rust', modes, layouts, sizes, latency, mbps, invalidation }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

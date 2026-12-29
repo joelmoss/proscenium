@@ -4,6 +4,15 @@ module Flyrail
   # Benchmark only. Keep the inputs of the last two HTML responses, not compiled CSS. Another
   # worker can serve a URL independently if it still has the same files and compiler.
   class Versions
+    # Both policies use the same fixed-width module digests. Retain the exact inputs alongside
+    # the digest so an edit cannot change what a request for an earlier version compiles.
+    def self.input(path, source, definitions)
+      digest = Digest::SHA256.new
+      digest << [path.bytesize, source.bytesize, definitions.bytesize].pack('Q>3')
+      digest << path << source << definitions
+      [path, source, definitions, digest.digest].freeze
+    end
+
     def initialize(library)
       @compiler = Digest::SHA256.file(library).digest
       @recent = []
@@ -39,13 +48,9 @@ module Flyrail
     private
 
     def fingerprint(inputs)
-      # v1 fixes the trial's path-to-class mapping and newline separator. Lengths separate
-      # variable-size inputs even if a source contains a delimiter or a zero byte.
-      digest = Digest::SHA256.new << 'flyrail-css-v1' << @compiler
-      inputs.each do |path, source, definitions|
-        digest << [path.bytesize, source.bytesize, definitions.bytesize].pack('Q>3')
-        digest << path << source << definitions
-      end
+      # v2 changes the digest format, not the path-to-class mapping or newline separator.
+      digest = Digest::SHA256.new << 'flyrail-css-v2' << @compiler
+      inputs.each { |input| digest << input.last }
       digest.hexdigest
     end
   end
