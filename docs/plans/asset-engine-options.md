@@ -398,6 +398,33 @@ work. Proposal: keep any Rust trial as a separate development build until it can
 
 ## Fair measurements
 
+Run the Flyrail baseline with Node 22.13 or later, pnpm 10.34.6 and the repository's Ruby and Go
+toolchains. Install the development and test gems, including Puma. The browser runs headlessly.
+
+```sh
+bundle install
+GOWORK=off bundle exec rake compile:local
+cd benchmarks/flyrail
+pnpm install --frozen-lockfile
+pnpm exec playwright install chromium --only-shell
+cd ../..
+bundle exec ruby bench.rb flyrail --samples 5 --idle --json baseline.json
+```
+
+The driver creates disposable Rails roots, starts Puma on loopback and checks five pages in Chromium:
+a disclosure, a product catalogue, a React counter, a React task board with a lazy panel and a Rails
+workshop schedule. Each cold sample is the first navigation on a new worker after boot. Warm reuses
+the worker, not the browser cache. Neither flushes the OS cache. Page time ends at the app's first
+ready mark, not at paint. The browser checks styles and interactions separately. Page request
+counts and transfer sizes exclude HTML and subsequent interactions.
+
+HTTP samples include response bodies over loopback. Edit timings begin after writing the file.
+The shared mixin case requests twelve affected sheets concurrently. Builder timings include Ruby
+and FFI but not HTTP. Full precompile starts with an empty output directory and includes writing
+the manifest. Output bytes count JS and CSS without maps. All five pages must also work from
+fingerprinted outputs. `--idle` adds one process sample after 36 seconds without work on macOS or
+Linux. `--json` saves raw samples to a new file. Use at least 20 samples to interpret p95.
+
 The [Ruby build benchmark](../../benchmarks/build.rb) uses one small file. The
 [Go benchmarks](../../test/benchmark_test.go) cover CSS and a JS import of a CSS Module. Use them
 to explain results, but make decisions from complete Rails requests and browser loads.

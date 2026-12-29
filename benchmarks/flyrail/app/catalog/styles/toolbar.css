@@ -1,0 +1,25 @@
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--gap);
+
+  & label:not(.toggle) {
+    display: grid;
+    flex: 1 1 12rem;
+  }
+
+  & .toggle {
+    padding-block: 8px;
+
+    &:has(:checked) {
+      color: var(--accent);
+      font-weight: 600;
+    }
+  }
+
+  & .count {
+    flex-basis: 100%;
+    color: var(--muted);
+  }
+}

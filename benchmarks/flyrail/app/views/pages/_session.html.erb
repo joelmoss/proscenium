@@ -1,0 +1,7 @@
+<article class="<%= css_module(:session, path: Rails.root.join('app/roster/session')) %>">
+  <h2><%= session %></h2>
+  <% 4.times do |index| %>
+    <button class="<%= css_module(:slot, path: Rails.root.join("app/roster/#{session}")) %>"
+            <%= 'disabled' if index.zero? %>><%= index + 9 %>:00</button>
+  <% end %>
+</article>

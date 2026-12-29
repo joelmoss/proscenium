@@ -1,0 +1,14 @@
+@layer controls {
+  .slot {
+    @mixin control from url('../shared.css');
+    color: hsl(var(--tone, 210) 70% 22%);
+    background: hsl(var(--tone, 210) 65% 95%);
+    border: 1px solid currentColor;
+    min-inline-size: 5rem;
+
+    &:disabled { opacity: 0.55; }
+    &:enabled:hover { background: white; }
+    &:focus-visible { outline: 2px solid currentColor; }
+    @container (width > 36rem) { margin-inline-end: 1rem; }
+  }
+}

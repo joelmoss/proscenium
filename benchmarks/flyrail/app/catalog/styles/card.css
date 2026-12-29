@@ -1,0 +1,76 @@
+.slot {
+  container: card / inline-size;
+}
+
+.card {
+  --edge: var(--border);
+
+  display: grid;
+  grid-template-rows: auto auto 1fr auto;
+  gap: 0.5rem;
+  height: 100%;
+  padding: var(--gap);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--surface);
+
+  &:has(s) {
+    --edge: var(--sale);
+
+    & .current {
+      color: var(--sale);
+    }
+  }
+
+  & .media {
+    aspect-ratio: 3 / 2;
+    border-radius: 6px;
+    background: var(--swatch);
+  }
+
+  & h2 {
+    font-size: 1.125rem;
+  }
+
+  & .details {
+    display: grid;
+    align-content: start;
+    gap: 0.25rem;
+  }
+
+  & .rating,
+  & s {
+    color: var(--muted);
+    font-size: 0.875rem;
+  }
+
+  & .current {
+    font-weight: 700;
+  }
+
+  & button {
+    width: 100%;
+    background: var(--accent);
+    color: var(--surface);
+    cursor: pointer;
+
+    &:disabled {
+      background: var(--canvas);
+      color: var(--muted);
+      cursor: not-allowed;
+    }
+  }
+}
+
+@container card (inline-size >= 26rem) {
+  .card {
+    grid-template-rows: auto 1fr auto;
+    grid-template-columns: 10rem 1fr;
+    column-gap: var(--gap);
+
+    & .media {
+      grid-row: 1 / -1;
+      aspect-ratio: auto;
+    }
+  }
+}

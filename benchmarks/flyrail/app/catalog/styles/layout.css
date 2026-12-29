@@ -1,0 +1,24 @@
+#root {
+  display: grid;
+  gap: var(--gap);
+  max-width: 80rem;
+  margin-inline: auto;
+  padding: var(--gap);
+}
+
+.masthead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gap);
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(var(--card-min), 100%), 1fr));
+  gap: var(--gap);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}

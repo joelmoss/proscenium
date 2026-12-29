@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title><%= @page.capitalize %></title>
+    <%= include_assets %>
+  </head>
+  <body>
+    <main id="root">
+      <% if @page == 'roster' %>
+        <h1>Workshop schedule</h1>
+        <label><input type="checkbox" id="available"> Available seats only</label>
+        <output id="total"></output>
+        <%= render partial: 'pages/session', collection: @sessions %>
+      <% end %>
+    </main>
+  </body>
+</html>

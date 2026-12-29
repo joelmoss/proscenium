@@ -1,0 +1,4 @@
+@define-mixin control {
+  border-radius: 7px;
+  padding: 8px;
+}

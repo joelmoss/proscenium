@@ -1,0 +1,11 @@
+:root {
+  --ink: #1f2933;
+  --muted: #52606d;
+  --surface: #ffffff;
+  --canvas: #f5f7fa;
+  --border: #9aa5b1;
+  --accent: #0b69a3;
+  --sale: #ab091e;
+  --gap: 1rem;
+  --card-min: 15rem;
+}
