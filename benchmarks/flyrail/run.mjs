@@ -15,6 +15,7 @@ const { values } = parseArgs({ options: {
   idle: { type: 'boolean' },
   trials: { type: 'boolean' },
   javascript: { type: 'boolean' },
+  minify: { type: 'boolean' },
   aggregate: { type: 'boolean' },
   adaptive: { type: 'boolean' },
   'page-local': { type: 'boolean' },
@@ -31,9 +32,9 @@ const { values } = parseArgs({ options: {
 } })
 const compareVersions = values.versioned || values.incremental || values.graph
 const scale = values.adaptive || values['page-local'] || compareVersions
-const experiments = [values.javascript, values.trials, values.aggregate, values.adaptive, values['page-local'],
+const experiments = [values.minify, values.javascript, values.trials, values.aggregate, values.adaptive, values['page-local'],
   values.versioned, values.incremental, values.graph, values.identity, values.parity, values.rollout].filter(Boolean)
-const standalone = scale || values.javascript || values.aggregate || values.identity || values.parity || values.rollout
+const standalone = scale || values.minify || values.javascript || values.aggregate || values.identity || values.parity || values.rollout
 assert.ok(experiments.length <= 1 && !(standalone && values.idle),
   'Run each experiment separately')
 assert.ok(scale || !(values.modules || values.latency || values.mbps), 'Network and module options require a scale experiment')
@@ -185,8 +186,12 @@ function report() {
 
 const browser = await chromium.launch()
 environment.chromium = browser.version()
-let memory
-try {
+async function run() {
+  if (values.minify) {
+    const { minify } = await import('./trials/minify/run.mjs')
+    return minify(browser, navigate, samples, values.json, environment)
+  }
+  let memory
   if (values.trials) {
     const { trials } = await import('./trials/run.mjs')
     environment.trials = await trials(browser, samples, withWorker, navigate, record)
@@ -239,6 +244,10 @@ try {
   if (values.json) {
     await writeFile(values.json, JSON.stringify({ environment, timings, memory }, null, 2) + '\n', { flag: 'wx' })
   }
+}
+
+try {
+  await run()
 } finally {
   await browser.close()
 }

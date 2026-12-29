@@ -409,3 +409,165 @@ and [Go module](../../go.mod), without starting a browser or a Rails server.
 source locations and report errors without losing the measured advantage? Compare that
 work with Oxc on the same components before choosing a parser. None of these timings
 includes resolution, transformation, linking, printing, Rails requests or browser execution.
+
+## What minification is worth
+
+**Build a compact printer and record lexical bindings first.** On the five public fixtures,
+Oxc's compact printer and local name mangling saved 10,589 Brotli bytes. That was 91.5% of
+the saving from its full minifier, for 2.96 ms instead of 7.26 ms. Full compression saved a
+further 980 bytes, 791 of them in the largest shared chunk. This is evidence about which
+work to prioritise, not a prediction of Flyrail's speed.
+
+### Common inputs
+
+The [fixture builder](../../benchmarks/flyrail/trials/minify/corpus.mjs) uses npm esbuild
+0.28.2 to build the disclosure, catalogue, counter, board and roster together. The input is
+11 unminified ESM files with automatic splitting, the production React 18.3.1 packages and
+a lazy details panel. The largest shared chunk accounts for 230,941 of 292,394 input bytes.
+The React distribution already contains minified code. These are not 292 KB of handwritten
+application code. The totals count each chunk once, not once per page.
+
+The [Rails worker](../../benchmarks/flyrail/trials/minify/inputs.rb) renders the actual
+bodies and prepares one ordered sheet per page. The board includes the details styles up
+front. The Rust trial expands the CSS Modules. Proscenium resolves the other two sheets,
+including the catalogue's layered imports, before any timed pass. Those two inputs have
+already been through esbuild's printer.
+
+The [adapters](../../benchmarks/flyrail/trials/minify/engines.mjs) process identical files
+individually without source maps, property mangling or a second bundle. The
+[driver](../../benchmarks/flyrail/trials/minify/run.mjs) compresses each output separately
+using gzip level 9 and Brotli quality 9. It checks byte stability across seven timed runs.
+Times are warm medians for all files, serially, including the Node API boundary but excluding
+bundling, file reads, transport compression and the browser. npm esbuild uses a service
+process, Oxc and SWC use native bindings, and Terser runs in JavaScript. These times do not
+compare native compiler cores or the cost of minifying inside Proscenium's Go build.
+
+### JavaScript
+
+Compact means printing without optional spacing or ordinary comments. Names adds identifier
+mangling to compact. Syntax adds the engine's compressor to compact without mangling. Full
+enables both. Printers also change quotes, punctuation and sometimes syntax. They do not
+offer identical passes. The names of exported bindings and object properties are not targets.
+
+| Engine and options | Raw bytes | gzip | Brotli | ms |
+| --- | ---: | ---: | ---: | ---: |
+| Input | 292394 | 70309 | 65019 | |
+| esbuild compact | 184523 | 60725 | 56665 | 12.016 |
+| esbuild names | 174741 | 59218 | 55270 | 12.281 |
+| esbuild syntax | 179011 | 59926 | 55996 | 13.047 |
+| esbuild full | 169426 | 58452 | 54767 | 11.953 |
+| Oxc compact | 184506 | 60709 | 56658 | 1.790 |
+| Oxc names | 174262 | 58419 | 54430 | 2.958 |
+| Oxc syntax | 176325 | 59250 | 55416 | 6.407 |
+| Oxc full | 166809 | 57132 | 53450 | 7.263 |
+| SWC compact | 184519 | 60621 | 56598 | 7.869 |
+| SWC names | 174745 | 58712 | 54641 | 9.159 |
+| SWC syntax | 176456 | 59535 | 55727 | 25.361 |
+| SWC full | 167391 | 57502 | 53810 | 26.550 |
+| Terser compact | 183634 | 60721 | 56619 | 37.888 |
+| Terser names | 173860 | 58800 | 54818 | 87.253 |
+| Terser syntax | 176837 | 59578 | 55704 | 157.126 |
+| Terser full | 167741 | 57854 | 54085 | 193.511 |
+
+Terser exposes narrower switches. Its compressor changes output even with its defaults
+disabled, so the control runs the compressor with all optional passes off. Each other row
+turns on just one group, without mangling.
+
+| Pass group | Raw bytes | gzip | Brotli | ms |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 183555 | 60691 | 56601 | 58.902 |
+| Evaluate constant expressions | 183555 | 60691 | 56602 | 59.080 |
+| Dead code, unused bindings and side effects | 183540 | 60685 | 56596 | 84.894 |
+| Simplify expressions and control flow | 179239 | 60118 | 56112 | 65.277 |
+
+These savings are not additive. Folding a condition may enable a later pass to remove a
+branch. The bundler had already selected the production branches and shaken the graph.
+In a separate comparison, switching off esbuild's graph tree shaking produced 65,197
+Brotli bytes instead of 65,019, although the raw output was 898 bytes smaller. Bundle
+times were 11.403 and 11.262 ms respectively. That comparison includes changes to chunk
+layout and references. It says little about a library with many unused exports.
+
+### CSS
+
+| Engine and options | Raw bytes | gzip | Brotli | ms |
+| --- | ---: | ---: | ---: | ---: |
+| Input | 13382 | 3320 | 2893 | |
+| esbuild compact | 10114 | 2931 | 2479 | 1.400 |
+| esbuild full | 10076 | 2918 | 2469 | 1.783 |
+| Lightning CSS full | 9239 | 2853 | 2430 | 0.437 |
+
+Lightning CSS saved another 49 Brotli bytes over compact esbuild. It does not expose an
+equivalent independent whitespace switch here. These results do not justify reordering
+rules or merging distant selectors. Start with the [CSS printing rules](css-compiler.md#5-print-once-and-keep-the-origin-of-every-edit).
+
+All engines kept the same CSS Module names. The roster uses names rendered by Ruby. The
+board looks up `priority_${priority}` at runtime, including `priority_low`, which has no
+selector. A shorter naming scheme would need the same deterministic rule for a scope and
+local name in Ruby, JavaScript and CSS. A table of selectors in the current bundle cannot
+satisfy that contract. No class shortening saving is included here.
+
+### Browser and cache
+
+The [browser trial](../../benchmarks/flyrail/trials/minify/browser.mjs) ran the five existing
+interaction and computed style checks against 25 variants. All 125 passed. Each comparison
+changes only JavaScript or only CSS. Seven fresh Chromium contexts per measured variant
+loaded the board over loopback with Brotli. The figures below are medians in milliseconds.
+
+| Changed from input | Background parsing | Module compilation | Module evaluation | CSS parsing | Board ready |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Neither | 2.542 | 0.060 | 2.267 | 0.064 | 13.1 |
+| esbuild JS full | 2.239 | 0.056 | 2.168 | 0.061 | 12.5 |
+| Oxc JS full | 2.204 | 0.056 | 2.151 | 0.059 | 12.3 |
+| SWC JS full | 2.279 | 0.053 | 2.130 | 0.062 | 13.2 |
+| Terser JS full | 2.230 | 0.055 | 2.168 | 0.059 | 12.4 |
+| esbuild CSS full | 2.557 | 0.059 | 2.196 | 0.059 | 13.0 |
+| Lightning CSS full | 2.554 | 0.059 | 2.207 | 0.057 | 14.6 |
+
+Chromium's `V8CompileDuration` counter read zero for streamed modules. Instead the trial
+sums the elapsed trace spans for `v8.parseOnBackgroundParsing`, `v8.compileModule`,
+`v8.evaluateModule` and `ParseAuthorStyleSheet` separately in the page renderer. Spans
+can overlap. Do not add them or equate module evaluation with all application work. The
+board's own ready mark ranged from 12.5 to 18.5 ms without minification and 12.1 to
+14.1 ms with Oxc. This does not establish a user visible winner.
+
+The cache trial opened the lazy panel in four new tabs sharing each variant's HTTP cache.
+It counts actual asset response bodies, not HTML or headers. esbuild used its own CSS
+minifier. The other three used Lightning CSS.
+
+| Full JS | Cold Brotli bytes | Repeat | Edited details label | Then edited badge colour |
+| --- | ---: | ---: | ---: | ---: |
+| esbuild | 50395 | 0 | 4668 | 680 |
+| Oxc | 49163 | 0 | 4541 | 685 |
+| SWC | 49518 | 0 | 4542 | 685 |
+| Terser | 49766 | 0 | 4584 | 685 |
+
+Changing the lazy panel fetched its new chunk and the board entry that referenced it.
+Changing the colour fetched only the board stylesheet. All four reused the shared chunks.
+The trial reused unmodified inputs, hashed entries by response and used esbuild's chunk
+names within each variant. It did not test switching minifiers across releases.
+
+### Implications for Flyrail
+
+Retain token boundaries, line breaks that affect parsing, source spans, scopes, binding
+sites and references. Resolve each reference before assigning a short name. Preserve
+public names and handle observable function names, shadowing, shorthand properties and
+direct `eval` before enabling mangling. A single parse does not require emitting text
+before the scope is known. Keep effect and reachability analysis in the shared compiler
+rather than relying on a production minifier to discover dependencies.
+
+For the next JSX experiment, compare readable and compact output with identical bindings,
+source locations and execution. Measure the cost of tracking scopes before taking on a
+general expression optimiser.
+
+### Reproduce the minifier trial
+
+Apple M5 Pro, Darwin 27.3.0 arm64, Node 26.15.1, Chromium 161.0.8219.4, npm esbuild
+0.28.2, Oxc 0.165.1, SWC 1.16.32, Terser 5.51.4 and Lightning CSS 1.33.0.
+The [benchmark lock](../../benchmarks/flyrail/pnpm-lock.yaml) pins the packages.
+Use the existing Rust CSS and Playwright prerequisites and a new JSON filename.
+
+```sh
+pnpm --dir benchmarks/flyrail install --frozen-lockfile
+bundle exec rake compile:local
+bundle exec ruby bench.rb flyrail --minify --samples 7 --json tmp/flyrail-minify.json
+```
