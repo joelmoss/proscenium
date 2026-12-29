@@ -832,3 +832,97 @@ The next correctness question is whether Flyrail can discover dependencies as it
 module, then keep that graph current when an edit adds, removes or redirects an import. Compare
 the resulting links and CSS with a fresh worker after each edit. Keep the graph and the
 cascade the same whether the browser gets one sheet or several.
+
+## Discovering dependencies from CSS
+
+`--graph` gives the compiler the current page's entries and no mixin map. The
+[Rust scanner](../../benchmarks/flyrail/trials/rust/scan.rs) uses the trial compiler's lexer to
+locate imports, mixin calls and definitions. It returns byte ranges to [Ruby](../../benchmarks/flyrail/trials/scanner.rb).
+Text in comments, strings and custom property values does not create dependencies.
+
+The [linker](../../benchmarks/flyrail/trials/graph.rb) follows local imports in place, including
+repeated imports. It resolves a relative reference from the file containing it, not from the
+entry. `@rubygems/` paths use the roots in [BundledGems](../../lib/proscenium/bundled_gems.rb).
+Only definitions reached by a call enter the compiler's input. Each gets a short name in order
+of first use. Two files can both define `shade` without one overwriting the other. A call from
+one file to another and back is valid unless it returns to an active mixin. An import returning
+to an active stylesheet is a cycle.
+
+The [cache](../../benchmarks/flyrail/trials/input_cache.rb) remembers which files each entry
+used, in the order it encountered them. If the importer changed, it rediscovers the dependencies
+before checking files the importer may have dropped. Changing a reference can change the
+dependency list without changing the CSS. For example, redirecting a call to an identical
+definition leaves the link and compiled fragment alone, but the next edit must follow the new
+reference. Discovery happens during HTML rendering. The native compiler still runs only on a
+CSS request in the browser timings.
+
+### Correctness after edits
+
+The [edit sequence](../../benchmarks/flyrail/trials/graph_edits.rb) and
+[comparison](../../benchmarks/flyrail/trials/graph_trial.rb) cover 68 states. Each gets a build
+with the existing caches and another with empty caches. The comparison requires identical CSS
+bytes and versioned links, or the same error. It also checks the list of modules recompiled
+against the expected list. Chromium checks the computed styles separately, since two builds
+can agree and still both be wrong.
+
+* All 57 successful states matched, including adding, removing, reordering and redirecting
+  imports, nested calls, duplicate names, shared definitions and edits to disconnected files.
+* The other 11 states reported the expected cycles, missing files or missing mixins. Fixing an
+  error did not lose edits made while an earlier build was failing.
+* The engine cases use the root of `Gem1::Engine` and import
+  [gem4's stylesheet](../../fixtures/external/gem4/lib/gem4/styles.module.css), which itself
+  uses a relative mixin and definitions in two other gems. Only temporary app files change.
+
+This is not a complete CSS resolver. The trial handles simple local `.css` imports and the
+fixture's mixin syntax. It rejects qualified imports and remote URLs. It inserts imported rules
+into the entry before class scoping. The cascade probes use global selectors, so they do not
+establish independent class identities for imported CSS Modules. It does not rebase asset URLs.
+
+### How to measure discovery
+
+```sh
+bundle exec ruby bench.rb flyrail --graph --samples 4 --modules 100,500 \
+  --latency 0 --mbps 0 --json tmp/flyrail-graph.json
+bundle exec ruby bench.rb flyrail --incremental --samples 4 --modules 500 \
+  --latency 0 --mbps 0 --json tmp/flyrail-fixed.json
+```
+
+The first command also runs the correctness cases outside the timings. The large pages use
+the same three layouts as the previous trial. The fresh policy reconstructs the dependency
+graph on each render. The cached policy reuses parsed files, dependencies and digests across
+renders. Both reuse compiled fragments and the browser cache. The second command measures
+the previous approach with known dependencies. It is a separate run, not an interleaved
+comparison. Neither command measures production delivery.
+
+### Discovery results
+
+Median milliseconds on localhost, pooling four runs per layout across three layouts. Cold,
+unchanged and edit columns measure link generation during HTML rendering. Unchanged covers
+the two return visits per run. The final column measures all seven browser loads together.
+
+| Modules | Sheets | Dependencies | Cold | Unchanged | Module edit | Mixin edit | Seven loads |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 | One | Discovered, fresh | 12.05 | 3.23 | 3.22 | 4.46 | 190.5 |
+| 100 | Groups | Discovered, fresh | 13.31 | 3.31 | 3.79 | 4.56 | 210.1 |
+| 100 | One | Discovered, cached | 11.08 | 0.57 | 0.91 | 0.85 | 176.4 |
+| 100 | Groups | Discovered, cached | 12.22 | 0.74 | 0.99 | 2.03 | 197.2 |
+| 500 | One | Discovered, fresh | 25.37 | 16.73 | 16.30 | 17.68 | 461.5 |
+| 500 | Groups | Discovered, fresh | 29.04 | 18.32 | 17.88 | 16.60 | 531.0 |
+| 500 | One | Discovered, cached | 25.96 | 2.75 | 3.57 | 3.76 | 393.5 |
+| 500 | Groups | Discovered, cached | 27.66 | 3.38 | 3.54 | 4.09 | 436.7 |
+| 500 | One | Fixed, fresh | 14.40 | 14.40 | 13.78 | 11.93 | 422.0 |
+| 500 | Groups | Fixed, fresh | 16.46 | 14.25 | 14.17 | 14.33 | 452.4 |
+| 500 | One | Fixed, cached | 17.36 | 2.94 | 3.17 | 2.93 | 366.4 |
+| 500 | Groups | Fixed, cached | 19.55 | 3.25 | 3.29 | 3.41 | 414.5 |
+
+Keep automatic discovery and cache the result. With one sheet and 500 modules, discovery
+added about 9 ms to the cold link generation median compared with the cached fixed map.
+On an unchanged return both took about 3 ms. Rebuilding the graph every time took nearly
+17 ms. The full browser median on unchanged visits fell from 46 ms to 34 ms with reuse.
+The cached policy needed no CSS reads or module digest calculations on those visits.
+
+The next question is class identity across imports. Give two modules the same local class
+name, reach them through both CSS and React, and check that each reference matches its own
+definition. Repeat after reordering imports and moving a dependency across an engine boundary.
+Check relative asset URLs at the same time. A link must keep the meaning it had in the source
+file, even if the browser downloads the CSS as part of another file.

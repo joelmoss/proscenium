@@ -7,6 +7,7 @@ require 'action_view/railtie'
 require 'proscenium'
 require 'puma'
 require 'tmpdir'
+require 'gem1' if ARGV.first == 'graph'
 
 module Flyrail
   class PagesController < ActionController::Base
@@ -84,6 +85,13 @@ module Flyrail
   def self.serve(root)
     prepare(root)
     pipe = IO.new(3, 'w')
+    if ARGV.first == 'graph'
+      require_relative 'trials/graph_trial'
+      Proscenium::Utils.singleton_class.prepend(Delivery::Scope)
+      pipe.puts({ graph: GraphTrial.run(ARGV.fetch(1)) }.to_json)
+      pipe.close
+      return
+    end
     if ARGV.first == 'native'
       pipe.puts({ native: native }.to_json)
       pipe.close

@@ -226,13 +226,46 @@ async function session(page, count, mode, options, withWorker, library, record) 
   }, ...args, new URL(original.origin).port)
 }
 
+async function checkGraph(browser, withWorker, library) {
+  const cases = await withWorker('graph', null, library)
+  const page = await browser.newPage()
+  try {
+    for (const { label, css, styles, error } of cases) {
+      if (error) continue
+      const actual = await page.evaluate(({ css, styles }) => {
+        const sheet = new CSSStyleSheet()
+        sheet.replaceSync(css)
+        document.adoptedStyleSheets = [sheet]
+        document.body.replaceChildren()
+        const result = {}
+        for (const [selector, properties] of Object.entries(styles)) {
+          const node = document.createElement(selector.startsWith('.') ? 'div' : selector)
+          if (selector.startsWith('.')) node.className = selector.slice(1)
+          document.body.append(node)
+          const computed = getComputedStyle(node)
+          result[selector] = Object.fromEntries(Object.keys(properties).map(key => [key, computed.getPropertyValue(key)]))
+        }
+        return result
+      }, { css, styles })
+      assert.deepEqual(actual, styles, label)
+    }
+  } finally {
+    await page.close()
+  }
+  return { cases: cases.length, errors: cases.filter(c => c.error).length }
+}
+
 export async function adaptive(browser, samples, withWorker, values, record) {
-  const compareVersions = Boolean(values.versioned || values.incremental)
+  const compareVersions = Boolean(values.versioned || values.incremental || values.graph)
   const pageLocal = Boolean(values['page-local']) || compareVersions
   let modes = pageLocal ? ['combined', 'adaptive', 'local'] : ['separate', 'combined', 'adaptive']
   if (compareVersions) modes = ['combined', 'local', 'combined-versioned', 'local-versioned']
   if (values.incremental) {
     modes = ['combined-versioned', 'local-versioned', 'combined-cached-versioned', 'local-cached-versioned']
+  }
+  if (values.graph) {
+    modes = ['combined-graph-versioned', 'local-graph-versioned',
+      'combined-graph-cached-versioned', 'local-graph-cached-versioned']
   }
   const layouts = pageLocal ? ['shared', 'shifted', 'interleaved'] : ['shared']
   const sizes = (values.modules ?? '100,250,500').split(',').map(Number)
@@ -245,6 +278,7 @@ export async function adaptive(browser, samples, withWorker, values, record) {
   const dir = await mkdtemp(join(tmpdir(), 'flyrail-'))
   try {
     const library = buildRust(dir)
+    const graph = values.graph && await checkGraph(browser, withWorker, library)
     const invalidation = values.incremental && JSON.parse(execFileSync(process.env.RUBY,
       [join(import.meta.dirname, 'invalidation.rb')], { encoding: 'utf8' }))
     for (let i = 0; i < samples; i++) {
@@ -252,10 +286,10 @@ export async function adaptive(browser, samples, withWorker, values, record) {
       for (const count of sizes) {
         console.log(`Sample ${i + 1}/${samples}: ${count} modules at ${latency} ms, ${mbps || 'unlimited'} Mbps`)
         for (const layout of layouts) {
-          const references = values.incremental && new Map()
+          const references = (values.incremental || values.graph) && new Map()
           for (const mode of order) {
             let checkWorker = compareVersions ? mode.endsWith('-versioned') : mode === 'local'
-            if (values.incremental) checkWorker = mode.includes('-cached-')
+            if (references) checkWorker = mode.includes('-cached-')
             const restart = checkWorker && i === 0
             const page = await browser.newPage()
             try {
@@ -268,7 +302,7 @@ export async function adaptive(browser, samples, withWorker, values, record) {
         }
       }
     }
-    return { compiler: 'rust', modes, layouts, sizes, latency, mbps, invalidation }
+    return { compiler: 'rust', modes, layouts, sizes, latency, mbps, invalidation, graph }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

@@ -5,6 +5,7 @@ module Flyrail
   # current entry's files, not every file ever requested by this worker.
   class InputCache
     FileState = Data.define(:stat, :bytes)
+    Entry = Data.define(:input, :dependencies)
     Snapshot = Data.define(:inputs, :reads, :digests)
 
     def initialize(root, sheets)
@@ -32,20 +33,14 @@ module Flyrail
     def collect(paths)
       seen = {}
       reads = 0
-      digests = 0
+      changes = {}
       inputs = {}
       paths.each do |path|
-        source = read(path, seen)
-        definitions = read(@sheets.fetch(path), seen)
-        previous = @modules[path]
-        if previous && previous[1].equal?(source) && previous[2].equal?(definitions)
-          inputs[path] = previous
-        else
-          raise "Unsupported sheet: #{path}" if source.match?(/@(?:import|namespace|charset)\b/i)
-
-          inputs[path] = Versions.input(path, source, definitions)
-          digests += 1
+        entry = @modules[path]
+        unless entry&.dependencies&.all? { |key, bytes| read(key, seen).equal?(bytes) }
+          entry = changes[path] = discover(path, seen)
         end
+        inputs[path] = entry.input
       end
       seen.each do |key, state|
         return nil unless same_file?(state.stat, File.stat(filename(key)))
@@ -53,8 +48,17 @@ module Flyrail
         reads += 1 unless state.equal?(@files[key])
       end
       @files.merge!(seen)
-      @modules.merge!(inputs) if digests.positive?
-      Snapshot.new(inputs, reads, digests)
+      @modules.merge!(changes) unless changes.empty?
+      Snapshot.new(inputs, reads, changes.size)
+    end
+
+    def discover(path, seen)
+      file = @sheets.fetch(path)
+      source = read(path, seen)
+      definitions = read(file, seen)
+      raise "Unsupported sheet: #{path}" if source.match?(/@(?:import|namespace|charset)\b/i)
+
+      Entry.new(Versions.input(path, source, definitions), { path => source, file => definitions })
     end
 
     def read(key, seen)

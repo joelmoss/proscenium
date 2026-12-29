@@ -5,6 +5,7 @@ require_relative 'grouping'
 require_relative 'local_grouping'
 require_relative 'versions'
 require_relative 'input_cache'
+require_relative 'graph'
 
 module Flyrail
   # Synthetic Rails component pages, using the original control and card sources. Only the
@@ -36,14 +37,16 @@ module Flyrail
       FileUtils.cp(File.join(__dir__, 'scale.html.erb'), Rails.root.join('app/views/pages'))
       @count = count
       @layout = layout
+      mode, *options = mode.split('-')
+      @graph_library = library if options.include?('graph')
       @modules = generate(count)
-      if mode.end_with?('-versioned')
-        mode = mode.delete_suffix('-versioned')
-        @versions = Versions.new(library)
-        if mode.end_with?('-cached')
-          mode = mode.delete_suffix('-cached')
-          @input_cache = InputCache.new(Rails.root, @sheets)
-        end
+      @versions = Versions.new(library) if options.include?('versioned')
+      if options.include?('cached')
+        @input_cache = if @graph_library
+                         Graph.new(Rails.root, library)
+                       else
+                         InputCache.new(Rails.root, @sheets)
+                       end
       end
       @grouping = LocalGrouping.new if mode == 'local'
       @grouping = Grouping.new([paths('first'), paths('second')], @sheets) if mode == 'adaptive'
@@ -53,7 +56,9 @@ module Flyrail
       groups = runs(paths)
       return [groups.map(&:first), nil] unless @versions
 
-      snapshot = @input_cache&.snapshot(paths)
+      cache = @input_cache
+      cache ||= Graph.new(Rails.root, @graph_library) if @graph_library
+      snapshot = cache&.snapshot(paths)
       definitions = {} unless snapshot
       links = @versions.links(groups) do |members|
         snapshot ? snapshot.inputs.fetch_values(*members) : inputs(members, definitions)
@@ -88,6 +93,11 @@ module Flyrail
     end
 
     def inputs(members, definitions = {})
+      if @graph_library
+        fresh = Graph.new(Rails.root, @graph_library).snapshot(members)
+        return fresh.inputs.fetch_values(*members)
+      end
+
       result = []
       each_input(members, definitions) do |path, source, defs|
         result << Versions.input(path, source, defs)
@@ -138,7 +148,8 @@ module Flyrail
         path = "/app/roster/#{name}"
         uses_accent = @layout == 'interleaved' ? (i % 5).zero? : i < fifth
         dependency = uses_accent ? accent : shared
-        @sheets[path] = dependency
+        # Discovery gets only the allowlist of requestable roots, never the fixture's edges.
+        @sheets[path] = @graph_library ? nil : dependency
         source = i.even? ? template.gsub('210', (i * 13 % 360).to_s) : card.dup
         # About one in sixteen modules has several additional variants, close to the sample's p95.
         5.times { |n| source << card.gsub('.item', ".variant_#{n}") } if (i % 16).zero?

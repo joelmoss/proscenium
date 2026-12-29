@@ -7,6 +7,8 @@
 //! rule selectors are then walked again. Unedited bytes are copied in runs that can span many
 //! statements, and nothing is allocated on the heap.
 
+mod scan;
+
 use std::mem::MaybeUninit;
 
 const TOO_SMALL: i64 = -1;

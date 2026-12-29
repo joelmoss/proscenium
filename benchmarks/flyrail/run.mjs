@@ -19,15 +19,16 @@ const { values } = parseArgs({ options: {
   'page-local': { type: 'boolean' },
   versioned: { type: 'boolean' },
   incremental: { type: 'boolean' },
+  graph: { type: 'boolean' },
   modules: { type: 'string' },
   latency: { type: 'string' },
   mbps: { type: 'string' },
   json: { type: 'string' },
 } })
-const compareVersions = values.versioned || values.incremental
+const compareVersions = values.versioned || values.incremental || values.graph
 const scale = values.adaptive || values['page-local'] || compareVersions
 const experiments = [values.trials, values.aggregate, values.adaptive, values['page-local'],
-  values.versioned, values.incremental].filter(Boolean)
+  values.versioned, values.incremental, values.graph].filter(Boolean)
 assert.ok(experiments.length <= 1 && (!(scale || values.aggregate) || !values.idle), 'Run each experiment separately')
 assert.ok(scale || !(values.modules || values.latency || values.mbps), 'Network and module options require a scale experiment')
 const samples = Number(values.samples)
@@ -54,7 +55,8 @@ async function withWorker(mode, measure, ...args) {
   try {
     const json = await text(worker.stdio[3])
     assert.ok(json, 'Rails failed to start')
-    const { port, root, build, ruby, rails, puma, native } = JSON.parse(json)
+    const { port, root, build, ruby, rails, puma, native, graph } = JSON.parse(json)
+    if (mode === 'graph') return graph
     if (mode === 'native') return native
     Object.assign(environment, { ruby, rails, puma })
     return await measure({ origin: `http://127.0.0.1:${port}`, root, build, pid: worker.pid })
@@ -154,7 +156,9 @@ function report() {
       'min ms': times[0].toFixed(2), 'max ms': times.at(-1).toFixed(2),
       'requests (first)': results[0].requests ?? '', 'bytes (first)': results[0].bytes ?? '',
       ...(scale && { '304s': results[0].validated, compiled: results[0].compiled }),
-      ...(values.incremental && { 'warm links ms': median(ordered(r => (r.visits.back.linkMs + r.visits.repeat.linkMs) / 2)).toFixed(2) }),
+      ...((values.incremental || values.graph) && {
+        'warm links ms': median(ordered(r => (r.visits.back.linkMs + r.visits.repeat.linkMs) / 2)).toFixed(2),
+      }),
       ...(compareVersions && { 'links ms/visit': (median(ordered(r => r.linkMs)) / 4).toFixed(2),
         'with edits ms': median(ordered(r => r.ms + r.editMs)).toFixed(2) }),
     }
