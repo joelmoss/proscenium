@@ -1,0 +1,23 @@
+[package]
+name = "flyrail-js"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[dependencies]
+memchr = "2"
+oxc_allocator = "=0.165.1"
+oxc_ast = "=0.165.1"
+oxc_ast_visit = "=0.165.1"
+oxc_parser = { version = "=0.165.1", default-features = false }
+oxc_semantic = "=0.165.1"
+oxc_span = "=0.165.1"
+oxc_str = "=0.165.1"
+oxc_syntax = "=0.165.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

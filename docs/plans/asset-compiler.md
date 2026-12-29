@@ -314,3 +314,98 @@ The current compiler remains the comparison during development. A new JS parser 
 for comparison, but switch the parser and linker together. Feeding printed JS back through esbuild
 would parse it again. Choose the language after measuring the same work and checking library loading,
 concurrent calls, fork and shutdown on every supported gem platform.
+
+## First JavaScript and JSX parser trial
+
+**The trial does not justify a separate dependency scan before a full parse.** On ten JSX
+files the Rust prototype saved 2.73 microseconds over Oxc at the median, but it kept no
+syntax tree for transforming those files. Parsing them again would spend that saving.
+The larger gap with esbuild includes work that Flyrail has not done yet.
+
+### What ran
+
+The [driver](../../benchmarks/flyrail/trials/javascript/run.mjs) reads the JS and JSX from
+the five [public pages](../../benchmarks/flyrail/app), five tiny Rails side loads and six
+files from the [pinned packages](../../benchmarks/flyrail/package.json). These are source
+files, not complete page loads or private application code. All three parsers saw the same
+bytes. Each returned literal static imports and reexports, dynamic imports and direct
+calls to an unbound `require`. The comparison preserves duplicate paths and import kinds,
+but not source order. It cannot establish evaluation order or the CSS cascade.
+
+- [Flyrail](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) uses a handwritten
+  [lexer](../../benchmarks/flyrail/trials/javascript/src/lexer.rs) and a recursive descent
+  parser in Rust. It parses expressions by precedence and switches between JavaScript,
+  JSX text, regular expressions and templates. It keeps the facts needed for module
+  strings and `require` shadowing, not a tree or a general symbol table.
+- [Oxc](../../benchmarks/flyrail/trials/javascript/src/oxc.rs) builds a tree and a module
+  record. It reuses an arena, visits nested expressions when necessary and resolves
+  scopes when a local binding might hide a `require` call. This is not a full semantic
+  check on every file.
+- [Proscenium's esbuild fork](../../benchmarks/flyrail/trials/javascript/esbuild/main.go)
+  calls `js_parser.Parse` in bundle mode to get `require` records, preserves JSX and reads
+  the resulting import records. The parser also binds symbols and simplifies expressions.
+  The trial does not run a bundle.
+
+### Correctness before timing
+
+All three agreed on 53 dependencies across 32 files and passed 29 separate cases with
+explicit answers. These include comments, regular expressions beside division, nested
+templates, escaped specifiers, JSX attributes and children, later declarations that shadow
+`require`, parameter defaults and six malformed inputs. React DOM's production file
+initially exposed missing support for `do` loops and labels. All three now find its two
+dependencies, `react` and `scheduler`.
+
+Seven additional examples in the driver show why the implementations are not equivalent.
+They are reported separately and never timed.
+
+| Input | Observed difference |
+| --- | --- |
+| `if (false) require('dead')` | Only esbuild skipped the dependency. |
+| `import('./a' + '.js')` | Only esbuild found `./a.js`. |
+| `require(flag ? 'a' : 'b')` | Only esbuild found both alternatives. |
+| An identifier named `café` or a private class field containing an import | Flyrail rejected both valid files. |
+| `let a; let a;` | Only esbuild rejected the duplicate binding in this configuration. |
+| `const f = (1) => 2` | Only Flyrail accepted the invalid parameter. |
+
+The first three are differences in how much analysis runs before returning a dependency.
+The last four concern syntax coverage and validation. The prototype must not be used to
+decide which files a production build can omit.
+
+### Native time
+
+Apple M5 Pro, Darwin 27.3.0 arm64, Rust 1.100.1, Oxc 0.165.1, Go 1.27.5 and
+`esbuild-internal v0.28.2-9b682755`. Each cell is median / p95 in microseconds for one
+pass over the entire row, not one file. Each of 24 samples starts a new process, warms it
+with three passes, then averages the timed passes. The driver rotates engine order.
+The [Rust timer](../../benchmarks/flyrail/trials/javascript/src/main.rs) and Go timer
+exclude process startup, JSON and file reads. No parsed results are cached.
+
+| Input | Files | Bytes | Passes per sample | Flyrail | Oxc | esbuild |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Application JS | 11 | 9,170 | 44 | 15.37 / 16.75 | 16.35 / 19.85 | 171.37 / 186.18 |
+| Application JSX | 10 | 8,114 | 50 | 13.76 / 15.64 | 16.49 / 19.18 | 160.02 / 173.98 |
+| Rails side loads | 5 | 262 | 1,527 | 0.43 / 0.47 | 1.24 / 1.32 | 10.72 / 11.38 |
+| React and match-sorter | 5 | 21,455 | 19 | 40.47 / 49.32 | 38.17 / 48.32 | 438.41 / 467.19 |
+| React DOM production | 1 | 131,685 | 4 | 578.30 / 719.78 | 719.31 / 847.91 | 4,945.06 / 5,298.18 |
+
+The React DOM samples ranged from 507 to 724 microseconds for Flyrail and 647 to 853 for
+Oxc. The median difference was 141 microseconds on a full reparse. That is not a saving
+on every edit. An unchanged dependency should not be parsed at all.
+
+### Reproduce
+
+Install the [benchmark dependencies](../../benchmarks/flyrail/pnpm-lock.yaml) with
+`pnpm --dir benchmarks/flyrail install --frozen-lockfile`. From the repository root run:
+
+```sh
+bundle exec ruby bench.rb flyrail --javascript --samples 24 --json tmp/flyrail-js.json
+```
+
+Use a new output filename for each run. The driver builds the native programs under
+`tmp/flyrail-js` with the [Cargo lock](../../benchmarks/flyrail/trials/javascript/Cargo.lock)
+and [Go module](../../go.mod), without starting a browser or a Rails server.
+
+**Next question:** can a single parse retain enough information to lower JSX, preserve
+source locations and report errors without losing the measured advantage? Compare that
+work with Oxc on the same components before choosing a parser. None of these timings
+includes resolution, transformation, linking, printing, Rails requests or browser execution.

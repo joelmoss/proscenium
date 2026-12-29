@@ -1,0 +1,260 @@
+// Throwaway parser trial. Tokens borrow the input. The grammar, not the previous token,
+// decides when to switch to template, regexp or JSX text.
+use std::borrow::Cow;
+
+pub type Result<T, E = String> = std::result::Result<T, E>;
+
+pub struct Lexer<'a> {
+    pub token: &'a str,
+    pub line_break: bool,
+    pub rest: &'a str,
+    pub size: usize,
+}
+
+pub fn identifier(s: &str) -> bool {
+    matches!(
+        s.as_bytes().first(),
+        Some(b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_')
+    )
+}
+
+fn word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn number(bytes: &[u8]) -> Result<usize> {
+    let mut i = 0;
+    let radix = match bytes {
+        [b'0', b'x' | b'X', ..] => 16,
+        [b'0', b'b' | b'B', ..] => 2,
+        [b'0', b'o' | b'O', ..] => 8,
+        _ => 10,
+    };
+    if radix != 10 {
+        i = 2;
+    }
+    let start = i;
+    while i < bytes.len() && ((bytes[i] as char).is_digit(radix) || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i == start && (radix != 10 || bytes[i] != b'.') {
+        return Err("missing digits".into());
+    }
+    if bytes.get(i) == Some(&b'n') {
+        return Ok(i + 1);
+    }
+    if radix == 10 && bytes.get(i) == Some(&b'.') {
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    if radix == 10 && matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return Err("missing exponent".into());
+        }
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && word(bytes[i]) {
+        return Err("invalid numeric suffix".into());
+    }
+    Ok(i)
+}
+
+fn operator(bytes: &[u8]) -> usize {
+    match bytes {
+        [b'>', b'>', b'>', b'=', ..] => 4,
+        [b'.', b'.', b'.', ..] | [b'>', b'>', b'>', ..] => 3,
+        [a, b, b'=', ..] if a == b && b"=<>*&|?".contains(a) => 3,
+        [b'!', b'=', b'=', ..] => 3,
+        [a, b'=', ..] if b"!%=<>+-*/&|^".contains(a) => 2,
+        [a, b, ..] if a == b && b"<>+-*&|?".contains(a) => 2,
+        [b'=', b'>', ..] | [b'?', b'.', ..] => 2,
+        _ => 1,
+    }
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(source: &'a str) -> Result<Self> {
+        let mut lexer = Self {
+            token: "",
+            rest: source,
+            size: source.len(),
+            line_break: false,
+        };
+        if source.starts_with("#!") {
+            lexer.rest = source.split_once('\n').map_or("", |(_, rest)| rest);
+        }
+        lexer.advance()?;
+        Ok(lexer)
+    }
+
+    pub fn error(&self, expected: &str) -> String {
+        format!(
+            "expected {expected} at byte {}, got {:?}",
+            self.size - self.rest.len() - self.token.len(),
+            self.token
+        )
+    }
+
+    pub fn advance(&mut self) -> Result<&'a str> {
+        let old = self.token;
+        self.line_break = false;
+        loop {
+            let s = self.rest;
+            let bytes = s.as_bytes();
+            let Some(&first) = bytes.first() else {
+                self.token = "";
+                return Ok(old);
+            };
+            let len = match first {
+                b' ' | b'\t' | b'\n' | b'\r' | 11 | 12 => {
+                    self.line_break |= matches!(first, b'\r' | b'\n');
+                    self.rest = &s[1..];
+                    continue;
+                }
+                b'/' if s.starts_with("//") => {
+                    self.rest = &s[s.find(['\r', '\n']).unwrap_or(s.len())..];
+                    continue;
+                }
+                b'/' if s.starts_with("/*") => {
+                    let (comment, rest) = s[2..].split_once("*/").ok_or("unclosed comment")?;
+                    self.line_break |= comment.contains(['\r', '\n']);
+                    self.rest = rest;
+                    continue;
+                }
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => {
+                    let mut i = 1;
+                    while i < bytes.len() && word(bytes[i]) {
+                        i += 1;
+                    }
+                    i
+                }
+                b'0'..=b'9' => number(bytes)?,
+                b'.' if bytes.get(1).is_some_and(u8::is_ascii_digit) => number(bytes)?,
+                b'\'' | b'"' => {
+                    let mut i = 1;
+                    loop {
+                        match bytes.get(i) {
+                            Some(c) if *c == first => break i + 1,
+                            Some(b'\\') => i += 2,
+                            Some(b'\n' | b'\r') | None => return Err("unclosed string".into()),
+                            _ => i += 1,
+                        }
+                    }
+                }
+                128.. => {
+                    return Err(format!(
+                        "unsupported non-ASCII token at byte {}",
+                        self.size - s.len()
+                    ));
+                }
+                _ => operator(bytes),
+            };
+            (self.token, self.rest) = s.split_at(len);
+            return Ok(old);
+        }
+    }
+
+    pub fn eat(&mut self, token: &str) -> Result<bool> {
+        if self.token != token {
+            return Ok(false);
+        }
+        self.advance()?;
+        Ok(true)
+    }
+
+    pub fn expect(&mut self, token: &str) -> Result<()> {
+        if self.eat(token)? {
+            Ok(())
+        } else {
+            Err(self.error(token))
+        }
+    }
+
+    pub fn name(&mut self) -> Result<&'a str> {
+        if identifier(self.token) {
+            self.advance()
+        } else {
+            Err(self.error("identifier"))
+        }
+    }
+
+    pub fn regexp(&mut self) -> Result<()> {
+        let mut class = false;
+        let mut escaped = false;
+        for (i, c) in self.rest.bytes().enumerate() {
+            if matches!(c, b'\n' | b'\r') {
+                break;
+            }
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match c {
+                b'\\' => escaped = true,
+                b'[' => class = true,
+                b']' => class = false,
+                b'/' if !class => {
+                    self.rest =
+                        self.rest[i + 1..].trim_start_matches(|c: char| c.is_ascii_alphabetic());
+                    self.advance()?;
+                    return Ok(());
+                }
+                _ => (),
+            }
+        }
+        Err("unclosed regular expression".into())
+    }
+}
+
+// Cook module specifiers only. Ordinary strings and JSX attributes stay in the source buffer.
+pub fn cook(raw: &str) -> Result<Cow<'_, str>> {
+    if !raw.contains('\\') {
+        return Ok(Cow::Borrowed(raw));
+    }
+    let mut path = String::with_capacity(raw.len());
+    let mut s = raw;
+    while let Some((prefix, rest)) = s.split_once('\\') {
+        path.push_str(prefix);
+        let c = rest.chars().next().ok_or("short escape")?;
+        s = &rest[c.len_utf8()..];
+        path.push(match c {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'b' => '\x08',
+            'f' => '\x0c',
+            'v' => '\x0b',
+            '0' => '\0',
+            '\n' => continue,
+            '\r' => {
+                s = s.strip_prefix('\n').unwrap_or(s);
+                continue;
+            }
+            'x' | 'u' => {
+                let digits;
+                if c == 'u' && s.starts_with('{') {
+                    (digits, s) = s[1..].split_once('}').ok_or("unclosed unicode escape")?;
+                } else {
+                    (digits, s) = s
+                        .split_at_checked(if c == 'x' { 2 } else { 4 })
+                        .ok_or("short escape")?;
+                }
+                u32::from_str_radix(digits, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or("bad escape")?
+            }
+            other => other,
+        });
+    }
+    path.push_str(s);
+    Ok(Cow::Owned(path))
+}

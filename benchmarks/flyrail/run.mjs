@@ -14,6 +14,7 @@ const { values } = parseArgs({ options: {
   samples: { type: 'string', default: '5' },
   idle: { type: 'boolean' },
   trials: { type: 'boolean' },
+  javascript: { type: 'boolean' },
   aggregate: { type: 'boolean' },
   adaptive: { type: 'boolean' },
   'page-local': { type: 'boolean' },
@@ -30,14 +31,19 @@ const { values } = parseArgs({ options: {
 } })
 const compareVersions = values.versioned || values.incremental || values.graph
 const scale = values.adaptive || values['page-local'] || compareVersions
-const experiments = [values.trials, values.aggregate, values.adaptive, values['page-local'],
+const experiments = [values.javascript, values.trials, values.aggregate, values.adaptive, values['page-local'],
   values.versioned, values.incremental, values.graph, values.identity, values.parity, values.rollout].filter(Boolean)
-const standalone = scale || values.aggregate || values.identity || values.parity || values.rollout
+const standalone = scale || values.javascript || values.aggregate || values.identity || values.parity || values.rollout
 assert.ok(experiments.length <= 1 && !(standalone && values.idle),
   'Run each experiment separately')
 assert.ok(scale || !(values.modules || values.latency || values.mbps), 'Network and module options require a scale experiment')
 const samples = Number(values.samples)
 assert.ok(Number.isSafeInteger(samples) && samples > 0, '--samples must be a positive integer')
+if (values.javascript) {
+  const { compare } = await import('./trials/javascript/run.mjs')
+  await compare(samples, values.json)
+  process.exit(0)
+}
 const pages = ['disclosure', 'catalog', 'counter', 'board', 'roster']
 const timings = {}
 const binary = platform() === 'win32' ? 'proscenium.dll' : 'proscenium'
