@@ -3063,3 +3063,70 @@ one and four workers, including file and directory symlinks inside and
 outside the root, absolute paths, traversal, loops and missing files.
 Large maps with escaped Unicode text and failure messages matched the
 previous binary. These filesystem results apply to macOS only.
+
+## Linux file builds and peak memory
+
+The macOS speedups did not carry over to the Linux VM. Neither large
+graph reached twice esbuild's speed in any of 12 rounds. Flyrail used
+about a quarter of esbuild's peak resident memory on both.
+
+The host was Docker Desktop running Linux 7.0.14 on arm64 with 18 CPUs.
+Inputs and outputs lived on a Linux volume, not a shared host directory.
+The [runner](../../benchmarks/flyrail/trials/javascript/linux.py) warmed
+each binary once, then rotated and reversed the order of three binaries
+over 12 rounds. These are median milliseconds and median process peak
+RSS in MiB. The [launcher](../../benchmarks/flyrail/trials/javascript/measure.c)
+uses `wait4` from a small process so Python's resident pages do not set
+the minimum reported for a small build. Times include process startup,
+minification and writing external maps with sources. They do not measure
+a running Rails worker or cold filesystem caches.
+
+| Input | Flyrail ms | esbuild ms | Speedup | Flyrail MiB | esbuild MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| React inbox | 1.84 | 2.21 | 1.20× | 2.98 | 23.09 |
+| React shop | 1.86 | 2.37 | 1.27× | 2.93 | 22.96 |
+| React pricing | 1.05 | 1.76 | 1.67× | 2.70 | 17.31 |
+| Three.js, full | 54.20 | 99.74 | 1.84× | 134.32 | 552.79 |
+| Three.js, four names | 52.29 | 99.62 | 1.91× | 132.54 | 548.05 |
+| Rails layout, imports resolved in advance | 4.73 | 5.38 | 1.14× | 4.00 | 29.38 |
+
+Linux now uses `openat2` with `RESOLVE_NO_SYMLINKS` on ordinary paths.
+If the call fails the loader still canonicalizes and checks containment.
+The syscall worked in this VM. Against `9c9d5a470a`, the two large
+medians improved by only 0.19 and 0.14 ms. Each won 7 of 12 rounds.
+That is not convincing evidence of a speedup. All 12 path cases matched
+the previous loader, including file and directory symlinks and escapes.
+
+A separate control changed only the file writer to serialize source
+content serially. Over 12 paired runs, parallel serialization saved
+5.09 ms on the full build and 5.61 ms on the selective build at the
+cost of 7.51 and 7.57 MiB of additional peak RSS. Output bytes matched.
+
+### Rails coverage
+
+Across eight opted-in checkouts, 1,426 tracked JavaScript and JSX files
+under `app` and `lib` yielded 21 candidate entries under `layouts` or
+named `application`. This is a source inventory, not a trace of the
+assets a Rails page loads. The file trial staged tracked sources under a
+checkout root and re-exported each candidate from there. Only two built
+unchanged with both tools. Neither imported another module. Six other
+closed two-module graphs ran, but none represents a full application.
+
+Stock esbuild resolved one more layout from the original checkout:
+60 ES modules including 58 package files. For the last row only, the
+layout became `entry.js` and three nonrelative specifiers were replaced
+with relative paths from esbuild's metafile. Both tools received the same
+files. The other 173 imports were unchanged. A second metafile verified
+all 176 edge targets and Flyrail emitted all 60 sources. This measures
+compilation after resolution, not end-to-end Rails performance. No
+private source was executed. Neither tool's standalone CLI implements
+Proscenium's full Rails resolution rules.
+
+To repeat the Linux measurements, place the locked release builds
+`flyrail` and `baseline` and the native esbuild 0.28.2 executable
+`esbuild` in a scratch directory on Linux. Compile `measure.c` with
+`cc -O2 measure.c -o measure`. Stage one directory per workload under
+`graphs/`, with its `entry.js` and dependencies, then run `python3
+linux.py` from the scratch directory. The driver compares JavaScript
+and map hashes across Flyrail versions before timing. Use disposable
+copies: the tools write their outputs inside each graph.

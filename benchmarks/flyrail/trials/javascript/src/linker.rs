@@ -228,26 +228,44 @@ pub fn build<'a>(inputs: &'a [Input], pool: Option<&ThreadPool>) -> Result<Bundl
     Ok(bundle)
 }
 
+#[cfg(target_os = "linux")]
+fn open_without_links(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+    let fd = openat2(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    Ok(fd.into())
+}
+
+#[cfg(target_os = "macos")]
+fn open_without_links(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Darwin sys/fcntl.h. O_NOFOLLOW alone checks just the last component.
+    const O_NOFOLLOW_ANY: i32 = 0x20000000;
+    std::fs::File::options()
+        .read(true)
+        .custom_flags(O_NOFOLLOW_ANY)
+        .open(path)
+}
+
 // Bare requests can be absolute or contain "..". Only ordinary relative paths can
 // skip canonicalization, and only if the kernel checks every component for links.
 fn open_source(root: &std::path::Path, path: &str) -> Result<std::fs::File, String> {
     phase!(lookup);
     let file = root.join(path);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         use std::path::Component;
-        // Darwin sys/fcntl.h. O_NOFOLLOW alone checks just the last component.
-        const O_NOFOLLOW_ANY: i32 = 0x20000000;
         if std::path::Path::new(path)
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
         {
             phase!(lookup, CANONICALIZE);
-            let result = std::fs::File::options()
-                .read(true)
-                .custom_flags(O_NOFOLLOW_ANY)
-                .open(&file);
+            let result = open_without_links(&file);
             phase!(lookup, OPEN);
             // Resolve links and report ordinary failures through the same path as other hosts.
             if let Ok(file) = result {
