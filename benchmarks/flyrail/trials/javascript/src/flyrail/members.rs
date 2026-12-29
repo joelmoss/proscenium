@@ -135,6 +135,7 @@ impl<'a> Parser<'a> {
             return Err(self.lex.error("class name"));
         }
         let mut binds = false;
+        let mut outer = None;
         if declaration && named {
             let at = self.lex.offset();
             let name = self.lex.binding_name()?;
@@ -142,10 +143,16 @@ impl<'a> Parser<'a> {
             self.declare(name, decl, Role::Class, at)?;
             if let Some(plan) = &mut self.lex.plan {
                 plan.role(Role::Class);
+                if plan.link.is_some() && decl != Declaration::Nested {
+                    outer = Some((name, at));
+                }
             }
             self.shadowed |= binds;
         }
         self.scope(false, binds, |p| {
+            if let Some((name, at)) = outer {
+                p.lex.plan.as_mut().unwrap().class_expression(name, at);
+            }
             if !declaration && named {
                 p.shadowed = p.lex.binding_name()? == "require";
                 if let Some(plan) = &mut p.lex.plan {
@@ -192,7 +199,11 @@ impl<'a> Parser<'a> {
                 }
             }
             Ok(())
-        })
+        })?;
+        if let Some((_, at)) = outer {
+            self.lex.plan.as_mut().unwrap().generated(";", at);
+        }
+        Ok(())
     }
 
     fn class_element(&mut self, derived: bool, constructor: &mut bool) -> Result<()> {

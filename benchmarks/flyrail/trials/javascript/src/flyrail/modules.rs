@@ -125,7 +125,7 @@ fn spelling(token: &str) -> Result<Cow<'_, str>> {
 }
 
 impl<'a> Parser<'a> {
-    fn records(&mut self) -> Option<&mut Records> {
+    pub(super) fn records(&mut self) -> Option<&mut Records> {
         self.lex.plan.as_mut()?.link.as_deref_mut()
     }
 

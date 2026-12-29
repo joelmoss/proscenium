@@ -1,12 +1,11 @@
 //! Trial only: link a closed, synchronous ES module graph into one strict IIFE.
-//! Each generator instantiates its lexical environment and yields the export getters
-//! before any module body runs. Resuming in dependency order preserves both hoisted
-//! function declarations and the temporal dead zone in cycles.
+//! Shared declarations give cycles native function hoisting and lexical TDZ checks.
+//! Only modules that need their own lexical environment use a suspended generator.
+mod scope;
 use crate::{Input, flyrail, sourcemap::SourceMap};
 use rayon::{ThreadPool, prelude::*};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Binding {
@@ -19,50 +18,43 @@ pub enum Binding {
 #[derive(Default)]
 pub struct Records {
     pub requests: Vec<String>,
-    pub imports: HashMap<String, Binding>,
+    pub imports: BTreeMap<String, Binding>,
     pub exports: BTreeMap<String, Binding>,
     pub stars: Vec<usize>,
-    pub prefix: String,
+    pub isolated: bool,
+    pub functions: Vec<String>,
+    pub dollars: usize,
     pub anonymous_function: bool,
     pub runtime: Option<usize>,
 }
 
-impl Records {
-    pub fn new(source: &str) -> Self {
-        let mut prefix = String::from("$$");
-        while source.contains(&prefix) {
-            prefix.push('$');
-        }
-        Self {
-            prefix,
-            ..Self::default()
-        }
-    }
+// Each module can be parsed, compacted and released before its dependencies
+// are known. Only references that cross the module scope need a link step.
+#[derive(Default)]
+pub struct Sites {
+    names: BTreeMap<String, usize>,
+    patches: Vec<(usize, usize)>,
+}
 
-    pub fn expression(&self, binding: &Binding) -> String {
-        match binding {
-            Binding::Local(name) => match self.imports.get(name) {
-                Some(import) => self.expression(import),
-                None => name.clone(),
-            },
-            Binding::Default => format!("{}d", self.prefix),
-            Binding::Namespace(dep) => format!("{}[{dep}]", self.prefix),
-            Binding::Named(dep, key) => {
-                let mut bytes = key.bytes();
-                let start = |b: u8| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$');
-                if bytes.next().is_some_and(start) && bytes.all(|b| start(b) || b.is_ascii_digit())
-                {
-                    format!("{}[{dep}].{key}", self.prefix)
-                } else {
-                    format!("{}[{dep}][{}]", self.prefix, quote(key))
-                }
+impl Sites {
+    pub fn put(&mut self, out: &mut String, name: &str) {
+        let slot = match self.names.get(name) {
+            Some(slot) => *slot,
+            None => {
+                let slot = self.names.len();
+                self.names.insert(name.to_owned(), slot);
+                slot
             }
-        }
+        };
+        self.patches.push((out.len(), slot));
+        // Keep token separation correct until the final spelling is known.
+        out.push('$');
     }
 }
 
 pub struct Unit {
     pub records: Records,
+    pub sites: Sites,
     pub body: String,
     pub locations: Vec<[usize; 2]>,
 }
@@ -72,6 +64,8 @@ pub struct Bundle<'a> {
     pub code: String,
     pub map: SourceMap<'a>,
     pub modules: usize,
+    pub wrappers: usize,
+    pub namespaces: usize,
 }
 
 fn quote(s: &str) -> String {
@@ -150,72 +144,6 @@ fn lookup<'a>(
         }
     }
     answer
-}
-
-fn exports(graph: &[Module<'_>], id: usize) -> Result<BTreeMap<String, String>, String> {
-    let module = &graph[id];
-    let record = &module.unit.records;
-    let mut names = BTreeMap::new();
-    let mut seen = HashSet::new();
-    for binding in record.imports.values().chain(record.exports.values()) {
-        if let Binding::Named(dep, key) = binding {
-            seen.clear();
-            let issue = match lookup(graph, module.deps[*dep], key, &mut seen) {
-                Resolution::Found(..) => continue,
-                Resolution::Missing => "missing",
-                Resolution::Ambiguous => "ambiguous",
-            };
-            return Err(format!(
-                "{}: {issue} export {key} from {}",
-                module.input.path, record.requests[*dep]
-            ));
-        }
-    }
-    for (key, binding) in &record.exports {
-        names.insert(key.clone(), record.expression(binding));
-    }
-    if !record.stars.is_empty() {
-        let mut visited = HashSet::from([id]);
-        let mut pending = vec![id];
-        while let Some(other) = pending.pop() {
-            let target = &graph[other];
-            for &star in &target.unit.records.stars {
-                let dep = target.deps[star];
-                if !visited.insert(dep) {
-                    continue;
-                }
-                pending.push(dep);
-                for key in graph[dep].unit.records.exports.keys() {
-                    if key == "default" || names.contains_key(key) {
-                        continue;
-                    }
-                    seen.clear();
-                    if let Resolution::Found(owner, local) = lookup(graph, id, key, &mut seen) {
-                        // Go straight to the defining module, avoiding a cycle of forwarding getters.
-                        let expression = match local {
-                            None => format!("{}n[{owner}]", record.prefix),
-                            Some(name) => {
-                                let origin = &graph[owner].unit.records;
-                                let external = origin
-                                    .exports
-                                    .iter()
-                                    .find(|(_, b)| match b {
-                                        Binding::Local(s) => s == name,
-                                        Binding::Default => name == "*default*",
-                                        _ => false,
-                                    })
-                                    .unwrap()
-                                    .0;
-                                format!("{}n[{owner}][{}]", record.prefix, quote(external))
-                            }
-                        };
-                        names.insert(key.clone(), expression);
-                    }
-                }
-            }
-        }
-    }
-    Ok(names)
 }
 
 pub fn build<'a>(inputs: &'a [Input], pool: Option<&ThreadPool>) -> Result<Bundle<'a>, String> {
@@ -334,54 +262,5 @@ fn assemble(inputs: &[Input], units: Vec<Result<Unit, String>>) -> Result<Bundle
             stack.push((module.deps[runtime], false));
         }
     }
-    // Pass factories into the runtime, not the reverse. Its locals must never
-    // capture a module's free variables, including the short names N and I.
-    let mut code = String::from(
-        "var FlyrailBundle=(G=>{\"use strict\";const N=G.map(()=>Object.create(null)),I=G.map(([f,d])=>f(Object.freeze(d.map(i=>N[i])),N));",
-    );
-    code.push_str("for(let i=0;i<I.length;i++){const e=I[i].next().value,n=N[i];");
-    code.push_str("for(const k of Object.keys(e).sort())Object.defineProperty(n,k,{get:e[k],enumerable:true});Object.defineProperty(n,Symbol.toStringTag,{value:'Module'});Object.preventExtensions(n)}");
-    for (id, m) in graph.iter().enumerate() {
-        if m.unit.records.anonymous_function {
-            write!(
-                code,
-                "Object.defineProperty(N[{id}].default,'name',{{value:'default'}});"
-            )
-            .unwrap();
-        }
-    }
-    for id in order {
-        write!(code, "I[{id}].next();").unwrap();
-    }
-    code.push_str("return N[0]})([");
-    let mut map = SourceMap::default();
-    for (id, module) in graph.iter().enumerate() {
-        let record = &module.unit.records;
-        let p = &record.prefix;
-        write!(code, "[function*({p},{p}n){{\"use strict\";yield {{").unwrap();
-        for (name, expression) in exports(&graph, id)? {
-            write!(code, "[{}]:()=>{expression},", quote(&name)).unwrap();
-        }
-        code.push_str("};\n");
-        let start = code.len();
-        code.push_str(&module.unit.body);
-        map.add(
-            &module.input.path,
-            &module.input.source,
-            &module.unit.locations,
-            &code,
-            start,
-        );
-        code.push_str("\n},[");
-        for dep in &module.deps {
-            write!(code, "{dep},").unwrap();
-        }
-        code.push_str("]],");
-    }
-    code.push_str("]);");
-    Ok(Bundle {
-        code,
-        map,
-        modules: graph.len(),
-    })
+    scope::emit(graph, order)
 }

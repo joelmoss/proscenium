@@ -70,7 +70,7 @@ fn program<'a>(
     if let Some(tokens) = tokens {
         let mut plan = Box::new(Plan::new(source, tokens)?);
         if link {
-            plan.link = Some(Box::new(crate::linker::Records::new(source)));
+            plan.link = Some(Box::default());
         }
         parser.lex.plan = Some(plan);
     }
@@ -388,6 +388,7 @@ impl<'a> Parser<'a> {
                     // and defaults nested inside a pattern still allow the operator.
                     // Only the unescaped spelling is forbidden before `of`.
                     let bare_async = p.lex.token == "async";
+                    let start = p.lex.mark();
                     let head = if matches!(p.lex.token, "let" | "var" | "const")
                         || p.using_declaration(true)?
                     {
@@ -405,6 +406,9 @@ impl<'a> Parser<'a> {
                                 || (of && !asynchronous && bare_async && target == Name("async")))
                         {
                             return Err(p.lex.error("loop assignment target"));
+                        }
+                        if let Some(target) = head {
+                            p.write_target(start, target);
                         }
                         p.lex.advance()?;
                         p.expression(u8::from(of))?;
@@ -545,6 +549,13 @@ impl<'a> Parser<'a> {
         }
         let keyword = self.lex.advance()?;
         let using = keyword == "using";
+        if using
+            && decl == Declaration::Local
+            && let Some(records) = self.records()
+        {
+            // Resources must be disposed before the next module starts.
+            records.isolated = true;
+        }
         let role = if keyword == "var" {
             Role::Var
         } else {
@@ -572,7 +583,14 @@ impl<'a> Parser<'a> {
             }
             let initialized = self.lex.eat("=")?;
             if initialized {
+                let start = self.lex.mark();
                 self.value(1, !in_loop)?;
+                if !pattern
+                    && let Some(plan) = &mut self.lex.plan
+                    && plan.link.is_some()
+                {
+                    plan.named_initializer(start);
+                }
             }
             if in_loop && matches!(self.lex.token, "of" | "in") {
                 if using && self.lex.token == "in" {
@@ -710,6 +728,15 @@ impl<'a> Parser<'a> {
         Ok(shape)
     }
 
+    fn write_target(&mut self, start: usize, shape: Shape<'_>) {
+        if matches!(shape, Name(_) | GroupedName(_) | Destructure(_))
+            && let Some(plan) = &mut self.lex.plan
+            && plan.link.is_some()
+        {
+            plan.write_target(start);
+        }
+    }
+
     fn cover(&mut self, min: u8, allow_in: bool) -> Result<Shape<'a>> {
         let mark = self.lex.mark();
         let mut shape = Other;
@@ -842,6 +869,7 @@ impl<'a> Parser<'a> {
                     if !operand.simple() {
                         return Err(self.lex.error("update target"));
                     }
+                    self.write_target(mark, operand);
                 } else if self.lex.token == "**" {
                     return Err(self
                         .lex
@@ -962,6 +990,7 @@ impl<'a> Parser<'a> {
                     if !shape.simple() {
                         return Err(self.lex.error("update target"));
                     }
+                    self.write_target(mark, shape);
                     self.lex.advance()?;
                     if matches!(self.lex.token, "." | "?." | "(" | "[" | "`") {
                         if self.lex.line_break {
@@ -1039,6 +1068,9 @@ impl<'a> Parser<'a> {
                     }
                     if prec == 1 && !(shape.simple() || (op == "=" && shape.assignable())) {
                         return Err(self.lex.error("assignment target"));
+                    }
+                    if prec == 1 {
+                        self.write_target(mark, shape);
                     }
                     self.lex.advance()?;
                     let init = self.lex.mark();

@@ -2271,17 +2271,16 @@ length 5 for `(3, 4, 0)` and determinant 1 for a new `Matrix4`.
 
 ### What runs at startup
 
-The [linker](../../benchmarks/flyrail/trials/javascript/src/linker.rs)
-wraps each module in a generator. The first pass creates all module
-namespaces and installs getters for exports. The second resumes the
+The first [linker](../../benchmarks/flyrail/trials/javascript/src/linker.rs)
+wrapped each module in a generator. The first pass created all module
+namespaces and installed getters for exports. The second resumed the
 generators in dependency order. A function can be called through a cycle
 before its module body runs. Reading a `let` binding before initialization
 still throws. An imported value changes when its owner updates it.
 
-The bundle pays for a generator and a namespace even when no other module
-can observe them. Try emitting direct references for ordinary imports
-and keeping the wrappers only where cycles or namespace access require
-them. Compare startup and compressed size as well as build time.
+The first bundle paid for a generator and a namespace even when no other
+module could observe them. The [scope hoisting trial](#scope-hoisting)
+below measures how much of that work we can remove.
 
 ### Scope and checks
 
@@ -2307,3 +2306,52 @@ property descriptors. The trial doesn't change how Rails serves assets.
 The differential checks kept the same results on 10,387 inputs, including
 4,037 execution comparisons. The 48 dependency probes, 96 scope probes and
 12 Chromium checks passed.
+
+## Scope hoisting
+
+Sharing one scope cut startup time in Node by 28% on the ten copies of
+Three.js. The JavaScript was 12.5% smaller before compression and 3.1%
+smaller after gzip. Building the bundle took 3.8 ms longer.
+
+| Three.js r108, 3,691 modules | First linker | Shared scope | esbuild 0.28.2 |
+| --- | ---: | ---: | ---: |
+| Build from disk to disk (ms) | 96.62 | 100.41 | 147.38 |
+| JavaScript (bytes) | 7,662,107 | 6,702,442 | 6,084,998 |
+| JavaScript with gzip level 9 (bytes) | 1,632,147 | 1,582,065 | 1,536,877 |
+| External map with sources (bytes) | 23,683,878 | 23,659,194 | 20,629,279 |
+| V8 script compilation (ms) | 44.52 | 57.33 | 55.64 |
+| V8 script evaluation (ms) | 60.78 | 18.61 | 14.75 |
+| Total startup in V8 (ms) | 105.25 | 75.69 | 70.22 |
+
+We ran the [same native commands and Node startup measurements](#linking-static-es-modules)
+again with the first linker from `abcbb59d80`, the new linker and esbuild.
+We ran each of the six possible orders twice and took the median of 12
+measurements per tool. Compare times within this table. The first linker
+and esbuild both ran faster here than in the earlier experiment.
+
+The [scope emitter](../../benchmarks/flyrail/trials/javascript/src/linker/scope.rs)
+resolves each named import to its original declaration, including through
+reexports. Each module records where its top level names occur while it
+prints. The linker substitutes the final names and adjusts the source map
+positions. A shared strict function gives cycles the usual JavaScript rules
+for function declarations and reads before initialization.
+
+The Three.js bundle needed 41 namespace objects and no module wrappers.
+The first linker created 3,691 of each. The new linker still isolates a
+module when, for example, a `using` declaration must release a resource
+before the next module runs. Named classes keep their own inner binding
+even if another statement reassigns the outer variable.
+
+Run `bundle exec ruby bench.rb flyrail --link --samples 21` for the
+[execution comparisons](../../benchmarks/flyrail/trials/javascript/link.mjs).
+All 27 graphs matched native modules. The 16 rejections and four source
+map checks passed. The generated graph of 128 modules needed no wrappers.
+All three Three.js bundles exposed the same 435 exports per copy and
+passed the constructor and math checks. The new linker produced identical
+JavaScript and maps from memory and disk for all 3,691 modules.
+
+Flyrail still produced 2.9% more compressed JavaScript than esbuild and
+took 7.8% longer to start in Node. Both tools kept unused exports. A useful
+next comparison is an entry that imports only a few library functions.
+It would measure which declarations we can remove without losing side
+effects or changing initialization order.

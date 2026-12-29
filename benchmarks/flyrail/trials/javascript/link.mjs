@@ -193,6 +193,63 @@ const cases = [
       export function* numbers(count) { while (count) yield count-- }`,
   }, probe: `[B.result, B.x, B.z, B.rest, B.index, B.item, B.unset]` },
 
+  { name: 'hoisted declarations keep names and live identities across scopes', files: {
+    'entry.js': `
+      import { read as first, label as left, make as create } from './left.js';
+      import { read as second, label as right, make } from './right.js';
+      const capture = ($a, $b, read) => [first(), second(), $a, $b, read];
+      export const result = [capture(1, 2, 3), first.name, second.name, first !== second,
+        left.name, right.name, create.name, make.name, create(), make()];`,
+    'left.js': `const value = 1; export function read() { return value }
+      export const label = () => read(), make = function () { return label() }`,
+    'right.js': `const value = 2; export function read() { return value }
+      export const label = () => read(), make = function () { return label() }`,
+  }, probe: 'B.result' },
+
+  { name: 'a hoisted class keeps its inner name after reassignment', files: {
+    'entry.js': `
+      import { early, Model, rename } from './model.js';
+      export function build() { return Model }
+      export function inspect() { try { return Model.name } catch (e) { return e.name } }
+      const initial = new Model(); const before = [initial instanceof build(), Model.title];
+      rename(); export const result = [early, before, initial.self() !== Model, build() === Model, Model.name];`,
+    'model.js': `
+      import { inspect } from './entry.js'; export const early = inspect();
+      export class Model { static title = this.name; self() { return Model } }
+      export function rename() { Model = class Other {} }`,
+  }, probe: 'B.result' },
+
+  { name: 'cycle between isolated and shared declarations', files: {
+    'entry.js': `
+      import { early, f, change } from './peer.js';
+      export function check() { return f.name }
+      export const before = [early, f(), check()]; change(); export const after = [f(), check()];`,
+    'peer.js': `
+      import { check } from './entry.js';
+      export function f() { return 1 }
+      export const early = check();
+      export function change() { f = () => 2 }`,
+  }, probe: '[B.before, B.after]' },
+
+  { name: 'a var initialized inside catch remains a module binding', files: {
+    'entry.js': `import { value } from './a.js'; export const result = [value, typeof value]`,
+    'a.js': `try { throw 1 } catch (value) { var value = 4; log.push(value) } export { value }`,
+  }, probe: 'B.result' },
+
+  { name: 'module disposal precedes importer', files: {
+    'entry.js': `import { value } from './resource.js'; log.push('entry'); export { value };`,
+    'resource.js': `using r = { [Symbol.dispose]() { log.push('dispose') } }; export const value = 7; log.push('body');`,
+  }, probe: 'B.value' },
+
+  { name: 'destructuring import writes and reads', files: {
+    'entry.js': `
+      import { key, value } from './source.js';
+      const caught = fn => { try { fn() } catch (e) { return e.name } };
+      let result; ({ [key()]: result = key() } = {});
+      export const values = [result, caught(() => { for (value of [2]) {} }), caught(() => { [value] = [4] }), value];`,
+    'source.js': `export function key() { return this === undefined ? 'ok' : 'bound' } export let value = 1`,
+  }, probe: 'B.values' },
+
   { name: 'module joins without semicolons', files: {
     'entry.js': `import './one.js'\nimport './two.js'\nimport './three.js'\nimport './four.js'\nexport const done = true // end`,
     'one.js': `const value = () => log.push('one')\nvalue() // trailing comment`,
@@ -617,6 +674,7 @@ async function measure(samples) {
   }
   return {
     modules: files.length, bytes: files.reduce((n, file) => n + Buffer.byteLength(file.source), 0), esbuild: esbuild.version,
+    wrappers: linked.wrappers, namespaces: linked.namespaces,
     boundaries: {
       flyrail: 'Wall time inside the native process: graph, transform, print and map. Excludes process start, JSON input and disk.',
       esbuild: 'Wall time around the npm API with a running service. Includes reading the files from a warm disk cache, IPC and copying output to JS.',
@@ -636,7 +694,8 @@ async function compareLink(samples, json) {
   console.log('Observed but not required:')
   console.table(observations)
   const timing = await measure(samples)
-  console.log(`${timing.modules} generated modules, ${timing.bytes} bytes, npm esbuild ${timing.esbuild}. The timers differ:`)
+  console.log(`${timing.modules} generated modules, ${timing.bytes} bytes, ${timing.wrappers} wrappers and ${timing.namespaces} namespaces.`)
+  console.log(`npm esbuild ${timing.esbuild}. The timers differ:`)
   console.log(timing.boundaries)
   console.table(timing.rows.map(({ engine, workers, codeBytes, mapBytes, firstMs, warmMs }) => ({
     engine, workers, 'code bytes': codeBytes, 'map bytes': mapBytes,

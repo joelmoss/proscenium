@@ -1,7 +1,7 @@
 // Trial only. Tokens borrow the input. The parser annotates identifier roles, so the printer
 // never has to infer a declaration from the spelling of a word or parse JavaScript again.
 use crate::lexer::{Names, matches_key};
-use crate::linker::{Binding as Export, Records, Unit};
+use crate::linker::{Binding as Export, Records, Sites, Unit};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -28,6 +28,7 @@ pub enum Text<'a> {
     Source(&'a str),
     Boolean(bool),
     Default,
+    NamedInitializer(&'a str),
     Generated(&'a str),
     Quoted(Cow<'a, str>),
     Runtime(Helper),
@@ -51,7 +52,10 @@ const INITIALIZER: u8 = 2;
 const SEMICOLON: u8 = 4;
 const OMIT: u8 = 8;
 const CHECK_GAP: u8 = 16;
-const IMPORT_READ: u8 = 32;
+const MODULE: u8 = 32;
+const WRITE: u8 = 64;
+const INFERRED: u8 = 128;
+const RUNTIME: [&str; 3] = ["*jsx*", "*jsxs*", "*Fragment*"];
 
 struct Scope {
     parent: usize,
@@ -215,6 +219,17 @@ impl<'a> Plan<'a> {
         self.push(Text::Default, "", at);
     }
 
+    // `class C` has two bindings. Rename the mutable outer one as `let $a`,
+    // but keep `class C` inside the expression for static fields and methods.
+    pub fn class_expression(&mut self, name: &'a str, at: usize) {
+        let keyword = self.tokens.len() - 2;
+        self.tokens[keyword].text = Text::Source("let");
+        self.generated("=class", at);
+        self.push(Text::Source(name), "", at);
+        self.role(Role::Class);
+        self.tokens.last_mut().unwrap().flags |= CHECK_GAP;
+    }
+
     pub fn anonymous_class(&mut self, at: usize) {
         self.anonymous_default(at, false);
         let last = self.tokens.len() - 1;
@@ -233,15 +248,15 @@ impl<'a> Plan<'a> {
             for (i, name) in ["jsx", "jsxs", "Fragment"].iter().enumerate() {
                 if self.used[i] {
                     let import = Export::Named(dep, name.to_string());
-                    self.helpers[i] = Cow::Owned(format!("(0,{})", records.expression(&import)));
-                    self.aliases[i] = None;
-                    records.imports.insert(format!("*{name}*"), import);
+                    records.imports.insert(RUNTIME[i].into(), import);
                 }
             }
         }
         let mut locations = Vec::new();
-        let body = self.print(true, Some(&mut locations));
+        let mut sites = Sites::default();
+        let body = self.render(true, Some(&mut locations), &mut sites);
         Ok(Unit {
+            sites,
             records: *self.link.take().unwrap(),
             body,
             locations,
@@ -320,6 +335,41 @@ impl<'a> Plan<'a> {
             && let Text::Source(name) = self.tokens[start - 2].text
         {
             self.preserved.insert(name);
+            self.tokens[start - 2].flags |= INFERRED;
+        }
+    }
+
+    // A renamed declarator would give its anonymous function or class the
+    // generated name. Use a property with the original name for inference.
+    pub fn named_initializer(&mut self, start: usize) {
+        let binding = &mut self.tokens[start - 2];
+        if binding.flags & INFERRED != 0
+            && binding.binding_scope(&self.scopes) == 1
+            && let Text::Source(name) = binding.text
+        {
+            binding.flags &= !INFERRED;
+            let offset = binding.offset as usize;
+            self.tokens[start - 1].text = Text::NamedInitializer(name);
+            self.generated("}).", offset);
+            self.generated(name, offset);
+        }
+    }
+
+    pub fn write_target(&mut self, start: usize) {
+        for i in start..self.tokens.len() {
+            if self.tokens[i].role != Role::Reference {
+                continue;
+            }
+            // Calls in computed property names and default values are reads.
+            let next = self.tokens[i + 1..]
+                .iter()
+                .find(|t| !matches!(t.text, Text::Source(")")));
+            if !next.is_some_and(|t| {
+                matches!(t.text, Text::Source(s)
+                if matches!(s, "(" | "?.") || s.starts_with('`'))
+            }) {
+                self.tokens[i].flags |= WRITE;
+            }
         }
     }
 
@@ -416,15 +466,17 @@ impl<'a> Plan<'a> {
             let preserved = std::mem::take(&mut self.preserved);
             self.preserved = preserved.into_iter().map(|n| identifiers.get(n)).collect();
         }
-        if let Some(link) = &mut self.link
-            && identifiers.escaped()
-        {
-            while identifiers.contains(&link.prefix)
-                || identifiers.contains(&format!("{}n", link.prefix))
-                || identifiers.contains(&format!("{}d", link.prefix))
-                || self.source.contains(&link.prefix)
-            {
-                link.prefix.push('$');
+        if self.link.is_some() {
+            // A top-level var declared inside catch may initialize the catch
+            // parameter instead. Keep both spellings together in that case.
+            for token in &self.tokens {
+                if token.role == Role::Var
+                    && token.scope != 1
+                    && token.binding_scope(&self.scopes) == 1
+                    && let Text::Source(name) = token.text
+                {
+                    self.preserved.insert(identifiers.get(name));
+                }
             }
         }
         let mut taken = [false; 128];
@@ -438,11 +490,31 @@ impl<'a> Plan<'a> {
             // A plain token can also be a string, which has different escapes.
             if t.role != Role::Plain {
                 name = identifiers.get(name);
+                if let Some(link) = &mut self.link
+                    && (name.starts_with('$') || name.contains('\\'))
+                {
+                    let spelling = crate::lexer::cook(name)?;
+                    link.dollars = link
+                        .dollars
+                        .max(spelling.bytes().take_while(|&b| b == b'$').count());
+                }
                 if t.role != Role::Reference {
                     let target = t.binding_scope(&self.scopes);
+                    if target == 1
+                        && let Some(link) = &mut self.link
+                    {
+                        t.flags |= MODULE;
+                        t.text = Text::Source(name);
+                        // Destructuring defaults can infer the local's original name.
+                        link.isolated |= t.flags & INFERRED != 0;
+                        if t.role == Role::Fixed {
+                            link.functions.push(name.to_owned());
+                        }
+                    }
                     let scope = &mut self.scopes[target];
                     scope.declarations = scope.declarations.saturating_add(1);
-                    if !matches!(t.role, Role::Fixed | Role::Class | Role::Import)
+                    if t.flags & MODULE == 0
+                        && !matches!(t.role, Role::Fixed | Role::Class | Role::Import)
                         && name.len() > 1
                         && !self.preserved.contains(name)
                     {
@@ -540,9 +612,18 @@ impl<'a> Plan<'a> {
                     if t.role == Role::Var && matches!(role, Role::Lexical | Role::Class) {
                         return Err(format!("conflicting var {name} at byte {}", t.offset));
                     }
-                    if role == Role::Import {
-                        t.flags |= IMPORT_READ;
-                        t.text = Text::Source(name);
+                    if let Some(link) = &mut self.link {
+                        if scope == 1 {
+                            t.flags |= MODULE;
+                            t.text = Text::Source(name);
+                            link.isolated |= t.flags & INFERRED != 0 && role != Role::Import;
+                            if role != Role::Import {
+                                t.flags &= !WRITE;
+                            }
+                        } else if t.flags & MODULE != 0 {
+                            // A var initializer can target a shadowing catch parameter.
+                            link.isolated = true;
+                        }
                     }
                     t.replacement = replacement;
                     if t.role == Role::Reference {
@@ -565,7 +646,16 @@ impl<'a> Plan<'a> {
     }
 
     // Locations are generated byte -> original byte pairs for this experiment, not a v3 map.
-    pub fn print(&self, compact: bool, mut locations: Option<&mut Vec<[usize; 2]>>) -> String {
+    pub fn print(&self, compact: bool, locations: Option<&mut Vec<[usize; 2]>>) -> String {
+        self.render(compact, locations, &mut Sites::default())
+    }
+
+    fn render(
+        &self,
+        compact: bool,
+        mut locations: Option<&mut Vec<[usize; 2]>>,
+        sites: &mut Sites,
+    ) -> String {
         let mut out = String::with_capacity(self.source.len() + 128);
         if self.link.is_none() && self.used.contains(&true) {
             out.push_str("import {");
@@ -586,12 +676,6 @@ impl<'a> Plan<'a> {
                 "} from \"react/jsx-runtime\";\n"
             });
         }
-        let imports = self.link.as_ref().map(|link| {
-            link.imports
-                .iter()
-                .map(|(name, b)| (name.as_str(), link.expression(b)))
-                .collect::<HashMap<_, _>>()
-        });
         for (i, t) in self.tokens.iter().enumerate() {
             if let Text::Layout(indent) = t.text {
                 if !compact {
@@ -626,6 +710,7 @@ impl<'a> Plan<'a> {
                     Text::Runtime(_) => b'$',
                     Text::Boolean(_) => b'!',
                     Text::Default => b'c',
+                    Text::NamedInitializer(_) => b'=',
                     Text::Source(s) | Text::Generated(s) => {
                         s.as_bytes().first().copied().unwrap_or(b' ')
                     }
@@ -653,7 +738,7 @@ impl<'a> Plan<'a> {
             }
             match &t.text {
                 Text::Source(s) => {
-                    if compact && (t.replacement != 0 || t.flags & IMPORT_READ != 0) {
+                    if compact && (t.replacement != 0 || t.flags & MODULE != 0) {
                         if t.flags & SHORTHAND != 0 {
                             // A colon after a plain __proto__ would set the prototype.
                             if matches_key(s, "__proto__") == Ok(true) {
@@ -663,24 +748,15 @@ impl<'a> Plan<'a> {
                                 out.push(':');
                             }
                         }
-                        if t.flags & IMPORT_READ != 0 {
-                            // Strip the receiver for calls and tags, even through parentheses.
-                            // Keep a reference elsewhere: a write to an import must throw at
-                            // evaluation, not turn the whole bundle into a syntax error.
-                            let expr = &imports.as_ref().unwrap()[*s];
-                            let next = self.tokens[i + 1..].iter().find(|token| {
-                                token.flags & OMIT == 0
-                                    && !matches!(token.text, Text::Source(")") | Text::Layout(_))
-                            });
-                            if next.is_some_and(|token| {
-                                matches!(token.text,Text::Source(s)
-                                if matches!(s, "(" | "?.") || s.starts_with('`'))
-                            }) {
-                                out.push_str("(0,");
-                                out.push_str(expr);
-                                out.push(')');
+                        if t.flags & MODULE != 0 {
+                            if t.flags & WRITE != 0 {
+                                // Keep import assignment a runtime TypeError, including
+                                // updates and destructuring, without mutating its owner.
+                                out.push_str("({get v(){return ");
+                                sites.put(&mut out, s);
+                                out.push_str("}}).v");
                             } else {
-                                out.push_str(expr);
+                                sites.put(&mut out, s);
                             }
                         } else {
                             out.push(char::from(t.replacement));
@@ -690,16 +766,17 @@ impl<'a> Plan<'a> {
                     }
                 }
                 Text::Default => {
-                    let link = self.link.as_ref().unwrap();
-                    if link.anonymous_function {
-                        out.push(' ');
-                        out.push_str(&link.prefix);
-                        out.push('d');
-                    } else {
-                        out.push_str("const ");
-                        out.push_str(&link.prefix);
-                        out.push_str("d={default:");
+                    let function = self.link.as_ref().unwrap().anonymous_function;
+                    out.push_str(if function { " " } else { "const " });
+                    sites.put(&mut out, "*default*");
+                    if !function {
+                        out.push_str("={default:");
                     }
+                }
+                Text::NamedInitializer(name) => {
+                    out.push_str("=({[\"");
+                    out.push_str(name);
+                    out.push_str("\"]:");
                 }
                 Text::Boolean(value) => out.push_str(match (compact, value) {
                     (true, true) => "!0",
@@ -727,6 +804,9 @@ impl<'a> Plan<'a> {
                         out.push_str(s);
                         out.push('"');
                     }
+                }
+                Text::Runtime(h) if self.link.is_some() => {
+                    sites.put(&mut out, RUNTIME[*h as usize])
                 }
                 Text::Runtime(h) => self.helper(&mut out, *h as usize, compact),
                 Text::Layout(_) => unreachable!(),
