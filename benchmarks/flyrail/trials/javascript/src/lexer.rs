@@ -29,7 +29,7 @@ reserved_words! {
     "var" "void" "while" "with" "yield"
 }
 
-const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ$_";
 
 // Escaped and plain spellings share one borrowed name. Prefer a plain spelling from the
 // source; without one, the first escaped spelling can stand for the name. The index costs

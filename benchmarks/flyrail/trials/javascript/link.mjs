@@ -22,6 +22,11 @@ const state = `log.push('state'); export let count = 1; export const bump = (by 
 const letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ$_'
 const free = [...letters].filter(c => c !== 't').map(c => `typeof ${c}`).join(',')
 
+function bundleStatements(code) {
+  const script = parseSync(code, { syntax: 'ecmascript' })
+  return script.body[0].declarations[0].init.callee.expression.body.stmts
+}
+
 // Leave one short spelling available. Neither alias individually outweighs warm. Together
 // they do, unless a closure reading the second alias would capture that spelling.
 function allocationCase(shadowed) {
@@ -42,9 +47,7 @@ function allocationCase(shadowed) {
     },
     probe: 'B.result',
     inspect(code) {
-      const script = parseSync(code, { syntax: 'ecmascript' })
-      const body = script.body[0].declarations[0].init.callee.expression.body.stmts
-      const declarations = body.flatMap(stmt => stmt.declarations ?? [])
+      const declarations = bundleStatements(code).flatMap(stmt => stmt.declarations ?? [])
       const width = value => declarations.find(decl => decl.init?.value === value).id.value.length
       assert.equal(width(shadowed ? 201 : 202), 1, 'the highest frequency eligible binding should fit in one byte')
       assert.ok(width(shadowed ? 202 : 201) > 1)
@@ -57,6 +60,68 @@ function allocationCase(shadowed) {
 const cases = [
   allocationCase(false),
   allocationCase(true),
+
+  { name: 'live parameter and body references compete for the last letter', files: {
+    'entry.js': `
+      export function parameter(cold, hot) {
+        function discarded() { return [cold, cold, cold, cold, cold, cold, cold] }
+        const local = 321;
+        return [[${free}], hot, hot, hot, hot, local, cold];
+      }
+      export function body(cold, warm) {
+        const local = 322;
+        return [[${free}], local, local, local, local, cold, warm, warm];
+      }
+      export const unrelated = t => t;`,
+  }, probe: '[B.parameter(1, 2), B.body(3, 4), B.unrelated(5)]', absent: ['discarded'],
+  inspect(code) {
+    const statements = bundleStatements(code)
+    const [parameter, body] = statements.filter(stmt => stmt.type === 'FunctionDeclaration')
+    const hot = parameter.params[1].pat.value
+    const local = body.body.stmts[0].declarations[0].id.value
+    assert.equal(hot.length, 1, 'dead reads must not outrank the hot parameter')
+    assert.equal(local, hot, 'the hotter body binding can reuse the same short spelling')
+  } },
+
+  { name: 'independent closures reuse a letter, capturing closures cannot', files: {
+    'entry.js': `
+      export function outer(parameter) {
+        log.push([${free}]);
+        return [inner => [inner, inner], inner => [inner, parameter]];
+      }`,
+  }, probe: 'B.outer(9).map(read => read(4))',
+  inspect(code) {
+    const statements = bundleStatements(code)
+    const outer = statements.find(stmt => stmt.type === 'FunctionDeclaration')
+    const [independent, capture] = outer.body.stmts.at(-1).argument.elements
+    const name = outer.params[0].pat.value
+    assert.equal(name.length, 1)
+    assert.equal(independent.expression.params[0].value, name)
+    assert.notEqual(capture.expression.params[0].value, name)
+  } },
+
+  { name: 'reparented default closures, hoisted vars and fixed letters', files: {
+    'entry.js': `
+      const factory = (original, read = (inner = () => original) => inner()) => {
+        var original;
+        { let t = 7; var value = t + original; }
+        try { throw 3 } catch (e) { const detail = e + value; log.push(detail) }
+        return [read(), original, value, typeof \\u0024, typeof \\u005f];
+      };
+      export const result = factory(11);`,
+  }, probe: 'B.result' },
+
+  { name: 'a wide parameter list gives the last parameter priority over unused ones', files: {
+    'entry.js': `
+      export function wide(${Array.from({ length: 80 }, (_, i) => `parameter${i}`).join(',')}) {
+        return [parameter79, parameter79, parameter79, parameter0];
+      }`,
+  }, probe: 'B.wide(...Array.from({length:80}, (_, i) => i))',
+  inspect(code) {
+    const statements = bundleStatements(code)
+    const wide = statements.find(stmt => stmt.type === 'FunctionDeclaration')
+    assert.equal(wide.params.at(-1).pat.value.length, 1)
+  } },
 
   { name: 'all short names shadowed inside nested defaults and a class', files: {
     'entry.js': `

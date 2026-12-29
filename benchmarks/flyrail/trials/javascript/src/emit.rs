@@ -3,9 +3,11 @@
 use crate::lexer::{Names, matches_key};
 use crate::linker::{Binding as Export, Class, Records, Sites, Unit, letter};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write;
+mod names;
 mod optimize;
+use names::Bindings;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Role {
@@ -44,10 +46,10 @@ struct Token<'a> {
     text: Text<'a>,
     gap_len: u32,
     offset: u32,
+    // After resolution local identifiers carry a binding ID. Module patches keep the use scope.
     scope: u32,
     role: Role,
     flags: u8,
-    replacement: u8, // Single ASCII letter, or zero to keep the spelling.
 }
 
 const SHORTHAND: u8 = 1;
@@ -64,8 +66,9 @@ struct Scope {
     parent: usize,
     head: u32,        // One-based slot index. Zero ends the chain.
     declarations: u8, // Saturates above the small scope limit.
-    short_names: u8,  // Upper bound on letters needed, excluding fixed names.
-    letters: u64,     // Actual one-character bindings after local renaming.
+    blocked: u64,     // Original single letters in this subtree.
+    letters: u64,     // Visible single letters at module patch sites.
+    inherits: bool,   // An independent function can restart the alphabet.
     function: bool,
     body: bool,
 }
@@ -81,79 +84,11 @@ impl Token<'_> {
         target
     }
 
-    // Siblings share letters. Reserve an ancestor's range even for declarations
-    // after a closure or a var hoisted from another block.
-    fn short_name(&self, scopes: &[Scope], target: usize, letters: &[u8]) -> u8 {
-        let mut index = self.replacement as usize - 1;
-        let mut parent = scopes[target].parent;
-        while parent != 0 && index < letters.len() {
-            index += scopes[parent].short_names as usize;
-            parent = scopes[parent].parent;
-        }
-        letters.get(index).copied().unwrap_or(0)
-    }
-}
-
-struct Binding<'a> {
-    name: &'a str,
-    next: u32,
-    value: (Role, u8),
-}
-
-// Small scopes share an array of linked slots. Bound the walk by sending wider
-// scopes to a shared hash table from the start, before assigning any short names.
-struct Bindings<'a> {
-    slots: Vec<Binding<'a>>,
-    wide: HashMap<(usize, &'a str), (Role, u8)>,
-}
-
-impl<'a> Bindings<'a> {
-    const LIMIT: u8 = 8;
-
-    fn new(scopes: &[Scope]) -> Self {
-        let mut small = 0;
-        let mut wide = 0;
-        for scope in scopes {
-            if scope.declarations > Self::LIMIT {
-                wide += scope.declarations as usize;
-            } else {
-                small += scope.declarations as usize;
-            }
-        }
-        Self {
-            slots: Vec::with_capacity(small),
-            wide: HashMap::with_capacity(wide),
-        }
-    }
-
-    fn get(&self, scopes: &[Scope], index: usize, name: &'a str) -> Option<(Role, u8)> {
-        let scope = &scopes[index];
-        if scope.declarations > Self::LIMIT {
-            return self.wide.get(&(index, name)).copied();
-        }
-        let mut head = scope.head;
-        while head != 0 {
-            let slot = &self.slots[head as usize - 1];
-            if slot.name == name {
-                return Some(slot.value);
-            }
-            head = slot.next;
-        }
-        None
-    }
-
-    fn insert(&mut self, scopes: &mut [Scope], index: usize, name: &'a str, value: (Role, u8)) {
-        let scope = &mut scopes[index];
-        if scope.declarations > Self::LIMIT {
-            self.wide.insert((index, name), value);
+    fn slot(&self) -> usize {
+        if self.role == Role::Plain || self.flags & MODULE != 0 {
+            0
         } else {
-            self.slots.push(Binding {
-                name,
-                next: scope.head,
-                value,
-            });
-            // Every binding consumes at least one byte of the 32-bit source.
-            scope.head = self.slots.len() as u32;
+            self.scope as usize
         }
     }
 }
@@ -168,6 +103,7 @@ pub struct Plan<'a> {
     pub link: Option<Box<Records>>,
     passes: optimize::Passes,
     locals: Vec<optimize::Local>,
+    replacements: Vec<u8>,
     source: &'a str,
     tokens: Vec<Token<'a>>,
     scopes: Vec<Scope>,
@@ -193,13 +129,15 @@ impl<'a> Plan<'a> {
             link: None,
             passes: Default::default(),
             locals: Vec::new(),
+            replacements: Vec::new(),
             source,
             tokens,
             scopes: vec![Scope {
                 parent: 0,
                 head: 0,
                 declarations: 0,
-                short_names: 0,
+                blocked: 0,
+                inherits: false,
                 letters: 0,
                 function: true,
                 body: false,
@@ -318,7 +256,8 @@ impl<'a> Plan<'a> {
             parent,
             head: 0,
             declarations: 0,
-            short_names: 0,
+            blocked: 0,
+            inherits: !function,
             letters: 0,
             function,
             body: false,
@@ -342,7 +281,6 @@ impl<'a> Plan<'a> {
             scope: self.current as u32,
             role: Role::Plain,
             flags: 0,
-            replacement: 0,
         });
     }
 
@@ -508,26 +446,13 @@ impl<'a> Plan<'a> {
     }
 
     // Public names, named functions, and all names in an eval-using file stay intact.
-    // Exclude original single letters and runtime helpers from every scope's alphabet.
+    // Resolve to binding IDs first so pruning and renaming share the same lookup.
     pub fn resolve(&mut self, identifiers: &mut Names<'a>) -> Result<(), String> {
         if identifiers.escaped() {
             let preserved = std::mem::take(&mut self.preserved);
             self.preserved = preserved.into_iter().map(|n| identifiers.get(n)).collect();
         }
-        if self.link.is_some() {
-            // A top-level var declared inside catch may initialize the catch
-            // parameter instead. Keep both spellings together in that case.
-            for token in &self.tokens {
-                if token.role == Role::Var
-                    && token.scope != 1
-                    && token.binding_scope(&self.scopes) == 1
-                    && let Text::Source(name) = token.text
-                {
-                    self.preserved.insert(identifiers.get(name));
-                }
-            }
-        }
-        let mut taken = [false; 128];
+        let mut taken = 0;
         for t in &mut self.tokens {
             if let Text::Runtime(h) = t.text {
                 self.used[h as usize] = true;
@@ -538,6 +463,17 @@ impl<'a> Plan<'a> {
             // A plain token can also be a string, which has different escapes.
             if t.role != Role::Plain {
                 name = identifiers.get(name);
+                if name.len() == 1 {
+                    let bit = letter(name.as_bytes()[0]);
+                    taken |= bit;
+                    // A new local must not capture a free read or collide with a fixed
+                    // declaration or hoisted var. Unrelated subtrees can still use this letter.
+                    let mut scope = t.scope as usize;
+                    while scope != 0 && self.scopes[scope].blocked & bit == 0 {
+                        self.scopes[scope].blocked |= bit;
+                        scope = self.scopes[scope].parent;
+                    }
+                }
                 if t.role != Role::Reference {
                     let target = t.binding_scope(&self.scopes);
                     if target == 1
@@ -545,6 +481,11 @@ impl<'a> Plan<'a> {
                     {
                         t.flags |= MODULE;
                         t.text = Text::Source(name);
+                        // A top-level var declared inside catch can initialize the catch
+                        // parameter instead. Keep both spellings together in that case.
+                        if t.role == Role::Var && t.scope != 1 {
+                            self.preserved.insert(name);
+                        }
                         // Destructuring defaults can infer the local's original name.
                         link.isolated |= t.flags & INFERRED != 0;
                         if t.role == Role::Fixed {
@@ -553,42 +494,35 @@ impl<'a> Plan<'a> {
                     }
                     let scope = &mut self.scopes[target];
                     scope.declarations = scope.declarations.saturating_add(1);
-                    if t.flags & MODULE == 0
-                        && !matches!(t.role, Role::Fixed | Role::Class | Role::Import)
-                        && name.len() > 1
-                        && !self.preserved.contains(name)
-                    {
-                        scope.short_names = scope.short_names.saturating_add(1);
-                        // One-based local slot until we know every enclosing scope's size.
-                        t.replacement = scope.short_names;
+                    if name.len() == 1 && t.flags & MODULE == 0 {
+                        scope.letters |= letter(name.as_bytes()[0]);
                     }
                 }
-            }
-            if name.len() == 1 {
-                taken[name.as_bytes()[0] as usize] = true;
             }
             if name == "eval" && t.role == Role::Reference {
                 self.direct_eval = true;
             }
         }
-        // Most frequent ASCII letters first across the public JS and JSX fixtures.
-        // The earliest slots are shared by the most scopes.
-        const ALPHABET: &[u8] = b"teroasncildupmfyhgbvCxkwSBNjEqDPTLIARMHGOFzKUJQVWXYZ";
-        let mut available = ALPHABET.iter().copied().filter(|&b| !taken[b as usize]);
-        for (i, name) in self.helpers.iter_mut().enumerate() {
-            if !self.used[i] {
-                continue;
+        let mut helpers = 0;
+        if self.link.is_none() && self.used.contains(&true) {
+            let mut available = names::ALPHABET
+                .iter()
+                .copied()
+                .filter(|&b| taken & letter(b) == 0);
+            for (i, name) in self.helpers.iter_mut().enumerate() {
+                if !self.used[i] {
+                    continue;
+                }
+                while self.source.contains(name.as_ref()) || identifiers.contains(name) {
+                    name.to_mut().push('$');
+                }
+                if !self.direct_eval
+                    && let Some(byte) = available.next()
+                {
+                    self.aliases[i] = Some(char::from(byte));
+                    helpers |= letter(byte);
+                }
             }
-            while self.source.contains(name.as_ref()) || identifiers.contains(name) {
-                name.to_mut().push('$');
-            }
-            if !self.direct_eval {
-                self.aliases[i] = available.next().map(char::from);
-            }
-        }
-        let mut letters = [0; ALPHABET.len()];
-        for (slot, letter) in letters.iter_mut().zip(available) {
-            *slot = letter;
         }
         let mut names = Bindings::new(&self.scopes);
         for t in &mut self.tokens {
@@ -617,34 +551,32 @@ impl<'a> Plan<'a> {
                     ));
                 }
             }
-            if let Some((role, replacement)) = names.get(&self.scopes, target, name) {
+            let slot = if let Some((role, id)) = names.get(&self.scopes, target, name) {
                 if matches!(role, Role::Lexical | Role::Class)
                     || matches!(t.role, Role::Lexical | Role::Class)
                     || (role == Role::Binding && t.role == Role::Binding)
                 {
                     return Err(format!("duplicate binding {name} at byte {}", t.offset));
                 }
-                t.replacement = replacement;
-                continue;
-            }
-            let short = if self.direct_eval || t.replacement == 0 {
-                0
-            } else {
-                t.short_name(&self.scopes, target, &letters)
-            };
-            if target > 1 && self.link.is_some() {
-                if short != 0 {
-                    self.scopes[target].letters |= letter(short);
-                } else if name.len() == 1 {
-                    self.scopes[target].letters |= letter(name.as_bytes()[0]);
+                if t.role == Role::Fixed {
+                    names.keep(id);
                 }
+                id
+            } else {
+                let eligible = !self.direct_eval
+                    && t.flags & MODULE == 0
+                    && !matches!(t.role, Role::Fixed | Role::Class | Role::Import)
+                    && name.len() > 1
+                    && !self.preserved.contains(name);
+                self.bindings += 1;
+                names.insert(&mut self.scopes, target, name, t.role, eligible)
+            };
+            if t.role != Role::Var && t.flags & MODULE == 0 {
+                names.bind(t, slot);
             }
-            names.insert(&mut self.scopes, target, name, (t.role, short));
-            t.replacement = short;
-            self.bindings += 1;
         }
         for t in &mut self.tokens {
-            // Most declarations already have their final spelling. A var can also
+            // Most declarations already have their binding ID. A var can also
             // refer to a parameter or a catch binding at its initialization site.
             if !matches!(t.role, Role::Reference | Role::Var) {
                 continue;
@@ -653,7 +585,7 @@ impl<'a> Plan<'a> {
             let name = identifiers.get(name);
             let mut scope = t.scope as usize;
             while scope > 0 {
-                if let Some((role, replacement)) = names.get(&self.scopes, scope, name) {
+                if let Some((role, slot)) = names.get(&self.scopes, scope, name) {
                     // A var crosses blocks but cannot cross a lexical declaration of the
                     // same name. A class static block is its own var boundary.
                     if t.role == Role::Var && matches!(role, Role::Lexical | Role::Class) {
@@ -679,14 +611,18 @@ impl<'a> Plan<'a> {
                             link.isolated = true;
                         }
                     }
-                    t.replacement = replacement;
+                    if t.flags & MODULE == 0 {
+                        if names.eligible(slot) {
+                            let mut inner = t.scope as usize;
+                            while inner != scope {
+                                self.scopes[inner].inherits = true;
+                                inner = self.scopes[inner].parent;
+                            }
+                        }
+                        names.bind(t, slot);
+                    }
                     if t.role == Role::Reference {
                         self.references += 1;
-                        // Liveness needs the local binding's scope. A module patch instead
-                        // needs the use site to see all the locals that could capture it.
-                        if scope != 1 {
-                            t.scope = scope as u32;
-                        }
                     }
                     break;
                 }
@@ -697,19 +633,14 @@ impl<'a> Plan<'a> {
             }
         }
         if !self.locals.is_empty() {
-            self.prune_locals(identifiers);
+            self.prune_locals(&mut names);
         }
+        self.replacements = names.allocate(&mut self.scopes, helpers);
         Ok(())
     }
 
     fn shadow(&self, token: &Token<'_>) -> u64 {
-        let mut scope = token.scope as usize;
-        let mut mask = 0;
-        while scope > 1 {
-            mask |= self.scopes[scope].letters;
-            scope = self.scopes[scope].parent;
-        }
-        mask
+        self.scopes[token.scope as usize].letters
     }
 
     fn helper(&self, out: &mut String, index: usize, compact: bool) {
@@ -834,7 +765,8 @@ impl<'a> Plan<'a> {
             }
             match &t.text {
                 Text::Source(s) => {
-                    if compact && (t.replacement != 0 || t.flags & MODULE != 0) {
+                    let replacement = self.replacements[t.slot()];
+                    if compact && (replacement != 0 || t.flags & MODULE != 0) {
                         if t.flags & SHORTHAND != 0 {
                             // A colon after a plain __proto__ would set the prototype.
                             if matches_key(s, "__proto__") == Ok(true) {
@@ -855,12 +787,12 @@ impl<'a> Plan<'a> {
                                 sites.put(&mut out, s, self.shadow(t));
                             }
                         } else {
-                            out.push(char::from(t.replacement));
+                            out.push(char::from(replacement));
                         }
                     } else {
                         if self.link.is_some()
                             && t.role != Role::Plain
-                            && (s.len() > 1 || t.scope == 0)
+                            && (t.scope == 0 || (t.role != Role::Reference && s.len() > 1))
                         {
                             sites.reserved.push((out.len(), s.len()));
                         }

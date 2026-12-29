@@ -1,6 +1,5 @@
 // Trial only. Run each pass alone on exactly the same graph as the combined build.
-use super::{CHECK_GAP, Names, OMIT, Plan, Role, SEMICOLON, Text, Token};
-use std::collections::HashMap;
+use super::{Bindings, CHECK_GAP, OMIT, Plan, Role, SEMICOLON, Text, Token};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -140,16 +139,14 @@ impl<'a> Plan<'a> {
 
     // Each read belongs to the innermost removable declaration around it. All other reads
     // are roots. A closure can keep siblings and outer bindings alive across scope boundaries.
-    pub(super) fn prune_locals(&mut self, identifiers: &mut Names<'a>) {
+    pub(super) fn prune_locals(&mut self, names: &mut Bindings<'a>) {
         let mut locals = std::mem::take(&mut self.locals);
         locals.sort_unstable_by_key(|l| l.range.start);
-        let mut by_name = HashMap::with_capacity(locals.len());
+        let mut by_slot = vec![usize::MAX; self.bindings + 1];
         for (index, local) in locals.iter().enumerate() {
-            let t = &self.tokens[local.binding];
-            let Text::Source(name) = t.text else {
-                unreachable!()
-            };
-            by_name.insert((t.scope, identifiers.get(name)), index);
+            let slot = self.tokens[local.binding].slot();
+            debug_assert_ne!(slot, 0);
+            by_slot[slot] = index;
         }
         let mut stack: Vec<usize> = Vec::new();
         let mut edges = vec![Vec::new(); locals.len()];
@@ -166,9 +163,8 @@ impl<'a> Plan<'a> {
             if t.flags & OMIT != 0 || !matches!(t.role, Role::Reference | Role::Var) {
                 continue;
             }
-            let Text::Source(name) = t.text else { continue };
-            let scope = t.binding_scope(&self.scopes) as u32;
-            if let Some(&index) = by_name.get(&(scope, identifiers.get(name))) {
+            let index = by_slot[t.slot()];
+            if index != usize::MAX {
                 if let Some(&owner) = stack.last() {
                     edges[owner].push(index);
                 } else {
@@ -208,7 +204,10 @@ impl<'a> Plan<'a> {
                 self.terminate_before(start);
             }
             for t in &mut self.tokens[start..end] {
-                t.flags |= OMIT;
+                if t.flags & OMIT == 0 {
+                    names.discard(t);
+                    t.flags |= OMIT;
+                }
             }
             // Removing the first non-directive can turn an ordinary string into "use strict".
             // An explicit terminator already survives, but functions and ASI leave none.

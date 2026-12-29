@@ -2748,3 +2748,67 @@ All five workloads passed. The linker matched 63 native executions,
 rejected 16 graphs and verified four source positions. Results on 10,387
 differential inputs matched the previous run. All 48 dependency probes,
 96 scope probes and 12 Chromium checks passed.
+
+## Short names for parameters and local variables
+
+The [local allocator](../../benchmarks/flyrail/trials/javascript/src/emit/names.rs)
+ranks parameters and body variables together by how often they appear
+in the output. The [pruning pass](../../benchmarks/flyrail/trials/javascript/src/emit/optimize.rs)
+subtracts uses when it removes a declaration. Both passes use the same
+binding IDs, so pruning no longer needs a second lookup by scope and name.
+
+A function can reuse its parent's short names if it doesn't read any
+outer binding that the allocator can rename. A closure that does read
+one reserves the enclosing names. Original single letters now restrict
+only the scopes where they could conflict. The printer records the
+visible letters once per scope rather than walking the scope chain for
+each module reference.
+
+### JavaScript sizes
+
+Gzip bytes, excluding maps. The previous binary was `3bc263d901`.
+React and the JSX runtime remain external.
+
+| Entry | Previous Flyrail | Flyrail | Default esbuild | esbuild `--keep-names` |
+| --- | ---: | ---: | ---: | ---: |
+| Inbox | 1,712 | 1,700 | 1,577 | 1,786 |
+| Shop | 2,135 | 2,101 | 1,953 | 2,194 |
+| Pricing | 420 | 419 | 519 | 572 |
+| Three.js, full | 1,585,114 | 1,573,204 | 1,544,924 | Not measured |
+| Three.js, four names | 1,555,523 | 1,543,393 | 1,501,171 | Not measured |
+
+The raw React sizes did not change. Different spellings compressed
+better, but the inbox and shop still exceeded default esbuild by 7.8%
+and 7.6%. Both Three.js builds saved 105,555 raw bytes. After gzip the
+full build saved 11,910 bytes and the selective build saved 12,130.
+
+### Native build times
+
+Median milliseconds across 14 builds per tool, including process startup,
+file reads and writing JavaScript and an external map. Compare binaries
+within this run because the times for the same binary vary between runs.
+
+| Entry | Previous Flyrail | Flyrail | Default esbuild |
+| --- | ---: | ---: | ---: |
+| Inbox | 4.349 | 4.437 | 9.108 |
+| Shop | 4.402 | 4.438 | 9.253 |
+| Pricing | 3.119 | 3.135 | 7.573 |
+| Three.js, full | 136.043 | 132.468 | 174.188 |
+| Three.js, four names | 140.816 | 131.514 | 201.861 |
+
+The React medians rose by less than 0.1 ms. The full and selective
+Three.js medians fell by 2.6% and 6.6%. These measurements cover the
+whole build, not the cost of allocation alone.
+
+Run `bundle exec ruby bench.rb flyrail --shake --samples 14 --json tmp/local-names.json`
+with `FLYRAIL_BEFORE` set to the previous release binary and `FLYRAIL_THREE`
+set to the `src` directory from `three@0.108.0`.
+
+The [linker probes](../../benchmarks/flyrail/trials/javascript/link.mjs)
+cover dead reads, competing parameters and body variables, independent
+and capturing closures, nested defaults, hoisted variables and a function
+with 80 parameters. The linker matched 67 native executions, rejected 16
+graphs and checked four source positions. All five workloads passed, as
+did 48 dependency probes, 96 scope probes and 12 Chromium checks.
+Differential counts stayed the same across 10,387 inputs, including
+4,037 executions.
