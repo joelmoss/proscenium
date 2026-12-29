@@ -24,6 +24,7 @@ pub enum Helper {
 
 pub enum Text<'a> {
     Source(&'a str),
+    Boolean(bool),
     Generated(&'a str),
     Quoted(Cow<'a, str>),
     Runtime(Helper),
@@ -45,6 +46,8 @@ struct Token<'a> {
 const SHORTHAND: u8 = 1;
 const INITIALIZER: u8 = 2;
 const SEMICOLON: u8 = 4;
+const OMIT: u8 = 8;
+const CHECK_GAP: u8 = 16;
 
 struct Scope {
     parent: usize,
@@ -284,6 +287,31 @@ impl<'a> Plan<'a> {
         self.tokens.last_mut().unwrap().role = role;
     }
 
+    // Keep the original tokens for readable output. The first surviving token may
+    // now meet a keyword, as in `return(value)` or `async(value) => value`.
+    pub fn omit_parentheses(&mut self, open: usize) {
+        self.tokens[open].flags |= OMIT;
+        self.tokens[open + 1].flags |= CHECK_GAP;
+        self.tokens.last_mut().unwrap().flags |= OMIT;
+    }
+
+    pub fn finish_group(&mut self, open: usize, jsx: bool) {
+        if open == 0 {
+            return;
+        }
+        match self.tokens[open - 1].text {
+            Text::Source("return" | "throw") => self.omit_parentheses(open),
+            // A lowered JSX element starts with a runtime call, never an object
+            // literal or a block. A sequence still needs its parentheses.
+            Text::Source("=>" | "=" | "?" | ":") if jsx => self.omit_parentheses(open),
+            _ => {}
+        }
+    }
+
+    pub fn omit_semicolon(&mut self) {
+        self.tokens.last_mut().unwrap().flags |= OMIT;
+    }
+
     // Only the parser knows which line breaks separate statements or class fields.
     pub fn implicit_semicolon(&mut self) {
         self.tokens.last_mut().unwrap().flags |= SEMICOLON;
@@ -367,9 +395,10 @@ impl<'a> Plan<'a> {
                 self.direct_eval = true;
             }
         }
-        let mut available = (b'a'..=b'z')
-            .chain(b'A'..=b'Z')
-            .filter(|&b| !taken[b as usize]);
+        // Most frequent ASCII letters first across the public JS and JSX fixtures.
+        // The earliest slots are shared by the most scopes.
+        const ALPHABET: &[u8] = b"teroasncildupmfyhgbvCxkwSBNjEqDPTLIARMHGOFzKUJQVWXYZ";
+        let mut available = ALPHABET.iter().copied().filter(|&b| !taken[b as usize]);
         for (i, name) in self.helpers.iter_mut().enumerate() {
             if !self.used[i] {
                 continue;
@@ -381,7 +410,7 @@ impl<'a> Plan<'a> {
                 self.aliases[i] = available.next().map(char::from);
             }
         }
-        let mut letters = [0; 52];
+        let mut letters = [0; ALPHABET.len()];
         for (slot, letter) in letters.iter_mut().zip(available) {
             *slot = letter;
         }
@@ -500,6 +529,9 @@ impl<'a> Plan<'a> {
                 }
                 continue;
             }
+            if compact && t.flags & OMIT != 0 {
+                continue;
+            }
             let offset = t.offset as usize;
             let gap = if t.gap_len == 0 {
                 ""
@@ -515,9 +547,10 @@ impl<'a> Plan<'a> {
             }
             if !compact {
                 out.push_str(gap);
-            } else if !gap.is_empty() && !out.is_empty() {
+            } else if (!gap.is_empty() || t.flags & CHECK_GAP != 0) && !out.is_empty() {
                 let next = match &t.text {
                     Text::Runtime(_) => b'$',
+                    Text::Boolean(_) => b'!',
                     Text::Source(s) | Text::Generated(s) => {
                         s.as_bytes().first().copied().unwrap_or(b' ')
                     }
@@ -560,6 +593,12 @@ impl<'a> Plan<'a> {
                         out.push_str(s);
                     }
                 }
+                Text::Boolean(value) => out.push_str(match (compact, value) {
+                    (true, true) => "!0",
+                    (true, false) => "!1",
+                    (false, true) => "true",
+                    (false, false) => "false",
+                }),
                 Text::Generated(s) => {
                     if compact {
                         out.push_str(match *s {

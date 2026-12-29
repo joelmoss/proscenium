@@ -239,8 +239,8 @@ impl<'a> Parser<'a> {
                 } else {
                     return Err("invalid JSX value".into());
                 }
-            } else {
-                self.emit("true", at);
+            } else if let Some(plan) = &mut self.lex.plan {
+                plan.push(Text::Boolean(true), "", at);
             }
             if separate {
                 key = Some(start..self.lex.mark());

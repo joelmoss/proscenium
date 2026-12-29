@@ -247,10 +247,10 @@ const expressionProbe = {
     const $jsx = '$jsx'; /* café */
     function render(label, extra) {
       const View = { Header: 'h2' };
-      const child = <View.Header key="x" {...extra} data-title="data">
+      const child = (<View.Header key="x" {...extra} data-title="data">
         first &amp; second
-      </View.Header>;
-      const nested = (label) => <span>{label}</span>;
+      </View.Header>);
+      const nested = (label) => (<span>{label}</span>);
       return<>{child}{/* ignored */}<i {...extra} key="y">&#x2713;</i>{label}{nested('inner')}</>;
     }
     const [first, second, outer, inner] = render("outer", { title: "value" }).props.children;

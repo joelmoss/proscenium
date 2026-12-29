@@ -44,6 +44,7 @@ impl Pattern {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Shape<'a> {
     Literal(&'a str),
+    Jsx,
     Name(&'a str),
     // Grouping preserves an identifier reference for delete and require, but not a binding.
     GroupedName(&'a str),
@@ -162,6 +163,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parentheses(&mut self, asynchronous: bool) -> Result<Shape<'a>> {
         let start = self.edges.len();
         let open = self.lex.offset();
+        let mark = self.lex.mark();
         self.lex.expect("(")?;
         let mut params = Pattern::EMPTY;
         let mut simple = true;
@@ -199,6 +201,13 @@ impl<'a> Parser<'a> {
             if params.binds_require {
                 self.remove_shadowed(start);
             }
+            if simple
+                && count == 1
+                && grouping
+                && let Some(plan) = &mut self.lex.plan
+            {
+                plan.omit_parentheses(mark);
+            }
             return Ok(Parameters {
                 asynchronous,
                 simple,
@@ -207,6 +216,13 @@ impl<'a> Parser<'a> {
         }
         if params.pattern_only || (!asynchronous && (!grouping || count == 0)) {
             return Err(self.lex.error("parenthesized expression"));
+        }
+        // A following operator could change precedence or extend an optional chain.
+        if !asynchronous
+            && matches!(self.lex.token, "" | ";" | "}" | ")" | "]" | "," | ":")
+            && let Some(plan) = &mut self.lex.plan
+        {
+            plan.finish_group(mark, count == 1 && single == Jsx);
         }
         Ok(if count == 1 && !asynchronous {
             single.grouped()

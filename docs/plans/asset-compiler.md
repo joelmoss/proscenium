@@ -2096,3 +2096,68 @@ comparisons passed. The linked module check now covers a repeated exported
 `var`, a destructured export and an export list before its declaration.
 The [fixture trials](../../benchmarks/flyrail/trials/javascript/run.mjs)
 passed 48 dependency probes, 96 scope probes and 12 Chromium checks.
+
+## Syntax and letter frequency in compact output
+
+On the same 1,425 Rails modules, Flyrail saved another **5,138 Brotli bytes**.
+The gap to esbuild fell from 1.3% to 0.7% and the gap to Oxc from 3.6% to
+2.9%. On the 369 Three.js files Flyrail now uses 1,516 fewer compressed bytes
+than esbuild. These are still separate modules at Brotli quality 9, not bundles.
+
+### Which changes paid off?
+
+Each row starts from the previous row. The last three compare two ways to
+choose short names, then remove the numeric rewrite. Only the last row is the
+current printer.
+
+| Experiment | Rails raw bytes | Rails Brotli bytes | Three.js Brotli bytes |
+| --- | ---: | ---: | ---: |
+| Previous printer (`a5421e03be`) | 2,171,864 | 804,413 | 228,676 |
+| Remove redundant parentheses | 2,170,103 | 802,719 | 228,672 |
+| Omit final statement terminators | 2,170,088 | 802,708 | 227,640 |
+| Shorten booleans and numbers | 2,160,954 | 802,105 | 227,326 |
+| Rank slots and letters in each file | 2,160,954 | 798,759 | 226,761 |
+| Replace those rankings with a fixed alphabet | 2,160,954 | 799,244 | 227,108 |
+| Keep boolean rewrites but leave numbers alone | 2,161,222 | 799,275 | 227,159 |
+
+Removing parentheses saved 1,496 Brotli bytes on Rails JSX alone. Removing
+semicolons saved only 11 across Rails, but 1,032 on Three.js. The
+[parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/targets.rs)
+distinguishes a single arrow parameter from a call or a pattern. It also
+recognises complete grouped return and throw expressions and standalone JSX
+elements. A following operator or property access can make grouping necessary.
+The [statement parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs)
+can omit a terminator before a closing brace or the end of the module. It never
+drops the semicolon that forms an empty loop body.
+
+In ten rotating rounds, ranking slots by use count and letters by source
+frequency in every file added 12% to the JS median and 15% to the JSX median
+over the literal rewrite alone. Instead, we counted ASCII letters once in the
+sources of the 11 public JS and 10 JSX fixtures. The
+[printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs) assigns common
+letters first, giving them to the slots most scopes reuse. This saved 2,861 of
+the 3,346 Brotli bytes from per-file ranking. In nine rotating rounds the
+fixed order changed both Rails medians by less than 1% versus alphabetical order.
+
+We kept `!0` and `!1` where a unary expression has the same meaning, including
+implicit true values on JSX attributes. Dropping numeric separators and leading
+zeroes and writing decimal thousands with exponents saved only 31 more Brotli
+bytes on Rails. That did not justify a separate number printer.
+
+### Cost of the retained changes
+
+Median native milliseconds per batch on the M5 Pro. Twelve rounds alternated
+the previous and final release binaries with two timed passes per sample.
+
+| Input | Compact before | Compact after | Readable before | Readable after |
+| --- | ---: | ---: | ---: | ---: |
+| Rails JS | 14.863 | 15.264 | 15.251 | 15.116 |
+| Rails JSX | 7.441 | 7.470 | 7.481 | 7.571 |
+| Three.js | 7.704 | 7.855 | 7.982 | 7.890 |
+
+Discovery and readable output matched the previous binary on all 1,794 modules.
+Both printers produced increasing, in-range generated offsets and in-range
+source offsets across 1,586,846 map entries. The
+[differential trial](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+kept the same classifications on 10,387 inputs. All 4,037 generated execution
+comparisons, 48 dependency probes, 96 scope probes and 12 Chromium checks passed.

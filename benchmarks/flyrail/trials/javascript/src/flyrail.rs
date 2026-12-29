@@ -1,6 +1,6 @@
 // Parser trial: can we discover dependencies in one pass without retaining an AST?
 use crate::Edge;
-use crate::emit::{Plan, Role, TokenBuffer};
+use crate::emit::{Plan, Role, Text, TokenBuffer};
 mod jsx;
 mod members;
 mod modules;
@@ -133,7 +133,17 @@ impl<'a> Parser<'a> {
     }
 
     fn end(&mut self) -> Result<()> {
-        if self.lex.eat(";")? || matches!(self.lex.token, "}" | "") {
+        // Only a statement terminator can disappear. Empty loop bodies and the
+        // separators in a for header consume their own semicolons elsewhere.
+        if self.lex.eat(";")? {
+            if matches!(self.lex.token, "}" | "")
+                && let Some(plan) = &mut self.lex.plan
+            {
+                plan.omit_semicolon();
+            }
+            return Ok(());
+        }
+        if matches!(self.lex.token, "}" | "") {
             return Ok(());
         }
         if !self.lex.line_break {
@@ -639,6 +649,7 @@ impl<'a> Parser<'a> {
                 let offset = self.lex.offset();
                 self.element(offset, self.lex.gap)?;
                 self.lex.advance()?;
+                shape = Jsx;
             }
             "import" => {
                 self.lex.advance()?;
@@ -779,7 +790,18 @@ impl<'a> Parser<'a> {
                     return Ok(Other);
                 }
             }
-            "this" | "true" | "false" | "null" => {
+            "true" | "false" => {
+                let value = self.lex.advance()? == "true";
+                // A unary expression cannot be a constructor, superclass or exponentiation
+                // base. Calls, tags and member access bind more tightly than negation.
+                if min < 15
+                    && !matches!(self.lex.token, "." | "?." | "[" | "(" | "`" | "**")
+                    && let Some(plan) = &mut self.lex.plan
+                {
+                    plan.replace(mark, Text::Boolean(value));
+                }
+            }
+            "this" | "null" => {
                 self.lex.advance()?;
             }
             s if quoted(s) => {

@@ -340,6 +340,8 @@ async function checkExpressions(cases) {
     'x ??= b() || c()', 'x ||= a() ?? b()', 'x &&= b() ?? c()',
     '++x ** 2', 'x-- ** 2', '--x ** x++', 'x ** -b()', 'x ** -(c() ** 2)',
     'x ** -b() ** 2', 'x ** ++x ** 2', 'x ** await c()', '(-x ** 2)', 'x **= -b()',
+    'true ** 3', 'false.toString()', 'false?.valueOf()', 'true["toString"]()',
+    '({ true: false, false: true })', 'false in { false: 1 }', 'true ? false : true',
   ]
   for (const [first, second] of [['??', '||'], ['??', '&&'], ['||', '??'], ['&&', '??']]) {
     expressions.push(
@@ -361,6 +363,7 @@ async function checkExpressions(cases) {
     'new import("x")', 'new import /* gap */ ("x")', 'new new import("x")', 'new (import("x").C)()',
     'new await import("x")', 'new (import("x"))()', 'new (await import("x")).C()',
     'new import.meta.C()', 'new obj.import("x")', 'new C(import("x"))', 'new C[import("x")]()',
+    'new false()', 'class extends true {}', 'true()', 'false`tag`',
   ]) {
     files.push({ path: `constructor-${files.length}.js`,
       source: `async function read() { return ${expr}; } export default typeof read;` })
@@ -407,6 +410,15 @@ async function checkStatements(cases) {
     add(`let caught; try { throw${gap}1, 2 } catch (e) { caught = e } export default caught;`)
   }
   add(`let caught; try { throw (\n42\n) } catch (e) { caught = e } export default caught;`)
+  add(`function read() { return(1 + 2) * 3; } export default read();`)
+  add(`function read() { return(4, 5); } export default read();`)
+  add(`function read() { return(/* gap */value) => value + 1; } export default read()(2);`)
+  add(`const increment = async(value) => value + 1; export default await increment(3);`)
+  add(`function read(value) { return (value?.next).id; }
+       let result; try { read(null) } catch (e) { result = e.name } export default result;`)
+  add(`let i = 0; function spin() { while (i++ < 2); } spin(); export default i;`)
+  add(`function run() { for (let i = 0; i < 2; i++); } export default run() === undefined;`)
+  add(`class Model { enabled = true; } export default new Model().enabled;`)
   await checkValues(files)
   checkDiscovery(files.concat(cases.filter(({ family }) =>
     family === 'invalid/statement' || family.startsWith('control/') || family === 'throws/module')))
