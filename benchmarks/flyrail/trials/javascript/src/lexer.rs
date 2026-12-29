@@ -5,6 +5,8 @@ use std::borrow::Cow;
 
 pub type Result<T, E = String> = std::result::Result<T, E>;
 
+pub const LINE_ENDS: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
+
 pub struct Lexer<'a> {
     pub source: &'a str,
     pub gap: &'a str,
@@ -151,13 +153,18 @@ impl<'a> Lexer<'a> {
                     self.rest = &s[1..];
                     continue;
                 }
+                0xe2 if s.starts_with(['\u{2028}', '\u{2029}']) => {
+                    self.line_break = true;
+                    self.rest = &s[3..];
+                    continue;
+                }
                 b'/' if s.starts_with("//") => {
-                    self.rest = &s[s.find(['\r', '\n']).unwrap_or(s.len())..];
+                    self.rest = &s[s.find(LINE_ENDS).unwrap_or(s.len())..];
                     continue;
                 }
                 b'/' if s.starts_with("/*") => {
                     let (comment, rest) = s[2..].split_once("*/").ok_or("unclosed comment")?;
-                    self.line_break |= comment.contains(['\r', '\n']);
+                    self.line_break |= comment.contains(LINE_ENDS);
                     self.rest = rest;
                     continue;
                 }

@@ -11,6 +11,22 @@ import (
 // The emit trial prints each file as standalone ESM through esbuild's public Transform call. Imports
 // are left alone, and `readable` and `compact` differ only in whitespace and identifier mangling.
 func emit(inputs []input, iterations int, mode string) (any, error) {
+	if mode == "differential" && iterations == 0 {
+		type outcome struct {
+			Readable string `json:"readable"`
+			Error    string `json:"error,omitempty"`
+		}
+		results := make([]outcome, len(inputs))
+		for i, in := range inputs {
+			code, err := transform(in.Source, emitOptions(in.Path, false))
+			if err != nil {
+				results[i].Error = err.Error()
+			} else {
+				results[i].Readable = string(code)
+			}
+		}
+		return results, nil
+	}
 	if mode != "readable" && mode != "compact" {
 		return nil, fmt.Errorf("invalid mode %q", mode)
 	}

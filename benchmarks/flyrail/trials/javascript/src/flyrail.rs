@@ -269,7 +269,7 @@ impl<'a> Parser<'a> {
                         let mark = p.lex.mark();
                         p.shadowed = p.lex.token == "(" && p.list("(", ")")?;
                         if let Some(plan) = &mut p.lex.plan {
-                            plan.pattern(mark, false);
+                            plan.catch_parameter(mark);
                         }
                         p.block()
                     })?;
@@ -287,7 +287,12 @@ impl<'a> Parser<'a> {
                     return Err(self.lex.error("throw argument"));
                 }
                 if !self.lex.line_break && !matches!(self.lex.token, "" | ";" | "}") {
-                    self.expression(0)?;
+                    if matches!(keyword, "break" | "continue") {
+                        // Statement labels have a separate namespace from lexical bindings.
+                        self.lex.name()?;
+                    } else {
+                        self.expression(0)?;
+                    }
                 }
             }
             _ => {
@@ -561,6 +566,9 @@ impl<'a> Parser<'a> {
             "async" => {
                 self.lex.advance()?;
                 if self.lex.eat("function")? {
+                    if let Some(plan) = &mut self.lex.plan {
+                        plan.keep_inferred_name(mark);
+                    }
                     self.function(false)?;
                 } else if self.lex.token == "(" {
                     let params = self.parentheses()?;

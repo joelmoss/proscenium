@@ -107,6 +107,21 @@ fn emit(
     Ok(())
 }
 
+// Malformed input is part of the corpus. Keep one result per module, including rejections.
+fn differential(input: &Input, arena: &mut Allocator, oxc: bool) -> serde_json::Value {
+    let pair = if oxc {
+        arena.reset();
+        oxc_emit::transform(arena, &input.source, &input.path, false).map(|code| (code, None))
+    } else {
+        flyrail::transform(&input.source, input.path.ends_with(".jsx"))
+            .map(|plan| (plan.print(false, None), Some(plan.print(true, None))))
+    };
+    match pair {
+        Ok((readable, compact)) => serde_json::json!({"readable": readable, "compact": compact}),
+        Err(error) => serde_json::json!({"error": error}),
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let use_oxc = match args.next().as_deref() {
@@ -118,6 +133,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let inputs: Vec<Input> = serde_json::from_reader(io::stdin().lock())?;
     let mut arena = Allocator::default();
     if let Some(mode) = args.next() {
+        if mode == "differential" && iterations == 0 {
+            let results: Vec<_> = inputs
+                .iter()
+                .map(|input| differential(input, &mut arena, use_oxc))
+                .collect();
+            serde_json::to_writer(io::stdout().lock(), &results)?;
+            return Ok(());
+        }
         return emit(&inputs, &mut arena, use_oxc, &mode, iterations).map_err(Into::into);
     }
     if iterations == 0 {

@@ -1,16 +1,16 @@
 use super::Parser;
 use crate::emit::{Helper, Role, Text};
-use crate::lexer::Result;
+use crate::lexer::{LINE_ENDS, Result};
 use std::borrow::Cow;
 
 // JSX whitespace differs from both HTML and JS strings. Only trim the edges adjacent to
 // line breaks. A single space between an expression and another element is significant.
 fn child_text(raw: &str) -> Cow<'_, str> {
-    if !raw.contains(['\n', '\r', '\t']) {
+    if !raw.contains(LINE_ENDS) {
         return Cow::Borrowed(raw);
     }
     let mut text = String::new();
-    let mut lines = raw.split(['\r', '\n']).enumerate().peekable();
+    let mut lines = raw.split(LINE_ENDS).enumerate().peekable();
     while let Some((i, mut line)) = lines.next() {
         if i > 0 {
             line = line.trim_start_matches([' ', '\t']);
@@ -24,9 +24,7 @@ fn child_text(raw: &str) -> Cow<'_, str> {
         if !text.is_empty() {
             text.push(' ');
         }
-        for c in line.chars() {
-            text.push(if c == '\t' { ' ' } else { c });
-        }
+        text.push_str(line);
     }
     Cow::Owned(text)
 }
@@ -231,7 +229,7 @@ impl<'a> Parser<'a> {
                 }
                 let text = child_text(&raw[..pos]);
                 if text.is_empty() {
-                    indent = raw[..pos].rsplit_once(['\n', '\r']).map(|(_, tail)| tail);
+                    indent = raw[..pos].rsplit_once(LINE_ENDS).map(|(_, tail)| tail);
                     continue;
                 }
                 Some(text)

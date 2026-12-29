@@ -60,7 +60,7 @@ func main() {
 
 func run() error {
 	if len(os.Args) != 2 && len(os.Args) != 3 {
-		return errors.New("usage: esbuild ITERATIONS [readable|compact] < files.json")
+		return errors.New("usage: esbuild ITERATIONS [readable|compact|differential] < files.json")
 	}
 	iterations, err := strconv.Atoi(os.Args[1])
 	if err != nil || iterations < 0 {

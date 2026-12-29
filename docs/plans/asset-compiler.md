@@ -670,3 +670,102 @@ bundle exec rake compile:local
 bundle exec ruby bench.rb flyrail --jsx --samples 24 --json tmp/flyrail-jsx.json
 bundle exec ruby bench.rb flyrail --javascript --samples 1
 ```
+
+## Differential testing of Flyrail modules
+
+**Class syntax is the next priority for application coverage.** Flyrail transformed
+1,054 of 1,425 valid modules from eight local Rails and gem checkouts. Of the 371 it
+rejected, 281 had their first diagnostic immediately after `class`. Another 44 stopped
+after `get`, `set` or `async`, and 35 stopped at a JSX entity. These counts describe
+the first failure in each file. They do not predict how many files will work once we
+fix it.
+
+### What Flyrail accepted
+
+The [driver](../../benchmarks/flyrail/trials/javascript/differential.mjs) compared 10,376
+inputs. The two error columns count valid inputs Flyrail rejected and invalid inputs it
+accepted. An accepted input produced both outputs. Acceptance alone says nothing about
+their behaviour.
+
+| Source | Valid | Rejected valid | Invalid | Accepted invalid |
+| --- | ---: | ---: | ---: | ---: |
+| TC39 parser cases as modules | 1793 | 244 | 1587 | 970 |
+| Generated JavaScript | 1937 | 415 | 1033 | 427 |
+| Generated JSX | 2096 | 316 | 483 | 97 |
+| Public application modules | 21 | 0 | 0 | 0 |
+| Local JavaScript | 689 | 297 | 1 | 0 |
+| Local JSX | 736 | 74 | 0 | 0 |
+
+The [inputs](../../benchmarks/flyrail/trials/javascript/inputs.mjs) include `pass`, `fail`
+and `early` from the [TC39 parser tests](https://github.com/tc39/test262-parser-tests/tree/0e808c74fbec780646434cad17bb22dc52461003).
+We omitted `pass-explicit`, which repeats the valid programs with extra parentheses.
+The 2021 corpus includes scripts. We asked [V8](https://nodejs.org/api/vm.html#class-vmsourcetextmodule)
+to parse each input as a modern ES module, so the original directory names are not verdicts.
+This is not a Test262 conformance score. A local file that fails module parsing may still
+work as a script.
+
+For JavaScript, the reference was V8. On generated JavaScript, Oxc differed from V8
+on 22 inputs and esbuild on 75. For JSX, we required Oxc and the pinned esbuild fork
+to agree on acceptance and, for execution, on the result. The generated JSX families
+target their common behaviour. Disagreements are reported separately. We did not run
+the TC39 programs or private application modules. We parsed both outputs for every
+valid input Flyrail accepted.
+
+### Why running both forms matters
+
+The [JavaScript cases](../../benchmarks/flyrail/trials/javascript/js-cases.mjs) and
+[JSX cases](../../benchmarks/flyrail/trials/javascript/jsx-cases.mjs) combine syntax
+features in small programs. They test values, thrown errors, evaluation order and React
+element properties. They are not a random sample of application code.
+
+The first run found three kinds of output failure:
+
+* Compact mode produced invalid syntax for 11 generated programs and two TC39 cases.
+  It treated jump labels as lexical references, missed Unicode line breaks in comments
+  and joined a regular expression to `instanceof`.
+* Six more JavaScript programs changed results only in compact mode. Renaming changed
+  inferred function names and the target of a `var` initializer inside `catch`.
+  The lexer also read past a Unicode line separator at the end of a line comment.
+* Both forms changed the same 36 JSX results. They replaced significant tabs with
+  spaces or retained a line separator as a child. Comparing only the two forms with
+  each other missed every one.
+
+After correcting those cases, both forms matched the reference for all 1,522 JavaScript
+and 1,780 JSX programs Flyrail could transform. All the valid inputs it accepted produced
+syntactically valid modules in both modes. The separate Chromium run passed 12 application
+checks, including lazy loading and CSS Modules. None of this covers the programs Flyrail
+rejected. The driver fails on invalid output or changed results and reports parser
+acceptance gaps separately.
+
+### Native time on matching programs
+
+| Input | Programs | Source bytes | Flyrail readable ms | Oxc readable ms | Flyrail compact ms | Oxc compact ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| JavaScript | 1521 | 346607 | 3.074 | 3.320 | 3.165 | 3.496 |
+| JSX | 1780 | 1666197 | 10.628 | 13.267 | 11.138 | 18.138 |
+
+These are medians of nine whole batches on the M5 Pro, with three warmups per sample
+and rotating order. Only programs accepted by all three compilers with matching
+observations qualify. One JavaScript program that ran under V8 did not qualify.
+The JSX programs include repeated observation helpers. The timers exclude process
+startup, JSON, compression, execution and linking. Flyrail still does fewer checks,
+so these times do not predict performance with complete validation.
+
+**Next experiment:** implement class declarations and expressions, including fields,
+static blocks, methods and private names. Check computed keys and initialisation order
+against V8. Rerun the same local corpus and measure how many complete files now pass.
+Track invalid assignments, bindings and exports separately. Accepting invalid source
+without a diagnostic is still a release blocker.
+
+### Reproduce the differential trial
+
+Use the previous trial's prerequisites and Node 26.15.1. The driver fetches the pinned
+archive and verifies its SHA-256. Set `FLYRAIL_GRAMMAR` to a local copy to run offline.
+Optionally set `FLYRAIL_APPS` to checkout roots separated by the host path delimiter.
+That adds tracked `.js`, `.mjs` and `.jsx` files under `app` and `lib`, excluding
+`node_modules` and `vendor`. The report uses numbered paths and fixed diagnostic
+categories for local files. It includes the source of generated failures for replay.
+
+```sh
+bundle exec ruby bench.rb flyrail --differential --samples 9 --json tmp/flyrail-differential.json
+```

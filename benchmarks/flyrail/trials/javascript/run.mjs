@@ -12,7 +12,7 @@ const target = resolve(root, 'tmp/flyrail-js')
 const commands = { flyrail: ['flyrail-js', 'flyrail'], oxc: ['flyrail-js', 'oxc'], esbuild: ['esbuild'] }
 const engines = Object.keys(commands)
 
-async function build() {
+export async function build() {
   await mkdir(join(target, 'release'), { recursive: true })
   const go = { cwd: root, env: { ...process.env, GOWORK: 'off' } }
   execFileSync('go', ['build', '-o', binary('esbuild'), './benchmarks/flyrail/trials/javascript/esbuild'], { ...go, stdio: 'inherit' })
@@ -31,7 +31,7 @@ function binary(name) {
   return join(target, 'release', name + (platform() === 'win32' ? '.exe' : ''))
 }
 
-function run(engine, input, iterations = 0, mode) {
+export function run(engine, input, iterations = 0, mode) {
   const [name, ...args] = commands[engine]
   args.push(String(iterations))
   if (mode) args.push(mode)
@@ -42,7 +42,7 @@ async function load(directory, paths) {
   return Promise.all(paths.map(async path => ({ path, source: await readFile(join(directory, path), 'utf8') })))
 }
 
-async function application() {
+export async function application() {
   const app = resolve(dir, '../../app')
   const paths = (await readdir(app, { recursive: true })).filter(p => /\.jsx?$/.test(p)).sort()
   return {

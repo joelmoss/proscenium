@@ -1,7 +1,8 @@
 // Trial only. Tokens borrow the input. The parser annotates identifier roles, so the printer
 // never has to infer a declaration from the spelling of a word or parse JavaScript again.
+use crate::lexer::LINE_ENDS;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Role {
@@ -51,6 +52,7 @@ pub struct Plan<'a> {
     aliases: [Option<char>; 3],
     used: [bool; 3],
     direct_eval: bool,
+    preserved: HashSet<&'a str>,
     pub bindings: usize,
     pub references: usize,
 }
@@ -69,6 +71,7 @@ impl<'a> Plan<'a> {
             aliases: [None; 3],
             used: [false; 3],
             direct_eval: false,
+            preserved: HashSet::new(),
             bindings: 0,
             references: 0,
         }
@@ -109,13 +112,31 @@ impl<'a> Plan<'a> {
         self.tokens[at].text = text;
     }
 
-    // An anonymous function assigned to a declarator acquires the declarator's name.
-    pub fn keep_inferred_name(&mut self, start: usize) {
+    // Before the arrow, its parameters still look like reads. Keep the spelling even if
+    // we discover the binding later. Parentheses do not prevent function name inference.
+    pub fn keep_inferred_name(&mut self, mut start: usize) {
+        while start > 0 && matches!(self.tokens[start - 1].text, Text::Source("(")) {
+            start -= 1;
+        }
         if start >= 2
             && matches!(self.tokens[start - 1].text, Text::Source("="))
-            && self.tokens[start - 2].role == Role::Binding
+            && matches!(self.tokens[start - 2].role, Role::Binding | Role::Reference)
+            && let Text::Source(name) = self.tokens[start - 2].text
         {
-            self.tokens[start - 2].role = Role::Fixed;
+            self.preserved.insert(name);
+        }
+    }
+
+    // In catch (x) { var x = value }, the declaration introduces a function binding
+    // but its initializer writes to the catch binding. Preserve both names together.
+    pub fn catch_parameter(&mut self, start: usize) {
+        self.pattern(start, false);
+        for token in &self.tokens[start..] {
+            if token.role == Role::Binding
+                && let Text::Source(name) = token.text
+            {
+                self.preserved.insert(name);
+            }
         }
     }
 
@@ -204,7 +225,12 @@ impl<'a> Plan<'a> {
             }
             let Text::Source(name) = t.text else { continue };
             names.entry((t.scope, name)).or_insert_with(|| {
-                if self.direct_eval || t.scope <= 1 || t.role == Role::Fixed || name.len() <= 1 {
+                if self.direct_eval
+                    || t.scope <= 1
+                    || t.role == Role::Fixed
+                    || name.len() <= 1
+                    || self.preserved.contains(name)
+                {
                     None
                 } else {
                     available.next().map(char::from)
@@ -282,7 +308,7 @@ impl<'a> Plan<'a> {
             }
             if !compact {
                 out.push_str(t.gap);
-            } else if t.gap.contains(['\r', '\n']) {
+            } else if !t.gap.is_empty() && t.gap.contains(LINE_ENDS) {
                 // Keep line terminators, including those inside comments, for ASI and return.
                 out.push('\n');
             } else if !t.gap.is_empty() && !out.is_empty() {
@@ -344,7 +370,8 @@ impl<'a> Plan<'a> {
 
 fn separate(a: u8, b: u8) -> bool {
     let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$');
-    (word(a) && word(b))
+    // Without the gap in `/x/ instanceof RegExp`, the keyword becomes regexp flags.
+    ((word(a) || a == b'/') && word(b))
         || (a.is_ascii_digit() && b == b'.')
         || matches!(
             (a, b),
