@@ -206,6 +206,37 @@ const cases = [
       export const label = () => read(), make = function () { return label() }`,
   }, probe: 'B.result' },
 
+  { name: 'original function spellings cannot capture free globals or nested locals', files: {
+    'entry.js': `
+      import { noSuchGlobal as a, nested as b, hidden as c, Object as obj, Symbol as sym } from './helpers.js';
+      function call() {
+        function nested() { return 'local' }
+        const hidden = () => 'shadow';
+        return [a.name, b.name, c.name, b(), c(), nested(), hidden(), typeof noSuchGlobal]
+      }
+      export const value = [call(), obj.name, sym.name, typeof Object.keys, typeof Symbol.iterator];`,
+    'helpers.js': `
+      export function noSuchGlobal() {}
+      export function nested() { return 1 }
+      export function hidden() { return 2 }
+      export function Object() {}
+      export function Symbol() {}`,
+  }, probe: 'B.value' },
+
+  { name: 'escaped free reads and short local names remain distinct', files: {
+    'entry.js': String.raw`
+      import { escaped as imported, t as other } from './lib.js';
+      export function run(original) { return [typeof esc\u0061ped, imported.name, other(), other.name, original] }`,
+    'lib.js': `export function escaped() {} export function t() { return 42 }`,
+  }, probe: 'B.run(9)' },
+
+  { name: 'preserved name survives hoisting, reexports and reassignment', files: {
+    'entry.js': `import { relay } from './relay.js'; export { relay };
+      import * as api from './child.js'; export const first = [relay.name, api.next === relay, relay(), api.next.name]`,
+    'relay.js': `export { next as relay } from './child.js'`,
+    'child.js': `function updated() { return 42 } export function next() { next = updated; return 1 }`,
+  }, probe: '[B.first, B.relay(), B.relay.name]' },
+
   { name: 'a hoisted class keeps its inner name after reassignment', files: {
     'entry.js': `
       import { early, Model, rename } from './model.js';
@@ -367,6 +398,21 @@ const cases = [
       const read = make(2); export const result = [read(), read()];`,
   }, probe: 'B.result', absent: ['unused-head', 'unused-middle', 'unused-end', 'unused-cycle',
     'unused-generator', 'unused-closure', 'unused-call', 'unused-shadow'] },
+
+  { name: 'local pruning cannot expose a strict directive to non-simple parameters', files: {
+    'entry.js': `
+      export function f(x = 1) { function unused() { return 'dead-function' } 'use strict'; return x }
+      export function g({ x }) {
+        "existing directive";
+        const gone = 'dead-asi'
+        "use strict"
+        return x
+      }
+      export const h = (...args) => {
+        const gone = 'dead-first', alsoGone = 'dead-last'
+        'use strict'; return args
+      }`,
+  }, probe: '[B.f(), B.g({x:2}), B.h(3,4)]', absent: ['dead-function', 'dead-asi', 'dead-first', 'dead-last'] },
 
   { name: 'a local initializer may read this before super', throws: 'ReferenceError', files: {
     'entry.js': `class Derived extends Object { constructor() { const unused = this; super() } } new Derived()`,

@@ -1,3 +1,4 @@
+mod names;
 mod shake;
 use super::{Binding, Bundle, Module, Resolution, SourceMap, lookup, quote};
 use shake::{Reachable, Target};
@@ -162,6 +163,9 @@ pub(super) fn emit<'a>(
         removed += shake::prune(&mut module.unit, &uses.live);
         scopes.push(Scope::new(module, uses, &mut names));
     }
+    let namespace = names.fresh();
+    let rename = names.fresh();
+    let restore = names::preserve(&graph, &reachable, &mut scopes, &rename)?;
     for (id, uses) in reachable.iter().enumerate() {
         for &(slot, target) in &uses.imports {
             if uses.live[slot] {
@@ -172,7 +176,6 @@ pub(super) fn emit<'a>(
     let entry = scopes[0].namespace.as_ref().unwrap();
     let mut code = String::with_capacity(graph.iter().map(|m| m.unit.body.len()).sum());
     code.push_str("var FlyrailBundle=(function(){\"use strict\";");
-    let namespace = names.fresh();
     write!(code,"const {namespace}=e=>{{const n=Object.create(null);for(const k of Object.keys(e).sort())Object.defineProperty(n,k,{{get:e[k],enumerable:true}});Object.defineProperty(n,Symbol.toStringTag,{{value:'Module'}});return Object.preventExtensions(n)}};").unwrap();
     // Namespace objects are observable only at the entry and at actual namespace
     // reads. Install getters before evaluation, including across star cycles.
@@ -196,12 +199,13 @@ pub(super) fn emit<'a>(
     }
     let mut map = SourceMap::default();
     let mut wrappers = 0;
-    let rename = names.fresh();
-    write!(
-        code,
-        "const {rename}=(f,n)=>Object.defineProperty(f,'name',{{value:n}});"
-    )
-    .unwrap();
+    if restore {
+        write!(
+            code,
+            "const {rename}=(f,n)=>Object.defineProperty(f,'name',{{value:n}});"
+        )
+        .unwrap();
+    }
     for (id, (scope, module)) in scopes.iter().zip(&mut graph).enumerate() {
         if let Some(g) = &scope.generator {
             wrappers += 1;
@@ -224,6 +228,9 @@ pub(super) fn emit<'a>(
                     continue;
                 }
                 let local = &scope.slots[slot];
+                if local == name {
+                    continue;
+                }
                 write!(
                     code,
                     "{rename}({local},{});",

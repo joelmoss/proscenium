@@ -2515,3 +2515,101 @@ verified four source positions. They include grouped JSX followed by
 another declaration, whether the second declaration survives or not.
 The differential counts matched the previous run on 10,387 inputs.
 All 48 dependency probes, 96 scope probes and 12 Chromium checks passed.
+
+## Where the React bundle bytes went
+
+Preserving function names was the largest cost in the previous build
+(`5e522134c4`). Flyrail shortened function declarations and called
+`Object.defineProperty` to restore their observable names before running
+any module. esbuild drops those names by default.
+
+### Previous Flyrail minus default esbuild
+
+The [analysis](../../benchmarks/flyrail/trials/javascript/bytes.mjs)
+counts every byte of the minified JavaScript once. Negative entries mean
+Flyrail emitted fewer bytes. The table excludes maps and the React runtime.
+
+| Category | Inbox | Shop | Pricing |
+| --- | ---: | ---: | ---: |
+| Module and namespace code | -157 | -151 | -162 |
+| Name restoration calls, helper and inference wrappers | 513 | 581 | 103 |
+| Bound identifiers | 115 | 149 | 8 |
+| Declarations present in only one bundle | 294 | 294 | -77 |
+| Remaining expression and statement text | 230 | 267 | 31 |
+| Total bytes | 995 | 1,140 | -97 |
+
+The analyzer parses both outputs with SWC. It matches variable, function
+and class declarations by the source file, line and column of the binding.
+A declaration present on only one side counts as a unit, including its
+identifiers. In a shared declaration list only the unmatched declarator
+counts. The remaining text includes operators, property keys, global names,
+literal spellings, punctuation and whitespace.
+
+Gzip shares a dictionary across categories, so there is no unique compressed
+size per category. For each bundle we compressed all 32 subsets of the five
+categories, keeping bytes in order. We averaged the cost of adding each
+category across all 120 orders. The estimates sum to the measured difference
+because the two empty gzip streams have the same size. The analyzer checks
+both sums before rounding.
+
+| Estimated contribution to gzip gap | Inbox | Shop | Pricing |
+| --- | ---: | ---: | ---: |
+| Module and namespace code | -91.50 | -91.65 | -83.97 |
+| Name preservation | 235.00 | 263.85 | 62.70 |
+| Bound identifiers | 51.00 | 76.18 | 4.78 |
+| Unmatched declarations | 158.17 | 153.93 | -55.97 |
+| Remaining text | 30.33 | 40.68 | 12.45 |
+| Measured difference | 383 | 443 | -60 |
+
+### Keep a function's own name when safe
+
+The [linker](../../benchmarks/flyrail/trials/javascript/src/linker/scope/names.rs)
+now keeps original function names when they cannot capture free reads or
+conflict with another binding. It counts uses through imports, aliases and
+namespace getters. If keeping the group would cost more raw bytes than
+the restoration calls, it keeps only individually profitable names.
+It omits the helper when no function needs it. Longer identifiers account
+for some of the bytes saved on calls, so the estimates above are not the
+savings we can expect from removing the helper.
+
+| Gzip bytes | Previous Flyrail | Flyrail | esbuild | esbuild `--keep-names` |
+| --- | ---: | ---: | ---: | ---: |
+| Inbox | 1,960 | 1,853 | 1,577 | 1,786 |
+| Shop | 2,396 | 2,289 | 1,953 | 2,194 |
+| Pricing | 459 | 425 | 519 | 572 |
+
+The inbox and shop each saved 107 bytes. The largest remaining estimated
+gzip cost in both is `Toast` in the fixture's `lib/ui/overlays.jsx`.
+It is the only unmatched declaration in either app. The class extends
+`Component`, a value supplied by the host. Evaluating a superclass can
+throw or read a `prototype` property with side effects. Flyrail does not
+assume that an imported value is a safe superclass.
+
+### Build time and verification
+
+Median milliseconds across 14 native builds per tool on the Apple M5 Pro.
+The timings include process startup and file I/O. The analysis and the
+extra esbuild run with `--keep-names` are outside the timers.
+
+| Entry | Previous Flyrail | Flyrail | Default esbuild |
+| --- | ---: | ---: | ---: |
+| Inbox | 3.85 | 4.06 | 9.14 |
+| Shop | 3.84 | 4.15 | 9.29 |
+| Pricing | 2.77 | 2.86 | 7.21 |
+| Three.js, full | 152.18 | 156.90 | 187.75 |
+| Three.js, four names | 140.61 | 145.27 | 187.47 |
+
+The new pass cost about 3% on the large library runs. It removed 1,102
+and 1,042 raw bytes respectively, but gzip grew by 165 and 133 bytes.
+
+Run `bundle exec ruby bench.rb flyrail --shake --samples 14 --json tmp/names.json`
+with `FLYRAIL_BEFORE` set to the release binary from `5e522134c4`. Set
+`FLYRAIL_THREE` as above for the large graphs. The JSON includes the full
+breakdown for each React build, including unmatched source positions.
+
+All workloads passed their runtime checks. The linker matched 43 native
+executions, rejected 16 graphs and verified four source positions. Cases
+include name collisions, escaped globals, reexports and local declarations
+whose removal could turn an ordinary string into a strict mode directive.
+The differential counts were unchanged on 10,387 inputs. All 48 dependency
+probes, 96 scope probes and 12 Chromium checks passed.

@@ -140,6 +140,8 @@ pub(super) fn prune(unit: &mut Unit, live: &[bool]) -> usize {
     };
     let mut patches = filter();
     sites.patches.retain_mut(|(at, _)| patches(at));
+    let mut reserved = filter();
+    sites.reserved.retain_mut(|(at, _)| reserved(at));
     let mut locations = filter();
     unit.locations.retain_mut(|point| locations(&mut point[0]));
     dead.len()

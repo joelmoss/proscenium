@@ -36,6 +36,8 @@ pub struct Records {
 pub struct Sites {
     names: BTreeMap<String, usize>,
     patches: Vec<(usize, usize)>,
+    // Byte offset and width of an unrenamed binding or free name in the compact body.
+    pub reserved: Vec<(usize, usize)>,
     parts: Vec<Part>,
 }
 

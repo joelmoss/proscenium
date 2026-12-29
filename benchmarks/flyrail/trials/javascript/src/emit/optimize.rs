@@ -210,6 +210,13 @@ impl<'a> Plan<'a> {
             for t in &mut self.tokens[start..end] {
                 t.flags |= OMIT;
             }
+            // Removing the first non-directive can turn an ordinary string into "use strict".
+            // An explicit terminator already survives, but functions and ASI leave none.
+            if matches!(self.tokens.get(end).map(|t| &t.text), Some(Text::Source(s)) if s.starts_with(['\'', '"']))
+            {
+                self.tokens[start].text = Text::Generated(";");
+                self.tokens[start].flags = 0;
+            }
         }
     }
 }

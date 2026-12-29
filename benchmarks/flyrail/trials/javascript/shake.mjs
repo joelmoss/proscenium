@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import * as esbuild from 'esbuild'
 import { build, run } from './run.mjs'
+import { difference } from './bytes.mjs'
 import { workloads as react, marker } from './react-shake.mjs'
 import { workloads as three } from './three-shake.mjs'
 
@@ -52,6 +53,8 @@ async function measure({ name, files, check }) {
     }
     const compile = tool => execFileSync(tool.bin, tool.args, tool.options)
     const rows = []
+    const analysis = {}
+    let reference
     for (const tool of tools) {
       compile(tool)
       const path = join(cwd, `${tool.engine}.js`)
@@ -60,6 +63,19 @@ async function measure({ name, files, check }) {
       if (jsx && tool.engine !== 'before') assert.ok(!code.includes(marker), `${name}: unused component`)
       const mapBytes = (await stat(`${path}.map`)).size
       const row = { engine: tool.engine, bytes: Buffer.byteLength(code), gzip: gzipSync(code, { level: 9 }).length, mapBytes, ms: [] }
+      if (jsx && !tool.only) {
+        const output = { code, map: JSON.parse(await readFile(`${path}.map`, 'utf8')) }
+        if (tool.engine === 'esbuild') {
+          reference = output
+          const args = tool.args.map(arg => arg.startsWith('--outfile=') ? '--outfile=keep.js' : arg)
+          compile({ ...tool, args: [...args, '--keep-names'] })
+          const kept = await readFile(join(cwd, 'keep.js'), 'utf8')
+          await check(kept)
+          analysis.keepNames = { bytes: Buffer.byteLength(kept), gzip: gzipSync(kept, { level: 9 }).length }
+        } else {
+          analysis[tool.engine] = difference(output, reference)
+        }
+      }
       if (tool.engine === 'flyrail') {
         const bundle = run('flyrail', JSON.stringify(files), 0, 'bundle', availableParallelism())
         assert.ok(bundle.code === code, `${name}: file and memory builds disagree`)
@@ -82,7 +98,17 @@ async function measure({ name, files, check }) {
     }
     console.log(name)
     console.table(rows.map(({ ms, ...row }) => ({ ...row, medianMs: +median(ms).toFixed(3) })))
-    return { name, rows }
+    if (jsx) {
+      console.log('esbuild --keep-names', analysis.keepNames)
+      for (const engine of ['before', 'flyrail']) {
+        if (!analysis[engine]) continue
+        const { delta, flyrail, esbuild } = analysis[engine]
+        console.log(`${engine} minus esbuild. Raw bytes are exact. Gzip shares are estimates.`)
+        console.table(delta.map(({ category, bytes, gzip }) => ({ category, bytes, gzip: +gzip.toFixed(2) })))
+        console.log('Unmatched declaration sites:', { [engine]: flyrail.unmatched, esbuild: esbuild.unmatched })
+      }
+    }
+    return { name, rows, analysis }
   } finally {
     await rm(cwd, { recursive: true, force: true })
   }

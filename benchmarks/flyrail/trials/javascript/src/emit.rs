@@ -823,6 +823,9 @@ impl<'a> Plan<'a> {
                             out.push(char::from(t.replacement));
                         }
                     } else {
+                        if self.link.is_some() && t.role != Role::Plain && s.len() > 1 {
+                            sites.reserved.push((out.len(), s.len()));
+                        }
                         out.push_str(s);
                     }
                 }
