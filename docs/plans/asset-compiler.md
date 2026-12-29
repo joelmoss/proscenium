@@ -571,3 +571,102 @@ pnpm --dir benchmarks/flyrail install --frozen-lockfile
 bundle exec rake compile:local
 bundle exec ruby bench.rb flyrail --minify --samples 7 --json tmp/flyrail-minify.json
 ```
+
+## One parse for readable and compact React modules
+
+**Keep the shared parser and printer for the next trial.** Flyrail took 47 µs to turn
+ten JSX files into compact JavaScript. Oxc took 94 µs. Flyrail's output cost an extra
+211 bytes after Brotli. For readable plain JavaScript, the two took about the same time.
+These are small application modules. We have not measured a complete replacement for
+esbuild, or shown that anyone would notice the difference on a Rails request.
+
+### What the parser keeps
+
+The [Rust parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) can still
+collect dependencies alone. When asked for output it records tokens with their source
+offsets, the scope they belong to and the role each name plays. The
+[JSX reader](../../benchmarks/flyrail/trials/javascript/src/flyrail/jsx.rs) replaces
+elements with calls to the [automatic React runtime](https://react.dev/blog/2020/09/22/introducing-the-new-jsx-transform).
+It chooses `jsx` or `jsxs` once it knows how many children the element has. A component
+name is a reference. In `View.Header`, only `View` is a reference. In `styles[priority]`
+both names can change, but in `styles.priority` the property must not change.
+
+The [printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs) resolves names
+after parsing so that a closure can refer to a declaration that comes later. It counts
+121 bindings and 200 resolved references in JavaScript, 97 and 157 in JSX. Compact mode
+keeps module names, expands shorthand where needed and leaves names alone in files that
+reference `eval`. It keeps JavaScript line breaks rather than trying to infer which ones
+can go. Both outputs use the same JSX calls, bindings and imports. Neither needs a full
+syntax tree or a second parse. A normal request would print just one form.
+
+### Native transformation times
+
+The [driver](../../benchmarks/flyrail/trials/javascript/run.mjs) runs the 11 JavaScript
+files (9,170 bytes) and 10 JSX files (8,114 bytes) from the five fixtures. Each time is
+for a whole group, one file at a time. The compact rows include identifier shortening
+but no separate expression compressor. Brotli uses quality 9 on each module separately.
+
+| Input | Engine | Readable µs, median / p95 | Compact µs, median / p95 | Compact bytes | Compact Brotli |
+| --- | --- | ---: | ---: | ---: | ---: |
+| JS | Flyrail | 40.00 / 60.18 | 40.02 / 52.10 | 7254 | 3451 |
+| JS | Oxc | 40.47 / 62.44 | 47.32 / 68.62 | 6635 | 3271 |
+| JS | esbuild | 2189 / 3304 | 2315 / 3603 | 6676 | 3340 |
+| JSX | Flyrail | 49.38 / 69.37 | 47.03 / 69.83 | 6612 | 3208 |
+| JSX | Oxc | 74.15 / 103.83 | 94.46 / 136.34 | 5937 | 2997 |
+| JSX | esbuild | 2723 / 3615 | 2780 / 3609 | 6003 | 3044 |
+
+The [Oxc adapter](../../benchmarks/flyrail/trials/javascript/src/oxc_emit.rs) checks
+syntax and semantics and reuses its allocator. The
+[Go adapter](../../benchmarks/flyrail/trials/javascript/esbuild/emit.go) calls the pinned
+fork's public `api.Transform` once per file. That includes setup and linking work the
+two Rust trials do not do. Oxc and esbuild accept far more syntax and can shorten more
+names. Do not apply the ratio against `Transform` to an esbuild bundle or an incremental
+build.
+
+| Flyrail work included | JS median µs | JSX median µs |
+| --- | ---: | ---: |
+| Discover dependencies | 16.47 | 14.82 |
+| Also record tokens, lower JSX and resolve names | 30.40 | 33.18 |
+| Also print both forms from that one parse | 48.71 | 65.21 |
+
+These are separate measurements of cumulative work. Recording and resolving the plan
+roughly doubled the cost of discovery. Printing both forms together cost less than
+running the compiler once for each form. The driver checks that the bytes match.
+
+### What ran
+
+The [browser trial](../../benchmarks/flyrail/trials/javascript/browser.mjs) served each
+compiler's emitted modules unchanged. Only the vendor packages went through npm esbuild.
+All six variants passed both counter and board in Chromium. Each page requested one
+stylesheet from the [Rails fixture](../../benchmarks/flyrail/trials/minify/inputs.rb).
+The board kept the computed `priority_low` class even though the stylesheet does not
+define it. The details module and its CSS Module proxy loaded only after the click.
+Both modes used production React 18.3.1 to isolate the printer. This does not test
+React's development warnings, a Flyrail linker or automatic chunk selection.
+
+Nine JavaScript probes ran for every variant, including shadowing, default arguments,
+destructuring, closures, direct `eval` and a line break inside a comment after `return`.
+A separate React probe exercised fragments, spreads, keys, entities and a helper name
+collision. Flyrail also checked inferred function names, a mismatched tag after a
+multibyte character and generated byte offsets for a renamed component. Those offsets
+are not browser source maps.
+
+**Next test:** run more valid and invalid modules against a reference parser and execute
+both outputs before adding more optimisations. The known gaps include Unicode identifiers,
+class fields, invalid arrow parameters and duplicate declarations. The JSX reader handles
+only a subset of named entities. The name allocator deliberately does not reuse short
+names across scopes. The nine probes do not establish that every rename is safe.
+
+### Reproduce the JSX trial
+
+Apple M5 Pro, Darwin 27.3.0 arm64, Rust 1.100.1, Oxc 0.165.1, Go 1.27.5,
+esbuild-internal v0.28.2-9b682755 and Chromium 161.0.8219.4. Use the same prerequisites
+as the minifier trial. Each of 24 samples averages 32 warm passes for Rust or three for
+Go after three warmups. The order rotates. Native timers exclude process startup, JSON,
+file reads, producing offset tables, compression, Rails and browser checks.
+
+```sh
+bundle exec rake compile:local
+bundle exec ruby bench.rb flyrail --jsx --samples 24 --json tmp/flyrail-jsx.json
+bundle exec ruby bench.rb flyrail --javascript --samples 1
+```

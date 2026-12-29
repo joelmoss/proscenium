@@ -59,8 +59,8 @@ func main() {
 }
 
 func run() error {
-	if len(os.Args) != 2 {
-		return errors.New("usage: esbuild ITERATIONS < files.json")
+	if len(os.Args) != 2 && len(os.Args) != 3 {
+		return errors.New("usage: esbuild ITERATIONS [readable|compact] < files.json")
 	}
 	iterations, err := strconv.Atoi(os.Args[1])
 	if err != nil || iterations < 0 {
@@ -70,6 +70,13 @@ func run() error {
 	var inputs []input
 	if err := json.NewDecoder(os.Stdin).Decode(&inputs); err != nil {
 		return fmt.Errorf("reading files: %w", err)
+	}
+	if len(os.Args) == 3 {
+		output, err := emit(inputs, iterations, os.Args[2])
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(output)
 	}
 	sources := make([]logger.Source, len(inputs))
 	for i, in := range inputs {

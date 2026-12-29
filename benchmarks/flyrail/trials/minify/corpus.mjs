@@ -12,7 +12,7 @@ const root = resolve(dir, '../..')
 const app = join(root, 'app')
 const entries = { disclosure: 'js', catalog: 'js', counter: 'jsx', board: 'jsx', roster: 'js' }
 
-async function rails() {
+export async function railsInputs() {
   const tmp = await mkdtemp(join(tmpdir(), 'flyrail-minify-'))
   try {
     const input = execFileSync(process.env.RUBY, [join(dir, 'inputs.rb'), buildRust(tmp)], {
@@ -57,7 +57,7 @@ function bundle(suffixes, treeShaking, changed) {
 }
 
 export async function corpus() {
-  const { pages, suffixes } = await rails()
+  const { pages, suffixes } = await railsInputs()
   const css = Object.fromEntries(Object.entries(pages).map(([page, input]) => [`${page}.css`, input.css]))
   const editedCSS = { ...css, 'board.css': edit(css['board.css'], '#fee2e2', '#fca5a5') }
   const scripts = await bundle(suffixes, true, false)

@@ -1,9 +1,10 @@
-// Benchmark only. Never execute the input modules. Native timers start after JSON decoding.
+// Benchmark only. Native timers start after JSON decoding and exclude browser verification.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { arch, cpus, platform, release } from 'node:os'
 import { join, resolve } from 'node:path'
+import { brotliCompressSync, constants } from 'node:zlib'
 
 const dir = import.meta.dirname
 const root = resolve(dir, '../../../..')
@@ -30,22 +31,30 @@ function binary(name) {
   return join(target, 'release', name + (platform() === 'win32' ? '.exe' : ''))
 }
 
-function run(engine, input, iterations = 0) {
+function run(engine, input, iterations = 0, mode) {
   const [name, ...args] = commands[engine]
-  return JSON.parse(execFileSync(binary(name), [...args, String(iterations)], { input }))
+  args.push(String(iterations))
+  if (mode) args.push(mode)
+  return JSON.parse(execFileSync(binary(name), args, { input, maxBuffer: 8 * 1024 * 1024 }))
 }
 
 async function load(directory, paths) {
   return Promise.all(paths.map(async path => ({ path, source: await readFile(join(directory, path), 'utf8') })))
 }
 
-async function corpus() {
+async function application() {
   const app = resolve(dir, '../../app')
   const paths = (await readdir(app, { recursive: true })).filter(p => /\.jsx?$/.test(p)).sort()
-  const packages = resolve(dir, '../../node_modules')
   return {
     javascript: await load(app, paths.filter(p => p.endsWith('.js'))),
     jsx: await load(app, paths.filter(p => p.endsWith('.jsx'))),
+  }
+}
+
+async function corpus() {
+  const packages = resolve(dir, '../../node_modules')
+  return {
+    ...await application(),
     rails: await load(join(root, 'fixtures/dummy/app'), [
       'views/layouts/application.js', 'views/pages/_side.js', 'views/pages/home.js',
       'components/css_import.js', 'components/css_module_import.js',
@@ -172,4 +181,179 @@ export async function compare(samples, json) {
   }
   console.table(rows)
   if (json) await writeFile(json, JSON.stringify({ environment, observations, timings }, null, 2) + '\n', { flag: 'wx' })
+}
+
+const expressionProbe = {
+  path: 'expressions.jsx',
+  source: `
+    const $jsx = '$jsx'; /* café */
+    function render(label, extra) {
+      const View = { Header: 'h2' };
+      const child = <View.Header key="x" {...extra} data-title="data">
+        first &amp; second
+      </View.Header>;
+      const nested = (label) => <span>{label}</span>;
+      return<>{child}{/* ignored */}<i {...extra} key="y">&#x2713;</i>{label}{nested('inner')}</>;
+    }
+    const [first, second, outer, inner] = render("outer", { title: "value" }).props.children;
+    export default [first.key, second.key, first.props["data-title"], first.props.children,
+      second.props.children, outer, inner.props.children, $jsx, first.props.title];`,
+}
+
+const scopeProbes = [
+  [`function run(outer) {
+      const read = () => outer;
+      let inner;
+      { const outer = 5; inner = { outer }; }
+      return [read(), inner.outer, ((outer) => outer + 1)(6)];
+    } export default run(3)`, [3, 5, 7]],
+  [`function pick({ title: caption, count = 2 }, suffix = caption) {
+      const row = { caption, count };
+      return [row.caption, row.count, suffix, Object.keys(row).join(',')];
+    } export default pick({ title: 'entry' })`, ['entry', 2, 'entry', 'caption,count']],
+  [`function later() {
+      const read = () => message;
+      const message = '☃';
+      return \`before \${read()} after\`;
+    } export default later()`, 'before ☃ after'],
+  [`function caught(message) {
+      try { throw 'inside' } catch (message) { return { message } }
+    } export default caught('outside').message`, 'inside'],
+  [`function probe(longName) { return eval('longName') } export default probe(9)`, 9],
+  [`function split() { return /* line
+     break */ 'not returned' } export default [split() === undefined, 3 + +2, 5 - -2, /a b/.test('a b')]`, [true, 5, 7, true]],
+  [`function start(longName) { if (longName) { var result = longName } return result }
+    export default start(4)`, 4],
+  [`function run(value) {
+      const next = function value(count) { return count ? value(count - 1) : "ok" };
+      return [value, next(2)];
+    } export default run(10)`, [10, 'ok']],
+  [`function read(key, fallback) {
+      const { [key]: selected = fallback, ...other } = { last: 5 };
+      const [first, second = first] = [selected];
+      return [first, second, other.last];
+    } export default read('missing', 8)`, [8, 8, 5]],
+]
+
+function validateLocations(input, result) {
+  const source = Buffer.from(input.source)
+  for (const mode of ['readable', 'compact']) {
+    const output = Buffer.from(result[mode])
+    const locations = result[`${mode}Map`]
+    assert.ok(locations.length)
+    let last = -1
+    for (const [generated, original] of locations) {
+      assert.ok(generated > last && generated < output.length && original < source.length, input.path)
+      last = generated
+    }
+    if (input === expressionProbe) {
+      const original = source.indexOf('<View.Header')
+      const [at] = locations.find(([, offset]) => offset === original)
+      const helper = result[mode].match(/\bjsx as ([$\w]+)/)[1]
+      assert.ok(output.subarray(at).toString().startsWith(`${helper}(`))
+      const offset = source.indexOf('View.Header')
+      const [tag] = locations.find(([, pos]) => pos === offset)
+      const component = output.subarray(tag).toString().split('.')[0]
+      if (mode === 'compact') assert.equal(component.length, 1)
+      else assert.equal(component, 'View')
+      assert.ok(result[mode].includes(`const ${component}`))
+      const atUnicode = source.indexOf('second.props.children')
+      const [access] = locations.find(([, offset]) => offset === atUnicode)
+      assert.equal(output.subarray(access, access + 6).toString(), 'second')
+    }
+  }
+}
+
+async function candidates(groups) {
+  const files = [...groups.javascript, ...groups.jsx, expressionProbe]
+  const probes = scopeProbes.map(([source], i) => ({ source, path: `scope-${i}.js` }))
+  const names = `function run() {
+    const handleClick = () => 1;
+    const handleChange = function () {};
+    return [handleClick.name, handleChange.name];
+  } export default run()`
+  const [named] = run('flyrail', JSON.stringify([{ source: names, path: 'names.js' }]), 0, 'both')
+  for (const mode of ['readable', 'compact']) {
+    const mod = await import(`data:text/javascript;base64,${Buffer.from(named[mode]).toString('base64')}`)
+    assert.deepEqual(mod.default, ['handleClick', 'handleChange'])
+  }
+  const invalid = 'const icon = <i>☃</b>'
+  const [diagnostic] = run('flyrail', JSON.stringify([{ source: invalid, path: 'mismatch.jsx' }]))
+  assert.equal(diagnostic.error, `mismatched closing tag for i at byte ${Buffer.from(invalid).indexOf('</b>')}`)
+  const input = JSON.stringify([...files, ...probes])
+  const both = run('flyrail', input, 0, 'both')
+  for (const [i, file] of files.entries()) validateLocations(file, both[i])
+  const variants = []
+  for (const engine of engines) {
+    for (const mode of ['readable', 'compact']) {
+      const label = `${engine}/${mode}`
+      const outputs = run(engine, input, 0, mode)
+      if (engine === 'flyrail') assert.deepEqual(outputs, both.map(pair => pair[mode]))
+      for (const [i, [, expected]] of scopeProbes.entries()) {
+        const module = await import(`data:text/javascript;base64,${Buffer.from(outputs[files.length + i]).toString('base64')}#${label}`)
+        assert.deepEqual(module.default, expected, `${label} scope ${i}`)
+      }
+      const emitted = Object.fromEntries(files.map(({ path }, i) => [path, outputs[i]]))
+      const asJS = files.map(({ path }) => ({ path: `${path}.js`, source: emitted[path] }))
+      for (const result of run('oxc', JSON.stringify(asJS))) assert.ok(result.ok, `${label}: ${result.error}`)
+      variants.push({ engine, mode, label, files: emitted })
+    }
+  }
+  const facts = {}
+  for (const [i, file] of files.entries()) {
+    if (file === expressionProbe) continue
+    const { bindings, references } = both[i]
+    facts[file.path] = { bindings, references }
+  }
+  return { variants, facts }
+}
+
+function measureOutput(files, variants, facts, samples) {
+  const input = JSON.stringify(files)
+  const rows = variants.map(({ engine, mode, label, files: output }) => {
+    const sources = files.map(file => output[file.path])
+    const bytes = sources.reduce((n, code) => n + Buffer.byteLength(code), 0)
+    const compression = { params: { [constants.BROTLI_PARAM_QUALITY]: 9 } }
+    const br = sources.reduce((n, code) => n + brotliCompressSync(code, compression).length, 0)
+    return { engine, mode, label, bytes, br, us: [] }
+  })
+  const bytes = rows.filter(r => r.engine === 'flyrail').reduce((n, r) => n + r.bytes, 0)
+  rows.push({ engine: 'flyrail', mode: 'both', label: 'flyrail/both', bytes, us: [] })
+  const plan = files.reduce((n, file) => n + facts[file.path].bindings + facts[file.path].references, 0)
+  const edges = run('flyrail', input).reduce((n, result) => n + result.edges.length, 0)
+  rows.push({ engine: 'flyrail', mode: 'plan', label: 'flyrail/plan', units: plan, us: [] })
+  rows.push({ engine: 'flyrail', label: 'flyrail/discovery', units: edges, us: [] })
+  for (let i = 0; i < samples; i++) {
+    for (let j = 0; j < rows.length; j++) {
+      const row = rows[(i + j) % rows.length]
+      // Batch enough passes for the fast in-process parsers without timing seconds of API setup.
+      const iterations = row.engine === 'esbuild' ? 3 : 32
+      const result = run(row.engine, input, iterations, row.mode)
+      assert.equal(result.count, (row.bytes ?? row.units) * iterations, row.label)
+      row.us.push(result.ns / iterations / 1000)
+    }
+  }
+  return rows
+}
+
+export async function compareJSX(browser, samples, json) {
+  const { verify } = await import('./browser.mjs')
+  const environment = await build()
+  const groups = await application()
+  const { variants, facts } = await candidates(groups)
+  const behavior = await verify(browser, variants)
+  console.log(environment, `${behavior.checks} Chromium checks and ${variants.length * scopeProbes.length} scope probes passed`)
+  const timings = {}
+  for (const [name, files] of Object.entries(groups)) {
+    const rows = measureOutput(files, variants, facts, samples)
+    timings[name] = rows
+    console.log(name, files.length, 'files')
+    console.table(rows.map(({ label, bytes, br, us }) => {
+      const sorted = us.toSorted((a, b) => a - b)
+      const median = (sorted[Math.floor(samples / 2)] + sorted[Math.floor((samples - 1) / 2)]) / 2
+      return { label, bytes: bytes ?? '', br: br ?? '', 'median µs': +median.toFixed(2),
+        'p95 µs': samples >= 20 ? +sorted[Math.ceil(samples * .95) - 1].toFixed(2) : 'n/a' }
+    }))
+  }
+  if (json) await writeFile(json, JSON.stringify({ environment, behavior, facts, timings }, null, 2) + '\n', { flag: 'wx' })
 }

@@ -1,10 +1,14 @@
 // Throwaway parser trial. Tokens borrow the input. The grammar, not the previous token,
 // decides when to switch to template, regexp or JSX text.
+use crate::emit::{Plan, Text};
 use std::borrow::Cow;
 
 pub type Result<T, E = String> = std::result::Result<T, E>;
 
 pub struct Lexer<'a> {
+    pub source: &'a str,
+    pub gap: &'a str,
+    pub plan: Option<Box<Plan<'a>>>,
     pub token: &'a str,
     pub line_break: bool,
     pub rest: &'a str,
@@ -83,6 +87,9 @@ fn operator(bytes: &[u8]) -> usize {
 impl<'a> Lexer<'a> {
     pub fn new(source: &'a str) -> Result<Self> {
         let mut lexer = Self {
+            source,
+            plan: None,
+            gap: "",
             token: "",
             rest: source,
             size: source.len(),
@@ -103,8 +110,33 @@ impl<'a> Lexer<'a> {
         )
     }
 
+    pub fn mark(&self) -> usize {
+        self.plan.as_ref().map_or(0, |plan| plan.len())
+    }
+
+    pub fn offset(&self) -> usize {
+        self.size - self.rest.len() - self.token.len()
+    }
+
+    // The lexer gets the first byte of a regexp or template as a token. Once the parser
+    // establishes the lexical goal, keep the entire literal span intact for both printers.
+    pub fn extend(&mut self, rest: &'a str) {
+        self.token = &self.source[self.offset()..self.size - rest.len()];
+        self.rest = rest;
+    }
+
     pub fn advance(&mut self) -> Result<&'a str> {
         let old = self.token;
+        let rest = self.rest;
+        if let Some(plan) = &mut self.plan
+            && !old.is_empty()
+        {
+            plan.push(
+                Text::Source(old),
+                self.gap,
+                self.size - rest.len() - old.len(),
+            );
+        }
         self.line_break = false;
         loop {
             let s = self.rest;
@@ -157,6 +189,7 @@ impl<'a> Lexer<'a> {
                 }
                 _ => operator(bytes),
             };
+            self.gap = &rest[..rest.len() - s.len()];
             (self.token, self.rest) = s.split_at(len);
             return Ok(old);
         }
@@ -202,8 +235,9 @@ impl<'a> Lexer<'a> {
                 b'[' => class = true,
                 b']' => class = false,
                 b'/' if !class => {
-                    self.rest =
-                        self.rest[i + 1..].trim_start_matches(|c: char| c.is_ascii_alphabetic());
+                    self.extend(
+                        self.rest[i + 1..].trim_start_matches(|c: char| c.is_ascii_alphabetic()),
+                    );
                     self.advance()?;
                     return Ok(());
                 }

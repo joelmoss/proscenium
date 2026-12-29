@@ -1,8 +1,20 @@
 // Parser trial: can we discover dependencies in one pass without retaining an AST?
 use crate::Edge;
+use crate::emit::{Plan, Role};
+mod jsx;
 use crate::lexer::{Lexer, Result, cook, identifier};
 
 pub fn parse(source: &str, jsx: bool) -> Result<Vec<Edge<'_>>> {
+    Ok(program(source, jsx, false)?.edges)
+}
+
+pub fn transform(source: &str, jsx: bool) -> Result<Box<Plan<'_>>> {
+    let mut plan = program(source, jsx, true)?.lex.plan.unwrap();
+    plan.resolve();
+    Ok(plan)
+}
+
+fn program(source: &str, jsx: bool, emit: bool) -> Result<Parser<'_>> {
     let mut parser = Parser {
         lex: Lexer::new(source)?,
         jsx,
@@ -10,13 +22,16 @@ pub fn parse(source: &str, jsx: bool) -> Result<Vec<Edge<'_>>> {
         shadowed: false,
         var_require: false,
     };
+    if emit {
+        parser.lex.plan = Some(Box::new(Plan::new(source)));
+    }
     parser.scope(true, false, |p| {
         while !p.lex.token.is_empty() {
             p.statement(true)?;
         }
         Ok(())
     })?;
-    Ok(parser.edges)
+    Ok(parser)
 }
 
 struct Parser<'a> {
@@ -56,6 +71,9 @@ impl<'a> Parser<'a> {
         binds: bool,
         body: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
+        if let Some(plan) = &mut self.lex.plan {
+            plan.enter(function);
+        }
         let start = self.edges.len();
         let outer = std::mem::replace(&mut self.shadowed, binds);
         let var = self.var_require;
@@ -65,6 +83,9 @@ impl<'a> Parser<'a> {
         body(self)?;
         if self.shadowed || (function && self.var_require) {
             self.remove_shadowed(start);
+        }
+        if let Some(plan) = &mut self.lex.plan {
+            plan.leave();
         }
         self.shadowed = outer;
         if function {
@@ -142,11 +163,14 @@ impl<'a> Parser<'a> {
                 self.lex.advance()?;
                 if matches!(self.lex.token, "(" | ".") {
                     self.import_expr()?;
-                    self.tail(Other, 0)?;
+                    self.tail(Other, 0, self.lex.mark())?;
                 } else {
                     if !quoted(self.lex.token) {
                         let named = if identifier(self.lex.token) {
                             self.shadowed |= self.lex.name()? == "require";
+                            if let Some(plan) = &mut self.lex.plan {
+                                plan.role(Role::Fixed);
+                            }
                             self.lex.eat(",")?
                         } else {
                             true
@@ -155,6 +179,9 @@ impl<'a> Parser<'a> {
                             if self.lex.eat("*")? {
                                 self.lex.expect("as")?;
                                 self.shadowed |= self.lex.name()? == "require";
+                                if let Some(plan) = &mut self.lex.plan {
+                                    plan.role(Role::Fixed);
+                                }
                             } else {
                                 self.named(true)?;
                             }
@@ -238,8 +265,14 @@ impl<'a> Parser<'a> {
                 self.block()?;
                 let caught = self.lex.eat("catch")?;
                 if caught {
-                    let binds = self.lex.token == "(" && self.list("(", ")")?;
-                    self.scope(false, binds, Self::block)?;
+                    self.scope(false, false, |p| {
+                        let mark = p.lex.mark();
+                        p.shadowed = p.lex.token == "(" && p.list("(", ")")?;
+                        if let Some(plan) = &mut p.lex.plan {
+                            plan.pattern(mark, false);
+                        }
+                        p.block()
+                    })?;
                 }
                 if self.lex.eat("finally")? {
                     self.block()?;
@@ -267,11 +300,21 @@ impl<'a> Parser<'a> {
     fn declarations(&mut self, in_loop: bool) -> Result<()> {
         let keyword = self.lex.advance()?;
         loop {
+            let mark = self.lex.mark();
             let binds = match self.lex.token {
                 "{" => self.object()?,
                 "[" => self.list("[", "]")?,
-                _ => self.lex.name()? == "require",
+                _ => {
+                    let name = self.lex.name()?;
+                    if let Some(plan) = &mut self.lex.plan {
+                        plan.role(Role::Reference);
+                    }
+                    name == "require"
+                }
             };
+            if let Some(plan) = &mut self.lex.plan {
+                plan.pattern(mark, keyword == "var");
+            }
             if keyword == "var" {
                 self.var_require |= binds;
             } else {
@@ -290,8 +333,20 @@ impl<'a> Parser<'a> {
 
     fn function(&mut self, declaration: bool) -> Result<()> {
         self.lex.eat("*")?;
-        let binds = (declaration || identifier(self.lex.token)) && self.lex.name()? == "require";
+        if !declaration && identifier(self.lex.token) {
+            return self.scope(false, false, |p| {
+                let binds = p.lex.name()? == "require";
+                if let Some(plan) = &mut p.lex.plan {
+                    plan.role(Role::Fixed);
+                }
+                p.method(binds)
+            });
+        }
+        let binds = declaration && self.lex.name()? == "require";
         if declaration {
+            if let Some(plan) = &mut self.lex.plan {
+                plan.role(Role::Fixed);
+            }
             self.shadowed |= binds;
         }
         self.method(binds)
@@ -299,7 +354,11 @@ impl<'a> Parser<'a> {
 
     fn method(&mut self, binds: bool) -> Result<()> {
         self.scope(true, binds, |p| {
+            let mark = p.lex.mark();
             let params = p.list("(", ")")?;
+            if let Some(plan) = &mut p.lex.plan {
+                plan.pattern(mark, false);
+            }
             p.shadowed |= params;
             p.block()
         })
@@ -315,6 +374,9 @@ impl<'a> Parser<'a> {
             };
             if self.lex.eat("as")? {
                 name = self.lex.name()?;
+            }
+            if import && let Some(plan) = &mut self.lex.plan {
+                plan.role(Role::Fixed);
             }
             self.shadowed |= import && name == "require";
             if !self.lex.eat(",")? {
@@ -397,7 +459,11 @@ impl<'a> Parser<'a> {
                 binds |= self.expression(1)?.binds();
             } else {
                 let key = if self.lex.eat("[")? {
+                    let mark = self.lex.mark();
                     self.expression(0)?;
+                    if let Some(plan) = &mut self.lex.plan {
+                        plan.initializer(mark);
+                    }
                     self.lex.expect("]")?;
                     ""
                 } else if identifier(self.lex.token)
@@ -414,8 +480,15 @@ impl<'a> Parser<'a> {
                     self.method(false)?;
                 } else {
                     binds |= key == "require";
+                    if let Some(plan) = &mut self.lex.plan {
+                        plan.shorthand();
+                    }
                     if self.lex.eat("=")? {
+                        let mark = self.lex.mark();
                         self.expression(1)?;
+                        if let Some(plan) = &mut self.lex.plan {
+                            plan.initializer(mark);
+                        }
                     }
                 }
             }
@@ -453,6 +526,7 @@ impl<'a> Parser<'a> {
     }
 
     fn expression(&mut self, min: u8) -> Result<Shape<'a>> {
+        let mark = self.lex.mark();
         let mut shape = Other;
         match self.lex.token {
             "(" => shape = self.parentheses()?,
@@ -469,7 +543,8 @@ impl<'a> Parser<'a> {
             "`" => shape = self.template()?,
             "/" | "/=" => self.lex.regexp()?,
             "<" if self.jsx => {
-                self.element()?;
+                let offset = self.lex.offset();
+                self.element(offset, self.lex.gap)?;
                 self.lex.advance()?;
             }
             "import" => {
@@ -477,6 +552,9 @@ impl<'a> Parser<'a> {
                 self.import_expr()?;
             }
             "function" => {
+                if let Some(plan) = &mut self.lex.plan {
+                    plan.keep_inferred_name(mark);
+                }
                 self.lex.advance()?;
                 self.function(false)?;
             }
@@ -489,8 +567,13 @@ impl<'a> Parser<'a> {
                     if self.lex.token == "=>" {
                         shape = params;
                     }
-                } else if identifier(self.lex.token) && self.lex.name()? == "require" {
-                    shape = Require;
+                } else if identifier(self.lex.token) {
+                    if self.lex.name()? == "require" {
+                        shape = Require;
+                    }
+                    if let Some(plan) = &mut self.lex.plan {
+                        plan.role(Role::Reference);
+                    }
                 }
             }
             "!" | "~" | "+" | "-" | "++" | "--" | "new" | "typeof" | "void" | "delete"
@@ -507,6 +590,9 @@ impl<'a> Parser<'a> {
             }
             "require" => {
                 self.lex.advance()?;
+                if let Some(plan) = &mut self.lex.plan {
+                    plan.role(Role::Reference);
+                }
                 shape = Require;
             }
             s if quoted(s) => {
@@ -518,13 +604,18 @@ impl<'a> Parser<'a> {
                 || s.starts_with('.') && s.len() > 1 =>
             {
                 self.lex.advance()?;
+                if identifier(s)
+                    && let Some(plan) = &mut self.lex.plan
+                {
+                    plan.role(Role::Reference);
+                }
             }
             _ => return Err(self.lex.error("expression")),
         }
-        self.tail(shape, min)
+        self.tail(shape, min, mark)
     }
 
-    fn tail(&mut self, mut shape: Shape<'a>, min: u8) -> Result<Shape<'a>> {
+    fn tail(&mut self, mut shape: Shape<'a>, min: u8, mark: usize) -> Result<Shape<'a>> {
         loop {
             match self.lex.token {
                 "(" if shape == Require => self.dependency("require")?,
@@ -553,8 +644,14 @@ impl<'a> Parser<'a> {
                     self.lex.advance()?;
                 }
                 "=>" if min <= 1 => {
+                    if let Some(plan) = &mut self.lex.plan {
+                        plan.keep_inferred_name(mark);
+                    }
                     self.lex.advance()?;
                     self.scope(true, shape.binds(), |p| {
+                        if let Some(plan) = &mut p.lex.plan {
+                            plan.parameters(mark);
+                        }
                         if p.lex.token == "{" {
                             p.block()
                         } else {
@@ -593,11 +690,17 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     self.lex.advance()?;
+                    let init = self.lex.mark();
                     self.expression(if prec == 1 || prec == 13 {
                         prec
                     } else {
                         prec + 1
                     })?;
+                    if op == "="
+                        && let Some(plan) = &mut self.lex.plan
+                    {
+                        plan.initializer(init);
+                    }
                     if op == "=" && shape.binds() {
                         return Ok(PatternWithRequire);
                     }
@@ -617,7 +720,7 @@ impl<'a> Parser<'a> {
                 match raw.as_bytes().get(i) {
                     Some(b'\\') => i += 2,
                     Some(b'`') => {
-                        self.lex.rest = &raw[i + 1..];
+                        self.lex.extend(&raw[i + 1..]);
                         self.lex.advance()?;
                         return Ok(if interpolated {
                             Other
@@ -627,7 +730,7 @@ impl<'a> Parser<'a> {
                     }
                     Some(b'$') if raw.as_bytes().get(i + 1) == Some(&b'{') => {
                         interpolated = true;
-                        self.lex.rest = &raw[i + 2..];
+                        self.lex.extend(&raw[i + 2..]);
                         self.lex.advance()?;
                         self.expression(0)?;
                         if self.lex.token != "}" {
@@ -640,94 +743,5 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-    }
-
-    // Enter with '<' or '{' consumed. Leave rest just after the closing delimiter, without
-    // tokenizing the next byte: the caller knows whether that byte is JS or JSX text.
-    fn container(&mut self) -> Result<()> {
-        self.lex.advance()?;
-        if self.lex.token != "}" {
-            self.lex.eat("...")?;
-            self.expression(0)?;
-            if self.lex.token != "}" {
-                return Err(self.lex.error("}"));
-            }
-        }
-        Ok(())
-    }
-
-    fn element(&mut self) -> Result<()> {
-        let name = self.jsx_name();
-        loop {
-            self.lex.rest = self.lex.rest.trim_start();
-            if let Some(rest) = self.lex.rest.strip_prefix("/>") {
-                self.lex.rest = rest;
-                return Ok(());
-            }
-            if let Some(rest) = self.lex.rest.strip_prefix('>') {
-                self.lex.rest = rest;
-                break;
-            }
-            if let Some(rest) = self.lex.rest.strip_prefix('{') {
-                self.lex.rest = rest;
-                self.container()?;
-                continue;
-            }
-            if self.jsx_name().is_empty() {
-                return Err("expected JSX attribute".into());
-            }
-            if let Some(value) = self.lex.rest.trim_start().strip_prefix('=') {
-                let value = value.trim_start();
-                if let Some(rest) = value.strip_prefix('{') {
-                    self.lex.rest = rest;
-                    self.container()?;
-                } else if value.starts_with(['\'', '"']) {
-                    let (_, rest) = value[1..]
-                        .split_once(value.as_bytes()[0] as char)
-                        .ok_or("unclosed attribute")?;
-                    self.lex.rest = rest;
-                } else {
-                    return Err("invalid JSX value".into());
-                }
-            }
-        }
-
-        loop {
-            let pos = self
-                .lex
-                .rest
-                .find(['<', '{'])
-                .ok_or("unclosed JSX element")?;
-            let text = &self.lex.rest[pos..];
-            self.lex.rest = &text[1..];
-            if let Some(rest) = text.strip_prefix("</") {
-                self.lex.rest = rest;
-                if self.jsx_name() != name {
-                    return Err(format!("mismatched closing tag for {name}"));
-                }
-                self.lex.rest = self
-                    .lex
-                    .rest
-                    .trim_start()
-                    .strip_prefix('>')
-                    .ok_or("expected >")?;
-                return Ok(());
-            }
-            if text.starts_with('<') {
-                self.element()?;
-            } else {
-                self.container()?;
-            }
-        }
-    }
-
-    fn jsx_name(&mut self) -> &'a str {
-        let s = self.lex.rest;
-        let len = s
-            .bytes()
-            .take_while(|c| c.is_ascii_alphanumeric() || b"_$.:-".contains(c))
-            .count();
-        self.lex.rest = &s[len..];
-        &s[..len]
     }
 }

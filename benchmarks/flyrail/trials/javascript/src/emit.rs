@@ -1,0 +1,353 @@
+// Trial only. Tokens borrow the input. The parser annotates identifier roles, so the printer
+// never has to infer a declaration from the spelling of a word or parse JavaScript again.
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Role {
+    Plain,
+    Reference,
+    Binding,
+    Fixed,
+}
+
+#[derive(Clone, Copy)]
+pub enum Helper {
+    Jsx,
+    Jsxs,
+    Fragment,
+}
+
+pub enum Text<'a> {
+    Source(&'a str),
+    Generated(&'a str),
+    Quoted(Cow<'a, str>),
+    Runtime(Helper),
+    Layout(&'a str),
+}
+
+struct Token<'a> {
+    text: Text<'a>,
+    gap: &'a str,
+    offset: usize,
+    scope: usize,
+    role: Role,
+    shorthand: bool,
+    initializer: bool,
+    replacement: Option<char>,
+}
+
+struct Scope {
+    parent: usize,
+    function: bool,
+}
+
+pub struct Plan<'a> {
+    source: &'a str,
+    tokens: Vec<Token<'a>>,
+    scopes: Vec<Scope>,
+    current: usize,
+    helpers: [Cow<'static, str>; 3],
+    aliases: [Option<char>; 3],
+    used: [bool; 3],
+    direct_eval: bool,
+    pub bindings: usize,
+    pub references: usize,
+}
+
+impl<'a> Plan<'a> {
+    pub fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            tokens: Vec::with_capacity(source.len() / 4),
+            scopes: vec![Scope {
+                parent: 0,
+                function: true,
+            }],
+            current: 0,
+            helpers: ["$jsx", "$jsxs", "$fragment"].map(Cow::Borrowed),
+            aliases: [None; 3],
+            used: [false; 3],
+            direct_eval: false,
+            bindings: 0,
+            references: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub fn enter(&mut self, function: bool) {
+        let parent = self.current;
+        self.current = self.scopes.len();
+        self.scopes.push(Scope { parent, function });
+    }
+
+    pub fn leave(&mut self) {
+        self.current = self.scopes[self.current].parent;
+    }
+
+    pub fn push(&mut self, text: Text<'a>, gap: &'a str, offset: usize) {
+        self.tokens.push(Token {
+            text,
+            gap,
+            offset,
+            scope: self.current,
+            role: Role::Plain,
+            shorthand: false,
+            initializer: false,
+            replacement: None,
+        });
+    }
+
+    pub fn generated(&mut self, text: &'a str, offset: usize) {
+        self.push(Text::Generated(text), "", offset);
+    }
+
+    pub fn replace(&mut self, at: usize, text: Text<'a>) {
+        self.tokens[at].text = text;
+    }
+
+    // An anonymous function assigned to a declarator acquires the declarator's name.
+    pub fn keep_inferred_name(&mut self, start: usize) {
+        if start >= 2
+            && matches!(self.tokens[start - 1].text, Text::Source("="))
+            && self.tokens[start - 2].role == Role::Binding
+        {
+            self.tokens[start - 2].role = Role::Fixed;
+        }
+    }
+
+    pub fn move_key(&mut self, key: std::ops::Range<usize>) {
+        self.tokens[key.start..].rotate_left(key.len());
+    }
+
+    pub fn role(&mut self, role: Role) {
+        self.tokens.last_mut().unwrap().role = role;
+    }
+
+    pub fn shorthand(&mut self) {
+        let last = self.tokens.last_mut().unwrap();
+        last.role = Role::Reference;
+        last.shorthand = true;
+    }
+
+    // Default initializers and computed property keys are reads, never binding sites.
+    pub fn initializer(&mut self, start: usize) {
+        for token in &mut self.tokens[start..] {
+            token.initializer = true;
+        }
+    }
+
+    pub fn pattern(&mut self, start: usize, var: bool) {
+        let mut target = self.current;
+        while var && !self.scopes[target].function {
+            target = self.scopes[target].parent;
+        }
+        for token in &mut self.tokens[start..] {
+            if token.scope == self.current && token.role == Role::Reference && !token.initializer {
+                token.scope = target;
+                token.role = Role::Binding;
+            }
+        }
+    }
+
+    // Cover grammar: only the arrow tells us the preceding expressions were parameters.
+    // Adopt any nested scopes in their defaults too, without re-reading those expressions.
+    pub fn parameters(&mut self, start: usize) {
+        let parent = self.scopes[self.current].parent;
+        for token in &mut self.tokens[start..] {
+            if token.scope == parent {
+                token.scope = self.current;
+            } else if self.scopes[token.scope].parent == parent && token.scope != self.current {
+                self.scopes[token.scope].parent = self.current;
+            }
+        }
+        self.pattern(start, false);
+    }
+
+    // Top-level names, named functions, and all names in an eval-using file stay intact.
+    // Use a distinct short name per binding across the module, never capturing a free read.
+    pub fn resolve(&mut self) {
+        let mut names = HashMap::new();
+        let mut taken = [false; 128];
+        for t in &self.tokens {
+            if let Text::Runtime(h) = t.text {
+                self.used[h as usize] = true;
+            }
+            let Text::Source(name) = t.text else { continue };
+            if name.len() == 1 {
+                taken[name.as_bytes()[0] as usize] = true;
+            }
+            if name == "eval" && t.role == Role::Reference {
+                self.direct_eval = true;
+            }
+        }
+        let mut available = (b'a'..=b'z')
+            .chain(b'A'..=b'Z')
+            .filter(|&b| !taken[b as usize]);
+        for (i, name) in self.helpers.iter_mut().enumerate() {
+            if !self.used[i] {
+                continue;
+            }
+            while self.source.contains(name.as_ref()) {
+                name.to_mut().push('$');
+            }
+            if !self.direct_eval {
+                self.aliases[i] = available.next().map(char::from);
+            }
+        }
+        for t in &self.tokens {
+            if !matches!(t.role, Role::Binding | Role::Fixed) {
+                continue;
+            }
+            let Text::Source(name) = t.text else { continue };
+            names.entry((t.scope, name)).or_insert_with(|| {
+                if self.direct_eval || t.scope <= 1 || t.role == Role::Fixed || name.len() <= 1 {
+                    None
+                } else {
+                    available.next().map(char::from)
+                }
+            });
+        }
+        self.bindings = names.len();
+        for t in &mut self.tokens {
+            if t.role == Role::Plain {
+                continue;
+            }
+            let Text::Source(name) = t.text else { continue };
+            let mut scope = t.scope;
+            while scope > 0 {
+                if let Some(replacement) = names.get(&(scope, name)) {
+                    t.replacement = *replacement;
+                    if t.role == Role::Reference {
+                        self.references += 1;
+                    }
+                    break;
+                }
+                scope = self.scopes[scope].parent;
+            }
+        }
+    }
+
+    fn helper(&self, out: &mut String, index: usize, compact: bool) {
+        if compact && let Some(alias) = self.aliases[index] {
+            out.push(alias);
+        } else {
+            out.push_str(&self.helpers[index]);
+        }
+    }
+
+    // Locations are generated byte -> original byte pairs for this experiment, not a v3 map.
+    pub fn print(&self, compact: bool, mut locations: Option<&mut Vec<[usize; 2]>>) -> String {
+        let mut out = String::with_capacity(self.source.len() + 128);
+        if self.used.contains(&true) {
+            out.push_str("import {");
+            for (i, name) in ["jsx", "jsxs", "Fragment"].iter().enumerate() {
+                if !self.used[i] {
+                    continue;
+                }
+                if !out.ends_with('{') {
+                    out.push_str(if compact { "," } else { ", " });
+                }
+                out.push_str(name);
+                out.push_str(" as ");
+                self.helper(&mut out, i, compact);
+            }
+            out.push_str(if compact {
+                "}from\"react/jsx-runtime\";"
+            } else {
+                "} from \"react/jsx-runtime\";\n"
+            });
+        }
+        for t in &self.tokens {
+            if let Text::Layout(indent) = t.text {
+                if !compact {
+                    if out.ends_with(' ') {
+                        out.pop();
+                    }
+                    out.push('\n');
+                    out.push_str(indent);
+                }
+                continue;
+            }
+            let short = compact.then_some(t.replacement).flatten();
+            // `return<X/>` had a delimiter that `return$jsx(...)` would lose.
+            if matches!(t.text, Text::Runtime(_))
+                && t.gap.is_empty()
+                && out.as_bytes().last().is_some_and(|&c| separate(c, b'$'))
+            {
+                out.push(' ');
+            }
+            if !compact {
+                out.push_str(t.gap);
+            } else if t.gap.contains(['\r', '\n']) {
+                // Keep line terminators, including those inside comments, for ASI and return.
+                out.push('\n');
+            } else if !t.gap.is_empty() && !out.is_empty() {
+                let next = match &t.text {
+                    Text::Runtime(_) => b'$',
+                    Text::Source(s) | Text::Generated(s) => {
+                        s.as_bytes().first().copied().unwrap_or(b' ')
+                    }
+                    Text::Quoted(_) => b'"',
+                    Text::Layout(_) => unreachable!(),
+                };
+                if separate(*out.as_bytes().last().unwrap(), next) {
+                    out.push(' ');
+                }
+            }
+            if let Some(map) = &mut locations {
+                map.push([out.len(), t.offset]);
+            }
+            match &t.text {
+                Text::Source(s) => {
+                    if let Some(c) = short {
+                        if t.shorthand {
+                            out.push_str(s);
+                            out.push(':');
+                        }
+                        out.push(c);
+                    } else {
+                        out.push_str(s);
+                    }
+                }
+                Text::Generated(s) => {
+                    if compact {
+                        out.push_str(match *s {
+                            ", {" => ",{",
+                            "children: [" => "children:[",
+                            _ => s.trim_end(),
+                        });
+                    } else {
+                        out.push_str(s);
+                    }
+                }
+                Text::Quoted(s) => {
+                    if s.contains(['"', '\\', '\n', '\r', '\t']) || s.chars().any(char::is_control)
+                    {
+                        out.push_str(&serde_json::to_string(s).unwrap());
+                    } else {
+                        out.push('"');
+                        out.push_str(s);
+                        out.push('"');
+                    }
+                }
+                Text::Runtime(h) => self.helper(&mut out, *h as usize, compact),
+                Text::Layout(_) => unreachable!(),
+            }
+        }
+        out
+    }
+}
+
+fn separate(a: u8, b: u8) -> bool {
+    let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$');
+    (word(a) && word(b))
+        || (a.is_ascii_digit() && b == b'.')
+        || matches!(
+            (a, b),
+            (b'+', b'+') | (b'-', b'-') | (b'/', b'/' | b'*') | (b'?', b'?') | (b'<', b'!')
+        )
+}

@@ -1,7 +1,9 @@
 // Throwaway native timing harness. Neither parser is loaded by the Rails engine.
+mod emit;
 mod flyrail;
 mod lexer;
 mod oxc;
+mod oxc_emit;
 
 use oxc_allocator::Allocator;
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,78 @@ fn read<'a>(
     }
 }
 
+fn emit(
+    inputs: &[Input],
+    arena: &mut Allocator,
+    oxc: bool,
+    mode: &str,
+    iterations: usize,
+) -> Result<(), String> {
+    if !matches!(mode, "readable" | "compact" | "both" | "plan")
+        || (oxc && matches!(mode, "both" | "plan"))
+    {
+        return Err(format!("unsupported output mode {mode}"));
+    }
+    let mut pass = |inspect: bool| -> Result<usize, String> {
+        let mut count = 0;
+        let mut outputs = Vec::new();
+        for input in inputs {
+            let compact = mode == "compact";
+            if oxc {
+                arena.reset();
+                let code = oxc_emit::transform(arena, &input.source, &input.path, compact)?;
+                count += black_box(&code).len();
+                if inspect {
+                    outputs.push(serde_json::Value::String(code));
+                }
+                continue;
+            }
+            let plan = flyrail::transform(&input.source, input.path.ends_with(".jsx"))
+                .map_err(|error| format!("{}: {error}", input.path))?;
+            if mode == "plan" {
+                count += black_box(&plan).bindings + plan.references;
+            } else if mode == "both" {
+                let mut readable_map = Vec::new();
+                let mut compact_map = Vec::new();
+                let readable = plan.print(false, inspect.then_some(&mut readable_map));
+                let compact = plan.print(true, inspect.then_some(&mut compact_map));
+                count += black_box(&readable).len() + black_box(&compact).len();
+                if inspect {
+                    outputs.push(serde_json::json!({
+                        "readable": readable, "compact": compact,
+                        "readableMap": readable_map, "compactMap": compact_map,
+                        "bindings": plan.bindings, "references": plan.references,
+                    }));
+                }
+            } else {
+                let code = plan.print(compact, None);
+                count += black_box(&code).len();
+                if inspect {
+                    outputs.push(serde_json::Value::String(code));
+                }
+            }
+        }
+        if inspect {
+            serde_json::to_writer(io::stdout().lock(), &outputs).map_err(|e| e.to_string())?;
+        }
+        Ok(count)
+    };
+    if iterations == 0 {
+        return pass(true).map(|_| ());
+    }
+    for _ in 0..3 {
+        pass(false)?;
+    }
+    let start = Instant::now();
+    let mut count = 0;
+    for _ in 0..iterations {
+        count += pass(false)?;
+    }
+    let ns = start.elapsed().as_nanos();
+    println!("{{\"ns\":{ns},\"count\":{count}}}");
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let use_oxc = match args.next().as_deref() {
@@ -43,6 +117,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let iterations: usize = args.next().ok_or("expected iterations")?.parse()?;
     let inputs: Vec<Input> = serde_json::from_reader(io::stdin().lock())?;
     let mut arena = Allocator::default();
+    if let Some(mode) = args.next() {
+        return emit(&inputs, &mut arena, use_oxc, &mode, iterations).map_err(Into::into);
+    }
     if iterations == 0 {
         let results: Vec<_> = inputs
             .iter()
