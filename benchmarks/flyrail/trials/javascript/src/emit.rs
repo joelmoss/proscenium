@@ -30,16 +30,20 @@ pub enum Text<'a> {
     Layout(&'a str),
 }
 
+// The trivia immediately precedes the original offset, even after moving a JSX key.
+// Keep the text itself directly accessible for the resolver's repeated reads.
 struct Token<'a> {
     text: Text<'a>,
-    gap: &'a str,
-    offset: usize,
-    scope: usize,
+    gap_len: u32,
+    offset: u32,
+    scope: u32,
     role: Role,
-    shorthand: bool,
-    initializer: bool,
-    replacement: Option<char>,
+    flags: u8,
+    replacement: u8, // Single ASCII letter, or zero to keep the spelling.
 }
+
+const SHORTHAND: u8 = 1;
+const INITIALIZER: u8 = 2;
 
 struct Scope {
     parent: usize,
@@ -62,8 +66,12 @@ pub struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    pub fn new(source: &'a str) -> Self {
-        Self {
+    pub fn new(source: &'a str) -> Result<Self, String> {
+        // Every token offset and gap length is bounded by the input's byte length.
+        if source.len() > u32::MAX as usize {
+            return Err("module exceeds the 32-bit source map range".into());
+        }
+        Ok(Self {
             source,
             tokens: Vec::with_capacity(source.len() / 4),
             scopes: vec![Scope {
@@ -79,14 +87,17 @@ impl<'a> Plan<'a> {
             preserved: HashSet::new(),
             bindings: 0,
             references: 0,
-        }
+        })
     }
 
     pub fn len(&self) -> usize {
         self.tokens.len()
     }
 
-    pub fn enter(&mut self, function: bool) {
+    pub fn enter(&mut self, function: bool) -> Result<(), String> {
+        if self.scopes.len() > u32::MAX as usize {
+            return Err("module exceeds the 32-bit scope range".into());
+        }
         let parent = self.current;
         self.current = self.scopes.len();
         self.scopes.push(Scope {
@@ -94,6 +105,7 @@ impl<'a> Plan<'a> {
             function,
             body: false,
         });
+        Ok(())
     }
 
     pub fn function_body(&mut self) {
@@ -104,16 +116,15 @@ impl<'a> Plan<'a> {
         self.current = self.scopes[self.current].parent;
     }
 
-    pub fn push(&mut self, text: Text<'a>, gap: &'a str, offset: usize) {
+    pub fn push(&mut self, text: Text<'a>, gap: &str, offset: usize) {
         self.tokens.push(Token {
             text,
-            gap,
-            offset,
-            scope: self.current,
+            gap_len: gap.len() as u32,
+            offset: offset as u32,
+            scope: self.current as u32,
             role: Role::Plain,
-            shorthand: false,
-            initializer: false,
-            replacement: None,
+            flags: 0,
+            replacement: 0,
         });
     }
 
@@ -167,19 +178,22 @@ impl<'a> Plan<'a> {
     pub fn shorthand(&mut self) {
         let last = self.tokens.last_mut().unwrap();
         last.role = Role::Reference;
-        last.shorthand = true;
+        last.flags |= SHORTHAND;
     }
 
     // Default initializers and computed property keys are reads, never binding sites.
     pub fn initializer(&mut self, start: usize) {
         for token in &mut self.tokens[start..] {
-            token.initializer = true;
+            token.flags |= INITIALIZER;
         }
     }
 
     pub fn pattern(&mut self, start: usize, role: Role) {
         for token in &mut self.tokens[start..] {
-            if token.scope == self.current && token.role == Role::Reference && !token.initializer {
+            if token.scope as usize == self.current
+                && token.role == Role::Reference
+                && token.flags & INITIALIZER == 0
+            {
                 token.role = role;
             }
         }
@@ -190,10 +204,11 @@ impl<'a> Plan<'a> {
     pub fn parameters(&mut self, start: usize) {
         let parent = self.scopes[self.current].parent;
         for token in &mut self.tokens[start..] {
-            if token.scope == parent {
-                token.scope = self.current;
-            } else if self.scopes[token.scope].parent == parent && token.scope != self.current {
-                self.scopes[token.scope].parent = self.current;
+            let scope = token.scope as usize;
+            if scope == parent {
+                token.scope = self.current as u32;
+            } else if self.scopes[scope].parent == parent && scope != self.current {
+                self.scopes[scope].parent = self.current;
             }
         }
         self.pattern(start, Role::Binding);
@@ -235,7 +250,7 @@ impl<'a> Plan<'a> {
                 continue;
             }
             let Text::Source(name) = t.text else { continue };
-            let mut target = t.scope;
+            let mut target = t.scope as usize;
             while t.role == Role::Var && !self.scopes[target].function {
                 target = self.scopes[target].parent;
             }
@@ -270,9 +285,9 @@ impl<'a> Plan<'a> {
                 || name.len() <= 1
                 || self.preserved.contains(name)
             {
-                None
+                0
             } else {
-                available.next().map(char::from)
+                available.next().unwrap_or(0)
             };
             slot.or_insert((t.role, short));
         }
@@ -282,7 +297,7 @@ impl<'a> Plan<'a> {
                 continue;
             }
             let Text::Source(name) = t.text else { continue };
-            let mut scope = t.scope;
+            let mut scope = t.scope as usize;
             while scope > 0 {
                 if let Some((role, replacement)) = names.get(&(scope, name)) {
                     // A var crosses blocks but cannot cross a lexical declaration of the
@@ -343,20 +358,25 @@ impl<'a> Plan<'a> {
                 }
                 continue;
             }
-            let short = compact.then_some(t.replacement).flatten();
+            let offset = t.offset as usize;
+            let gap = if t.gap_len == 0 {
+                ""
+            } else {
+                &self.source[offset - t.gap_len as usize..offset]
+            };
             // `return<X/>` had a delimiter that `return$jsx(...)` would lose.
             if matches!(t.text, Text::Runtime(_))
-                && t.gap.is_empty()
+                && gap.is_empty()
                 && out.as_bytes().last().is_some_and(|&c| separate(c, b'$'))
             {
                 out.push(' ');
             }
             if !compact {
-                out.push_str(t.gap);
-            } else if !t.gap.is_empty() && t.gap.contains(LINE_ENDS) {
+                out.push_str(gap);
+            } else if !gap.is_empty() && gap.contains(LINE_ENDS) {
                 // Keep line terminators, including those inside comments, for ASI and return.
                 out.push('\n');
-            } else if !t.gap.is_empty() && !out.is_empty() {
+            } else if !gap.is_empty() && !out.is_empty() {
                 let next = match &t.text {
                     Text::Runtime(_) => b'$',
                     Text::Source(s) | Text::Generated(s) => {
@@ -370,16 +390,16 @@ impl<'a> Plan<'a> {
                 }
             }
             if let Some(map) = &mut locations {
-                map.push([out.len(), t.offset]);
+                map.push([out.len(), offset]);
             }
             match &t.text {
                 Text::Source(s) => {
-                    if let Some(c) = short {
-                        if t.shorthand {
+                    if compact && t.replacement != 0 {
+                        if t.flags & SHORTHAND != 0 {
                             out.push_str(s);
                             out.push(':');
                         }
-                        out.push(c);
+                        out.push(char::from(t.replacement));
                     } else {
                         out.push_str(s);
                     }

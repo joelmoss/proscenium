@@ -34,7 +34,7 @@ fn program(source: &str, jsx: bool, emit: bool) -> Result<Parser<'_>> {
         module: Module::default(),
     };
     if emit {
-        parser.lex.plan = Some(Box::new(Plan::new(source)));
+        parser.lex.plan = Some(Box::new(Plan::new(source)?));
     }
     parser.scope(true, false, |p| {
         while !p.lex.token.is_empty() {
@@ -128,7 +128,7 @@ impl<'a> Parser<'a> {
         body: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         if let Some(plan) = &mut self.lex.plan {
-            plan.enter(function);
+            plan.enter(function)?;
         }
         let start = self.edges.len();
         let outer = std::mem::replace(&mut self.shadowed, binds);

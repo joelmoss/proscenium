@@ -1088,3 +1088,64 @@ program, `if (1) async function f() {}`. Private application code was never exec
 the parser resolves names. Measure requested bytes and elapsed time separately.
 Keep the wide scope cases and the Rails samples. A smaller buffer alone does not
 prove a faster transform.
+
+## Smaller tokens in Flyrail
+
+Keep the 40 byte token in the JavaScript trial. It reduced the bytes requested
+during compact transformation by about a third on the Rails samples without adding
+allocation calls. The 24 byte token saved more bytes but made several transforms
+slower.
+
+The [print plan](../../benchmarks/flyrail/trials/javascript/src/emit.rs) still keeps
+a direct reference to the token text. It now stores the original byte offset, the
+length of the preceding whitespace and comments, and the scope index as 32 bit
+values. The printer reads that gap from the source, even when it moves a JSX key.
+Two flags share a byte. Another byte holds the replacement letter, or zero if the
+name stays unchanged. The trial rejects modules over 4,294,967,295 bytes or scope
+indices outside that range rather than truncating them. Discovery builds no plan.
+
+The 24 byte alternative also replaced source text references with lengths. It used
+a separate array for generated JSX, quoted text and indentation. On the Rails JSX
+sample that array added 326 allocation calls for a saving of just 64,832 bytes
+compared with the 40 byte version.
+
+### Allocation and time
+
+Each row covers the same files as the previous profile. The byte columns count all
+heap requests during compact transformation, including the full size requested on
+each reallocation. They do not measure peak memory. Time columns show the median
+change relative to the 64 byte control in the same round. Negative means faster.
+
+| Input | Original bytes | 40 byte layout | 24 byte layout | Time change at 40 | Time change at 24 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixture JS | 178,542 | 123,606 | 87,246 | −1.2% | +6.3% |
+| Fixture JSX | 255,202 | 169,978 | 167,930 | −9.1% | +1.4% |
+| Rails JS | 15,500,473 | 10,215,145 | 6,693,129 | −3.0% | +1.3% |
+| Rails JSX | 2,008,594 | 1,375,522 | 1,310,690 | −2.3% | +2.5% |
+
+The 40 byte layout beat the control in 19 of 21 compact Rails JS rounds and 15 of
+21 Rails JSX rounds. The middle half of the JSX changes ranged from 5.9% faster to
+0.2% slower. Readable output took 3.4% less time on Rails JS and 2.3% less on JSX.
+The function with 512 locals took 4.8% less time in compact mode. Discovery requested
+the same number of bytes in every layout. The timings do not establish that CPU
+cache behaviour caused the differences.
+
+The isolated Rust builds used the preceding profile's machine, compiler and release
+settings. Timed builds ran without allocation counters. Each round randomised build
+order. The fixtures used 32 rounds of 64 passes, the Rails samples 21 rounds of three
+passes and the wide scopes 17 rounds of 64 passes. No Rails request was timed.
+
+### Behaviour checks
+
+Both alternatives matched the control on all 10,376 inputs. The comparison included
+dependency lists, diagnostics, binding and reference counts, both output strings
+and their byte location maps. Five extra cases covered Unicode, moved JSX keys,
+long comments, long strings and 65,540 sibling blocks. The application files were
+not executed. The regular differential run had the same 27 valid inputs rejected
+and 242 invalid inputs accepted. All 4,024 executed programs matched the references.
+The fixture runs passed 40 dependency probes, 90 scope probes and 12 Chromium checks.
+
+**Next experiment:** measure the cost of allocating a fresh token buffer for each
+file against reusing storage within one batch. Include a single file and a large
+file followed by small files. A large allocation retained for the rest of a batch
+can raise peak memory even if the allocator receives fewer requests.
