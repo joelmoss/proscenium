@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.100.1"
 publish = false
 
+[features]
+profile = []
+
 [dependencies]
 memchr = "2"
 oxc_allocator = "=0.165.1"

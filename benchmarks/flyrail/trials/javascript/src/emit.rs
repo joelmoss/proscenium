@@ -466,6 +466,7 @@ impl<'a> Plan<'a> {
     // Public names, named functions, and all names in an eval-using file stay intact.
     // Resolve to binding IDs first so pruning and renaming share the same lookup.
     pub fn resolve(&mut self, identifiers: &mut Names<'a>) -> Result<(), String> {
+        phase!(bindings);
         if identifiers.escaped() {
             let preserved = std::mem::take(&mut self.preserved);
             self.preserved = preserved.into_iter().map(|n| identifiers.get(n)).collect();
@@ -650,10 +651,13 @@ impl<'a> Plan<'a> {
                 t.scope = 0; // Free read: reserve even a single letter across the bundle.
             }
         }
+        phase!(bindings, RESOLVE);
         if !self.locals.is_empty() {
             self.prune_locals(&mut names);
         }
+        phase!(bindings, LOCAL_PRUNE);
         self.replacements = names.allocate(&mut self.scopes, helpers);
+        phase!(bindings, LOCAL_NAMES);
         Ok(())
     }
 

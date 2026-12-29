@@ -2889,3 +2889,95 @@ The linker matched 73 native graphs, rejected 16 and checked four source
 positions. All five workloads passed, as did 48 dependency probes, 96 scope
 probes and 12 Chromium checks. Differential counts stayed the same across
 10,387 inputs, including 4,037 executions.
+
+## Where a file build spends its time
+
+Flyrail did not finish in half of esbuild's time in any of the 28 large
+build pairs. The largest serial cost was writing the source map in memory.
+Encoding the mappings and serializing the map as JSON took 44% to 46% of
+native wall time, before writing either file to disk.
+
+### Ordinary binaries
+
+The [runner](../../benchmarks/flyrail/trials/javascript/shake.mjs)
+alternated the order of the two release binaries over 14 pairs per workload
+on an Apple M5 Pro. The medians include process startup, reading the graph
+and writing minified JavaScript and an external map with embedded sources.
+Speedup divides the esbuild 0.28.2 median by Flyrail's median. The last
+column compares the two times within each pair.
+
+| Entry | Flyrail ms | esbuild ms | Speedup | Pairs at least 2× |
+| --- | ---: | ---: | ---: | ---: |
+| React inbox | 4.107 | 8.447 | 2.06× | 13/14 |
+| React shop | 4.138 | 8.505 | 2.06× | 10/14 |
+| React pricing | 2.936 | 6.960 | 2.37× | 14/14 |
+| Three.js, full | 133.556 | 174.192 | 1.30× | 0/14 |
+| Three.js, four names | 132.839 | 192.906 | 1.45× | 0/14 |
+
+At the measured esbuild medians, Flyrail would need to save 46.46 ms
+on the full build and 36.39 ms on the selective build to reach 2×.
+The much higher times from the previous syntax trial did not recur.
+This run does not explain that variation.
+
+### Native wall time
+
+A [separate release binary](../../benchmarks/flyrail/trials/javascript/src/profile.rs)
+recorded the phases of the same file builds. These are mean milliseconds
+per build across 14 runs, excluding process startup and the profile report.
+The rows partition wall time. The parallel row counts each batch once,
+from submitting the files until all workers finish.
+
+| Phase | Three.js, full | Three.js, four names |
+| --- | ---: | ---: |
+| Parallel file loading and compilation | 40.062 | 39.476 |
+| Discover the next batch of files | 2.463 | 2.475 |
+| Build and order the module graph | 2.055 | 2.019 |
+| Trace reachable bindings | 6.308 | 4.241 |
+| Prune modules and prepare scopes | 1.568 | 1.484 |
+| Allocate module names and connect imports | 2.619 | 2.505 |
+| Print wrappers and patch JavaScript | 5.123 | 4.668 |
+| Encode source map positions | 38.951 | 38.538 |
+| Serialize the map as JSON | 18.040 | 17.988 |
+| Write JavaScript and map files | 6.933 | 4.919 |
+| Other setup and cleanup | 4.841 | 4.780 |
+
+### Inside the parallel batches
+
+These are mean milliseconds summed over workers. They include time waiting
+for file access and scheduling. They are neither CPU time nor additional
+wall time. Module printing includes recording byte positions. The serial
+map encoder later translates them to line and UTF-16 column deltas.
+
+| Worker phase | Three.js, full | Three.js, four names |
+| --- | ---: | ---: |
+| Canonicalize paths and read files | 496.634 | 491.201 |
+| Parse and build the token plan | 76.873 | 74.654 |
+| Resolve scopes | 32.166 | 31.504 |
+| Prune local declarations | 2.997 | 2.977 |
+| Allocate local names | 3.099 | 3.055 |
+| Print modules | 53.387 | 52.106 |
+
+Both graphs loaded 3,691 files in batches of 1, 10, 1,590, 2,000, 80
+and 10. Dividing summed worker time by parallel wall time gives about
+16.6 overlapping workers out of 18. The two widest batches account for
+over 93% of parallel wall time. Waiting for narrow batches was not the
+main cost on this graph.
+
+The next experiment should move per-module position encoding off the
+serial path. The [map writer](../../benchmarks/flyrail/trials/javascript/src/sourcemap.rs)
+carries deltas between modules, so the join must account for each module's
+first segment and any generated lines between modules. Retain identical
+map bytes, including for Unicode and reordered JSX, and measure JSON
+serialization separately. Even halving both map phases would save only
+about 28 ms at these means.
+
+### Reproduction and checks
+
+Set `FLYRAIL_THREE` to the `src` directory from `three@0.108.0` and run
+`bundle exec ruby bench.rb flyrail --profile --samples 14 --json tmp/phases.json`.
+Without the variable the command profiles the three React workloads.
+The [profile driver](../../benchmarks/flyrail/trials/javascript/profile.mjs)
+records raw phase times and batch sizes. Only the instrumented binary
+includes the phase clocks. All 70 profiled builds matched the ordinary
+JavaScript and maps byte for byte. A separate three-module case with
+Unicode matched `2a07780fe8` with one and four workers.

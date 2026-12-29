@@ -1,10 +1,24 @@
 // Throwaway native timing harness. Neither parser is loaded by the Rails engine.
+// Compile out the clock and every counter in the ordinary benchmark binary.
+macro_rules! phase {
+    ($clock:ident) => {
+        #[cfg(feature = "profile")]
+        let mut $clock = crate::profile::Clock::new();
+    };
+    ($clock:ident, $counter:ident) => {
+        #[cfg(feature = "profile")]
+        $clock.record(&crate::profile::$counter);
+    };
+}
+
 mod emit;
 mod flyrail;
 mod lexer;
 mod linker;
 mod oxc;
 mod oxc_emit;
+#[cfg(feature = "profile")]
+mod profile;
 mod sourcemap;
 
 use oxc_allocator::Allocator;
@@ -166,7 +180,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if paths.next().is_some() {
             return Err("expected bundle ENTRY OUTPUT".into());
         }
-        return linker::files(&entry, &output);
+        phase!(build);
+        linker::files(&entry, &output)?;
+        phase!(build, TOTAL);
+        #[cfg(feature = "profile")]
+        profile::report();
+        return Ok(());
     }
     let mut args = env::args().skip(1);
     let use_oxc = match args.next().as_deref() {

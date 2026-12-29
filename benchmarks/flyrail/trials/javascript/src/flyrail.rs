@@ -40,13 +40,18 @@ impl<'a> Batch<'a> {
 }
 
 pub fn link(source: &str, jsx: bool) -> Result<crate::linker::Unit> {
+    phase!(module);
     let mut parser = program(source, jsx, Some(TokenBuffer::default()), true)?;
     if parser.edges.iter().any(|e| e.kind != "static") {
         return Err("only static ES module dependencies can be bundled".into());
     }
     let mut plan = parser.lex.plan.take().unwrap();
+    phase!(module, PARSE);
     plan.resolve(&mut parser.lex.names)?;
-    plan.linked()
+    phase!(print);
+    let unit = plan.linked();
+    phase!(print, MODULE_PRINT);
+    unit
 }
 
 fn program<'a>(

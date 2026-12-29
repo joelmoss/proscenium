@@ -241,9 +241,11 @@ pub fn files(entry: &str, output: &str) -> Result<(), Box<dyn std::error::Error>
     let mut inputs = Vec::new();
     let mut units = Vec::new();
     while !pending.is_empty() {
+        phase!(frontier);
         let loaded: Vec<Result<_, String>> = std::mem::take(&mut pending)
             .into_par_iter()
             .map(|path| {
+                phase!(read);
                 let file = root
                     .join(&path)
                     .canonicalize()
@@ -252,11 +254,14 @@ pub fn files(entry: &str, output: &str) -> Result<(), Box<dyn std::error::Error>
                     return Err(format!("outside entry directory: {path}"));
                 }
                 let source = std::fs::read_to_string(file).map_err(|e| format!("{path}: {e}"))?;
+                phase!(read, READ);
                 let unit = flyrail::link(&source, path.ends_with(".jsx"))
                     .map_err(|e| format!("{path}: {e}"))?;
                 Ok((Input { path, source }, unit))
             })
             .collect();
+        #[cfg(feature = "profile")]
+        crate::profile::frontier(&mut frontier, loaded.len());
         for item in loaded {
             let (input, unit) = item?;
             for request in &unit.records.requests {
@@ -268,14 +273,20 @@ pub fn files(entry: &str, output: &str) -> Result<(), Box<dyn std::error::Error>
             inputs.push(input);
             units.push(Ok(unit));
         }
+        phase!(frontier, DISCOVER);
     }
     let bundle = assemble(&inputs, units)?;
-    std::fs::write(format!("{output}.map"), serde_json::to_vec(&bundle.map)?)?;
+    phase!(output_clock);
+    let map = serde_json::to_vec(&bundle.map)?;
+    phase!(output_clock, MAP_JSON);
+    std::fs::write(format!("{output}.map"), map)?;
     std::fs::write(output, bundle.code)?;
+    phase!(output_clock, WRITE);
     Ok(())
 }
 
 fn assemble(inputs: &[Input], units: Vec<Result<Unit, String>>) -> Result<Bundle<'_>, String> {
+    phase!(graph_clock);
     let mut paths = HashMap::with_capacity(inputs.len());
     for (id, input) in inputs.iter().enumerate() {
         if paths.insert(input.path.as_str(), id).is_some() {
@@ -327,5 +338,6 @@ fn assemble(inputs: &[Input], units: Vec<Result<Unit, String>>) -> Result<Bundle
             stack.push((module.deps[runtime], false));
         }
     }
+    phase!(graph_clock, GRAPH);
     scope::emit(graph, order)
 }

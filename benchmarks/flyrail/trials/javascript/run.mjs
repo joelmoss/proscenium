@@ -1,7 +1,7 @@
 // Benchmark only. Native timers start after JSON decoding and exclude browser verification.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { arch, cpus, platform, release } from 'node:os'
 import { join, resolve } from 'node:path'
 import { brotliCompressSync, constants } from 'node:zlib'
@@ -12,11 +12,17 @@ const target = resolve(root, 'tmp/flyrail-js')
 const commands = { flyrail: ['flyrail-js', 'flyrail'], oxc: ['flyrail-js', 'oxc'], esbuild: ['esbuild'] }
 const engines = Object.keys(commands)
 
-export async function build() {
+export async function build(profiler) {
   await mkdir(join(target, 'release'), { recursive: true })
   const go = { cwd: root, env: { ...process.env, GOWORK: 'off' } }
   execFileSync('go', ['build', '-o', binary('esbuild'), './benchmarks/flyrail/trials/javascript/esbuild'], { ...go, stdio: 'inherit' })
-  execFileSync('cargo', ['build', '--locked', '--release', '--target-dir', target], { cwd: dir, stdio: 'inherit' })
+  const cargo = ['build', '--locked', '--release', '--target-dir', target]
+  if (profiler) {
+    execFileSync('cargo', [...cargo, '--features', 'profile'], { cwd: dir, stdio: 'inherit' })
+    await copyFile(binary('flyrail-js'), profiler)
+  }
+  // Always leave the regular binary in place, including for the timed profile comparisons.
+  execFileSync('cargo', cargo, { cwd: dir, stdio: 'inherit' })
   const lock = await readFile(join(dir, 'Cargo.lock'), 'utf8')
   return {
     cpu: cpus()[0].model, system: `${platform()} ${release()} ${arch()}`,

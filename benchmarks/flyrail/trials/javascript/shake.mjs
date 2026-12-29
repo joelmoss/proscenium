@@ -10,13 +10,18 @@ import { gzipSync } from 'node:zlib'
 import * as esbuild from 'esbuild'
 import { build, run } from './run.mjs'
 import { difference } from './bytes.mjs'
+import { profileBuild } from './profile.mjs'
 import { workloads as react, marker } from './react-shake.mjs'
 import { workloads as three } from './three-shake.mjs'
 
 const samples = Number(process.argv[2])
-const environment = { ...await build(), samples, node: process.version, cli: esbuild.version }
 const exe = process.platform === 'win32' ? '.exe' : ''
-const flyrail = resolve(import.meta.dirname, `../../../../tmp/flyrail-js/release/flyrail-js${exe}`)
+const release = resolve(import.meta.dirname, '../../../../tmp/flyrail-js/release')
+const flyrail = join(release, `flyrail-js${exe}`)
+const profile = process.argv[3] === '--profile'
+const profiler = profile && join(release, `flyrail-profile${exe}`)
+const json = process.argv[profile ? 4 : 3]
+const environment = { ...await build(profiler), samples, node: process.version, cli: esbuild.version }
 const native = createRequire(import.meta.resolve('esbuild')).resolve(
   `@esbuild/${process.platform}-${process.arch}/${exe ? 'esbuild.exe' : 'bin/esbuild'}`)
 const before = process.env.FLYRAIL_BEFORE
@@ -42,11 +47,13 @@ async function measure({ name, files, check }) {
         ...jsx ? ['--jsx=automatic', '--alias:react.js=./react.js', '--alias:react/jsx-runtime=./react/jsx-runtime', '--loader:=js'] : []] },
       { engine: 'flyrail', bin: flyrail, args: ['bundle', entry, 'flyrail.js'] },
     ]
-    if (before) tools.push({ engine: 'before', bin: resolve(before), args: ['bundle', entry, 'before.js'] })
-    const passes = ['none', 'declarations', 'conditional', 'braces', 'parentheses', 'booleans', 'returns']
-    if (jsx) passes.push('annotations', 'locals', 'fold')
-    for (const engine of passes) {
-      tools.push({ engine, bin: flyrail, args: ['bundle', entry, `${engine}.js`], only: engine })
+    if (!profile) {
+      if (before) tools.push({ engine: 'before', bin: resolve(before), args: ['bundle', entry, 'before.js'] })
+      const passes = ['none', 'declarations', 'conditional', 'braces', 'parentheses', 'booleans', 'returns']
+      if (jsx) passes.push('annotations', 'locals', 'fold')
+      for (const engine of passes) {
+        tools.push({ engine, bin: flyrail, args: ['bundle', entry, `${engine}.js`], only: engine })
+      }
     }
     for (const tool of tools) {
       tool.options = { cwd, stdio: 'inherit', env: { ...process.env, FLYRAIL_ONLY: tool.only ?? '' } }
@@ -63,7 +70,7 @@ async function measure({ name, files, check }) {
       if (jsx && tool.engine !== 'before') assert.ok(!code.includes(marker), `${name}: unused component`)
       const mapBytes = (await stat(`${path}.map`)).size
       const row = { engine: tool.engine, bytes: Buffer.byteLength(code), gzip: gzipSync(code, { level: 9 }).length, mapBytes, ms: [] }
-      if (jsx && !tool.only) {
+      if (!profile && jsx && !tool.only) {
         const output = { code, map: JSON.parse(await readFile(`${path}.map`, 'utf8')) }
         if (tool.engine === 'esbuild') {
           reference = output
@@ -99,7 +106,9 @@ async function measure({ name, files, check }) {
     }
     console.log(name)
     console.table(rows.map(({ ms, ...row }) => ({ ...row, medianMs: +median(ms).toFixed(3) })))
-    if (jsx) {
+    if (profile) {
+      analysis.profile = await profileBuild(profiler, entry, cwd, rows)
+    } else if (jsx) {
       console.log('esbuild --keep-names', analysis.keepNames)
       for (const engine of ['before', 'flyrail']) {
         if (!analysis[engine]) continue
@@ -125,4 +134,4 @@ try {
 } finally {
   await esbuild.stop()
 }
-if (process.argv[3]) await writeFile(process.argv[3], JSON.stringify({ environment, results }, null, 2) + '\n', { flag: 'wx' })
+if (json) await writeFile(json, JSON.stringify({ environment, results }, null, 2) + '\n', { flag: 'wx' })

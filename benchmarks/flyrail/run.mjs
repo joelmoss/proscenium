@@ -19,6 +19,7 @@ const { values } = parseArgs({ options: {
   parallel: { type: 'boolean' },
   link: { type: 'boolean' },
   shake: { type: 'boolean' },
+  profile: { type: 'boolean' },
   differential: { type: 'boolean' },
   minify: { type: 'boolean' },
   aggregate: { type: 'boolean' },
@@ -37,7 +38,7 @@ const { values } = parseArgs({ options: {
 } })
 const compareVersions = values.versioned || values.incremental || values.graph
 const scale = values.adaptive || values['page-local'] || compareVersions
-const experiments = [values.differential, values.parallel, values.link, values.shake, values.jsx, values.minify, values.javascript, values.trials, values.aggregate, values.adaptive, values['page-local'],
+const experiments = [values.differential, values.parallel, values.link, values.shake, values.profile, values.jsx, values.minify, values.javascript, values.trials, values.aggregate, values.adaptive, values['page-local'],
   values.versioned, values.incremental, values.graph, values.identity, values.parity, values.rollout].filter(Boolean)
 const standalone = experiments.length && !values.trials
 assert.ok(experiments.length <= 1 && !(standalone && values.idle),
@@ -45,10 +46,11 @@ assert.ok(experiments.length <= 1 && !(standalone && values.idle),
 assert.ok(scale || !(values.modules || values.latency || values.mbps), 'Network and module options require a scale experiment')
 const samples = Number(values.samples)
 assert.ok(Number.isSafeInteger(samples) && samples > 0, '--samples must be a positive integer')
-if (values.differential || values.link || values.shake) {
-  const trial = ['differential', 'link', 'shake'].find(name => values[name])
+if (values.differential || values.link || values.shake || values.profile) {
+  const trial = values.profile ? 'shake' : ['differential', 'link', 'shake'].find(name => values[name])
   const script = join(import.meta.dirname, 'trials/javascript', `${trial}.mjs`)
   const args = ['--experimental-vm-modules', script, String(samples)]
+  if (values.profile) args.push('--profile')
   if (values.json) args.push(values.json)
   execFileSync(process.execPath, args, { stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production' } })
   process.exit(0)

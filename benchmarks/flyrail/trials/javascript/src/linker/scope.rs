@@ -52,6 +52,7 @@ impl Scope {
             point[0] += shift;
         }
         code.push_str(&unit.body[cursor..]);
+        phase!(mapping);
         map.add(
             &module.input.path,
             &module.input.source,
@@ -59,6 +60,7 @@ impl Scope {
             code,
             start,
         );
+        phase!(mapping, MAP);
         code.push_str(";\n");
     }
 }
@@ -115,7 +117,9 @@ pub(super) fn emit<'a>(
     mut graph: Vec<Module<'a>>,
     order: Vec<usize>,
 ) -> Result<Bundle<'a>, String> {
+    phase!(link);
     let mut reachable = shake::trace(&graph, &order)?;
+    phase!(link, TRACE);
     let mut removed = 0;
     let mut trimmed = 0;
     let mut scopes = Vec::with_capacity(graph.len());
@@ -125,6 +129,7 @@ pub(super) fn emit<'a>(
         trimmed += bodies;
         scopes.push(Scope::new(module, uses));
     }
+    phase!(link, PRUNE);
     let (namespace, rename) = names::allocate(&graph, &reachable, &mut scopes)?;
     for (id, uses) in reachable.iter().enumerate() {
         for &(slot, target) in &uses.imports {
@@ -133,6 +138,7 @@ pub(super) fn emit<'a>(
             }
         }
     }
+    phase!(link, MODULE_NAMES);
     let entry = scopes[0].namespace.as_ref().unwrap();
     let mut code = String::with_capacity(graph.iter().map(|m| m.unit.body.len()).sum());
     code.push_str("var FlyrailBundle=(function(){\"use strict\";");
@@ -212,6 +218,7 @@ pub(super) fn emit<'a>(
         }
     }
     write!(code, "return {entry}}})();").unwrap();
+    phase!(link, EMIT);
     Ok(Bundle {
         code,
         map,
