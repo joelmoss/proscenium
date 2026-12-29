@@ -1936,3 +1936,106 @@ now cover 7, 8, 9 and 260 declarations, including forward reads, shadowing,
 a parameter shared with a `var` and an escaped duplicate. All 4,037 generated
 execution comparisons, 48 dependency probes, 90 scope probes and 12 Chromium
 checks passed.
+
+## Flyrail, Oxc and esbuild after indexing bindings
+
+Flyrail at `c8fc825b08` took the least time to compact the Rails modules. Oxc
+found dependencies fastest and won all three stages on Three.js. Flyrail's
+compact output was larger. Only esbuild ran the full builds from the
+[esbuild FAQ](https://esbuild.github.io/faq/#benchmark-details).
+
+### Full builds from the esbuild FAQ
+
+We used the [Three.js](https://github.com/evanw/esbuild/blob/v0.28.2/Makefile#L959-L974)
+and [Rome](https://github.com/evanw/esbuild/blob/v0.28.2/Makefile#L1013-L1070)
+recipes with the published esbuild 0.28.2 native CLI on an Apple M5 Pro running
+macOS 27.3. Each run started a new process and wrote one minified bundle and
+a linked source map to disk. We did not clear the OS file cache. The FAQ
+reports the fastest of three runs. Both source line counts matched the FAQ.
+
+| Input | Lines | Wall time in run order (ms) | Best (ms) | Bundle bytes | Map bytes |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Three.js r108, ten copies | 547,441 | 238.93, 155.99, 152.60 | 152.60 | 6,083,840 | 20,652,956 |
+| Rome `d95a3a7`, TypeScript | 131,836 | 76.55, 54.34, 56.06 | 54.34 | 1,018,752 | 4,325,238 |
+
+Both used `--bundle --minify --sourcemap --timing`. Three.js used
+`--global-name=THREE` and Rome used `--platform=node`. Each bundle had the
+same digest across its three builds. All ten exports had distinct `Vector3`
+constructors, reported revision 108 and returned length 5 for `(3, 4, 0)`.
+With `ROME_CACHE=0`, the Rome bundle built Rome itself and wrote an entry
+and source map.
+
+The Flyrail and Oxc trial adapters emit individual modules. Neither links a
+bundle or writes a standard source map. Flyrail also lacks a TypeScript parser.
+There is no comparable Flyrail or Oxc time for either full build.
+
+### Same modules, same stages
+
+The [Rails corpus](../../benchmarks/flyrail/trials/javascript/inputs.mjs)
+covered eight checkouts. We used all 689 JavaScript files accepted as modules
+by Node 26.15.1 and all 736 JSX files. One JavaScript file failed module
+parsing. We did not execute application code from the checkouts.
+
+We used esbuild's metafile to select all 3,691 reachable JavaScript files from
+the Three.js build, including the entry and all ten copies. The three engines
+agreed on the kind, path and multiplicity of all 11,340 literal dependencies,
+as well as the 1,328 in Rails JS and 4,154 in Rails JSX. We did not time
+rejections or extrapolate the ten copies from a smaller run.
+
+Median native milliseconds per batch follow. Each stage starts from source.
+Discovery collects literal dependencies without resolving files. Readable and
+compact both emit standalone ES modules with the automatic React runtime.
+Compact requests whitespace and identifier minification. The engines differ
+in which names and comments they retain.
+
+| Input | Stage | Flyrail | Oxc | esbuild |
+| --- | --- | ---: | ---: | ---: |
+| Rails JS, 2,555,392 bytes | Discovery | 6.72 | 5.99 | 33.47 |
+| | Readable | 14.57 | 14.48 | 124.78 |
+| | Compact | 14.58 | 15.33 | 132.95 |
+| Rails JSX, 1,150,864 bytes | Discovery | 3.27 | 2.67 | 19.19 |
+| | Readable | 7.23 | 8.40 | 126.12 |
+| | Compact | 7.16 | 11.23 | 131.52 |
+| Three.js, 12,017,584 bytes | Discovery | 32.70 | 25.54 | 149.23 |
+| | Readable | 74.11 | 66.77 | 554.77 |
+| | Compact | 75.64 | 70.03 | 600.17 |
+
+We rotated engine order and shuffled stage order over nine rounds per Rails
+batch and three rounds for Three.js. Each process ran three warmup passes and
+one timed pass. Every timed result matched the expected edge or output byte
+count. Times exclude process startup, JSON, file I/O, compression and Rails.
+
+The [Rust harness](../../benchmarks/flyrail/trials/javascript/src/main.rs)
+used Rust 1.100.1 and [Oxc 0.165.1](../../benchmarks/flyrail/trials/javascript/src/oxc_emit.rs).
+The Go 1.27.5 adapter used Proscenium's esbuild fork `v0.28.2-9b682755`.
+It calls the [parser](../../benchmarks/flyrail/trials/javascript/esbuild/main.go)
+directly for discovery but calls the public
+[Transform API](../../benchmarks/flyrail/trials/javascript/esbuild/emit.go)
+once per file for emission. All adapters process files sequentially. That
+distinction matters: esbuild took 600 ms for separate compact transforms on
+Three.js, but just 153 ms for its fastest parallel build including the map.
+The per-file ratios do not predict production build speed.
+
+### Compact output size
+
+We compressed each module separately at Brotli quality 9, then summed the bytes.
+These are corpus totals, not a page download or a compressed bundle.
+
+| Input | Engine | Raw bytes | Brotli bytes |
+| --- | --- | ---: | ---: |
+| Rails JS and JSX | Flyrail | 2,337,712 | 856,670 |
+| | Oxc | 2,031,295 | 776,722 |
+| | esbuild | 2,043,782 | 793,949 |
+| Three.js | Flyrail | 8,190,133 | 2,429,421 |
+| | Oxc | 6,834,312 | 2,243,462 |
+| | esbuild | 6,896,801 | 2,286,869 |
+
+V8 parsed readable and compact output from each engine for every Rails module,
+the Three.js entry and one copy of the 369 reachable library files. We checked
+the other nine copies had identical sources. The standard 21-sample
+[fixture runs](../../benchmarks/flyrail/trials/javascript/run.mjs) also passed
+48 dependency probes, 90 scope probes and 12 Chromium checks.
+
+**Next experiment:** account for the 79,948 extra Brotli bytes over Oxc on
+Rails modules. Measure the effects of retained line breaks and local name
+reuse separately, with the same execution and scope checks.
