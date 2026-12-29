@@ -1,0 +1,368 @@
+// Keep native class elements in source order. Computed names run in the enclosing context,
+// methods introduce functions, and each static block has a separate var environment.
+use super::{Parser, identifier, quoted};
+use crate::emit::Role;
+use crate::lexer::{Result, cook};
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Kind {
+    Plain,
+    Get,
+    Set,
+    Async,
+    Generator,
+    AsyncGenerator,
+}
+
+impl Kind {
+    pub(super) fn method(asynchronous: bool, generator: bool) -> Self {
+        match (asynchronous, generator) {
+            (false, false) => Self::Plain,
+            (true, false) => Self::Async,
+            (false, true) => Self::Generator,
+            (true, true) => Self::AsyncGenerator,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Owner {
+    Module,
+    Function,
+    Method,
+    DerivedConstructor,
+    Initializer,
+}
+
+// Arrows inherit super, arguments and new.target, but not return, yield or await.
+#[derive(Clone, Copy)]
+pub(super) struct Context {
+    pub owner: Owner,
+    pub kind: Kind,
+    pub returning: bool,
+}
+
+impl Context {
+    pub const MODULE: Self = Self {
+        owner: Owner::Module,
+        kind: Kind::Async,
+        returning: false,
+    };
+    const INITIALIZER: Self = Self {
+        owner: Owner::Initializer,
+        kind: Kind::Plain,
+        returning: false,
+    };
+
+    pub fn asynchronous(self) -> bool {
+        matches!(self.kind, Kind::Async | Kind::AsyncGenerator)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PrivateScope<'a> {
+    names: HashMap<&'a str, (bool, Kind)>,
+    uses: Vec<(&'a str, usize)>,
+}
+
+impl<'a> PrivateScope<'a> {
+    fn declare(&mut self, name: &'a str, is_static: bool, kind: Kind) -> Result<()> {
+        if name == "constructor" {
+            return Err("invalid private name #constructor".into());
+        }
+        if let Some((old_static, old)) = self.names.insert(name, (is_static, kind)) {
+            if is_static != old_static
+                || !matches!((old, kind), (Kind::Get, Kind::Set) | (Kind::Set, Kind::Get))
+            {
+                return Err(format!("duplicate private name #{name}"));
+            }
+            // Both halves are now present. No third declaration is legal.
+            self.names.insert(name, (is_static, Kind::Plain));
+        }
+        Ok(())
+    }
+}
+
+struct Member<'a> {
+    name: &'a str,
+    kind: Kind,
+    private: bool,
+}
+
+impl<'a> Parser<'a> {
+    fn private_name(&mut self) -> Result<&'a str> {
+        self.lex.expect("#")?;
+        if !self.lex.gap.is_empty() {
+            return Err(self.lex.error("adjacent private name"));
+        }
+        self.lex.name()
+    }
+
+    pub(super) fn private_use(&mut self) -> Result<()> {
+        let at = self.lex.offset();
+        let name = self.private_name()?;
+        let scope = self
+            .private
+            .last_mut()
+            .ok_or_else(|| format!("private name outside class at byte {at}"))?;
+        if !scope.names.contains_key(name) {
+            scope.uses.push((name, at));
+        }
+        Ok(())
+    }
+
+    pub(super) fn class(&mut self, declaration: bool, anonymous: bool) -> Result<()> {
+        let named = !matches!(self.lex.token, "extends" | "{");
+        if !named && !anonymous {
+            return Err(self.lex.error("class name"));
+        }
+        if named && super::reserved(self.lex.token) {
+            return Err(self.lex.error("class name"));
+        }
+        let binds = self.lex.token == "require";
+        if declaration && named {
+            self.lex.name()?;
+            if let Some(plan) = &mut self.lex.plan {
+                plan.role(Role::Class);
+            }
+            self.shadowed |= binds;
+        }
+        self.scope(false, binds, |p| {
+            if !declaration && named {
+                p.lex.name()?;
+                if let Some(plan) = &mut p.lex.plan {
+                    plan.role(Role::Class);
+                }
+            }
+            let derived = p.lex.eat("extends")?;
+            if derived {
+                if matches!(
+                    p.lex.token,
+                    "!" | "~"
+                        | "+"
+                        | "-"
+                        | "++"
+                        | "--"
+                        | "typeof"
+                        | "void"
+                        | "delete"
+                        | "await"
+                        | "yield"
+                ) {
+                    return Err(p.lex.error("class heritage"));
+                }
+                p.expression(15)?;
+            }
+            p.lex.expect("{")?;
+            p.private.push(PrivateScope::default());
+            let mut constructor = false;
+            while !p.lex.eat("}")? {
+                if !p.lex.eat(";")? {
+                    p.class_element(derived, &mut constructor)?;
+                }
+            }
+            // Private declarations can follow a use, including a use in a nested class.
+            let scope = p.private.pop().unwrap();
+            for (name, at) in scope.uses {
+                if scope.names.contains_key(name) {
+                    continue;
+                }
+                if let Some(parent) = p.private.last_mut() {
+                    parent.uses.push((name, at));
+                } else {
+                    return Err(format!("undeclared private name #{name} at byte {at}"));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn class_element(&mut self, derived: bool, constructor: &mut bool) -> Result<()> {
+        let mut is_static = false;
+        let member = if self.lex.eat("static")? {
+            if self.lex.token == "{" {
+                let previous = self.context;
+                self.context = Context::INITIALIZER;
+                self.scope(true, false, Self::block)?;
+                self.context = previous;
+                return Ok(());
+            }
+            if self.key_start() || self.lex.token == "*" {
+                is_static = true;
+                self.member(true)?
+            } else {
+                Member {
+                    name: "static",
+                    kind: Kind::Plain,
+                    private: false,
+                }
+            }
+        } else {
+            self.member(true)?
+        };
+        let Member {
+            name,
+            kind,
+            private,
+        } = member;
+        let key = if quoted(name) {
+            cook(&name[1..name.len() - 1])?
+        } else {
+            Cow::Borrowed(name)
+        };
+        if private {
+            self.private
+                .last_mut()
+                .unwrap()
+                .declare(name, is_static, kind)?;
+        } else if is_static && key == "prototype" {
+            return Err("static prototype is forbidden".into());
+        }
+        if self.lex.token == "(" {
+            let mut owner = Owner::Method;
+            if !is_static && key == "constructor" {
+                if kind != Kind::Plain || *constructor {
+                    return Err("invalid or duplicate constructor".into());
+                }
+                *constructor = true;
+                if derived {
+                    owner = Owner::DerivedConstructor;
+                }
+            }
+            return self.callable(owner, kind, false);
+        }
+        if kind != Kind::Plain || key == "constructor" {
+            return Err(self.lex.error("method parameters"));
+        }
+        if self.lex.eat("=")? {
+            let previous = self.context;
+            self.context = Context::INITIALIZER;
+            self.expression(1)?;
+            self.context = previous;
+        }
+        self.end()
+    }
+
+    fn key_start(&self) -> bool {
+        let token = self.lex.token;
+        identifier(token)
+            || quoted(token)
+            || matches!(token, "[" | "#")
+            || token.starts_with(|c: char| c.is_ascii_digit())
+            || (token.starts_with('.') && token.len() > 1 && token != "...")
+    }
+
+    // Contextual modifiers are ordinary property names when followed by `(`, `=` or `:`.
+    fn member(&mut self, class: bool) -> Result<Member<'a>> {
+        let mut kind = Kind::Plain;
+        if matches!(self.lex.token, "get" | "set" | "async") {
+            let first = self.lex.advance()?;
+            if first == "async" && self.lex.line_break
+                || !(self.key_start() || first == "async" && self.lex.token == "*")
+            {
+                return Ok(Member {
+                    name: first,
+                    kind,
+                    private: false,
+                });
+            }
+            kind = match first {
+                "get" => Kind::Get,
+                "set" => Kind::Set,
+                _ => Kind::method(true, self.lex.eat("*")?),
+            };
+        } else if self.lex.eat("*")? {
+            kind = Kind::Generator;
+        }
+        if !self.key_start() {
+            return Err(self.lex.error("property name"));
+        }
+        let private = self.lex.token == "#";
+        let name = if private {
+            if !class {
+                return Err(self.lex.error("public property name"));
+            }
+            self.private_name()?
+        } else if self.lex.eat("[")? {
+            let mark = self.lex.mark();
+            self.expression(1)?;
+            if let Some(plan) = &mut self.lex.plan {
+                plan.initializer(mark);
+            }
+            self.lex.expect("]")?;
+            ""
+        } else {
+            self.lex.advance()?
+        };
+        Ok(Member {
+            name,
+            kind,
+            private,
+        })
+    }
+
+    pub(super) fn object_member(&mut self) -> Result<bool> {
+        let Member { name, kind, .. } = self.member(false)?;
+        if kind != Kind::Plain || self.lex.token == "(" {
+            self.callable(Owner::Method, kind, false)?;
+            return Ok(false);
+        }
+        if self.lex.eat(":")? {
+            return Ok(self.expression(1)?.binds());
+        }
+        if !identifier(name) {
+            return Err(self.lex.error("property value"));
+        }
+        if let Some(plan) = &mut self.lex.plan {
+            plan.shorthand();
+        }
+        if self.lex.eat("=")? {
+            let mark = self.lex.mark();
+            self.expression(1)?;
+            if let Some(plan) = &mut self.lex.plan {
+                plan.initializer(mark);
+            }
+        }
+        Ok(name == "require")
+    }
+
+    pub(super) fn callable(&mut self, owner: Owner, kind: Kind, binds: bool) -> Result<()> {
+        let previous = self.context;
+        self.context = Context {
+            owner,
+            kind: Kind::Plain,
+            returning: true,
+        };
+        self.scope(true, binds, |p| {
+            p.lex.expect("(")?;
+            let mut count = 0;
+            let mut simple = true;
+            while !p.lex.eat(")")? {
+                let rest = p.lex.eat("...")?;
+                simple &= !rest && identifier(p.lex.token);
+                if rest && kind == Kind::Set {
+                    return Err(p.lex.error("single setter parameter"));
+                }
+                p.shadowed |= p.binding(Role::Binding)?;
+                count += 1;
+                if !rest && p.lex.eat("=")? {
+                    simple = false;
+                    p.expression(1)?;
+                }
+                if rest || !p.lex.eat(",")? {
+                    p.lex.expect(")")?;
+                    break;
+                }
+            }
+            if (kind == Kind::Get && count != 0) || (kind == Kind::Set && count != 1) {
+                return Err(p.lex.error("accessor parameter count"));
+            }
+            p.context.kind = kind;
+            p.function_body(simple)
+        })?;
+        self.context = previous;
+        Ok(())
+    }
+}

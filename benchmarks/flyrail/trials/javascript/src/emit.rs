@@ -9,6 +9,9 @@ pub enum Role {
     Plain,
     Reference,
     Binding,
+    Lexical,
+    Class,
+    Var,
     Fixed,
 }
 
@@ -41,6 +44,7 @@ struct Token<'a> {
 struct Scope {
     parent: usize,
     function: bool,
+    body: bool,
 }
 
 pub struct Plan<'a> {
@@ -65,6 +69,7 @@ impl<'a> Plan<'a> {
             scopes: vec![Scope {
                 parent: 0,
                 function: true,
+                body: false,
             }],
             current: 0,
             helpers: ["$jsx", "$jsxs", "$fragment"].map(Cow::Borrowed),
@@ -84,7 +89,15 @@ impl<'a> Plan<'a> {
     pub fn enter(&mut self, function: bool) {
         let parent = self.current;
         self.current = self.scopes.len();
-        self.scopes.push(Scope { parent, function });
+        self.scopes.push(Scope {
+            parent,
+            function,
+            body: false,
+        });
+    }
+
+    pub fn function_body(&mut self) {
+        self.scopes[self.current].body = true;
     }
 
     pub fn leave(&mut self) {
@@ -120,7 +133,7 @@ impl<'a> Plan<'a> {
         }
         if start >= 2
             && matches!(self.tokens[start - 1].text, Text::Source("="))
-            && matches!(self.tokens[start - 2].role, Role::Binding | Role::Reference)
+            && self.tokens[start - 2].role != Role::Plain
             && let Text::Source(name) = self.tokens[start - 2].text
         {
             self.preserved.insert(name);
@@ -130,7 +143,7 @@ impl<'a> Plan<'a> {
     // In catch (x) { var x = value }, the declaration introduces a function binding
     // but its initializer writes to the catch binding. Preserve both names together.
     pub fn catch_parameter(&mut self, start: usize) {
-        self.pattern(start, false);
+        self.pattern(start, Role::Binding);
         for token in &self.tokens[start..] {
             if token.role == Role::Binding
                 && let Text::Source(name) = token.text
@@ -142,6 +155,10 @@ impl<'a> Plan<'a> {
 
     pub fn move_key(&mut self, key: std::ops::Range<usize>) {
         self.tokens[key.start..].rotate_left(key.len());
+    }
+
+    pub fn reference_at(&mut self, index: usize) {
+        self.tokens[index].role = Role::Reference;
     }
 
     pub fn role(&mut self, role: Role) {
@@ -161,15 +178,10 @@ impl<'a> Plan<'a> {
         }
     }
 
-    pub fn pattern(&mut self, start: usize, var: bool) {
-        let mut target = self.current;
-        while var && !self.scopes[target].function {
-            target = self.scopes[target].parent;
-        }
+    pub fn pattern(&mut self, start: usize, role: Role) {
         for token in &mut self.tokens[start..] {
             if token.scope == self.current && token.role == Role::Reference && !token.initializer {
-                token.scope = target;
-                token.role = Role::Binding;
+                token.role = role;
             }
         }
     }
@@ -185,12 +197,12 @@ impl<'a> Plan<'a> {
                 self.scopes[token.scope].parent = self.current;
             }
         }
-        self.pattern(start, false);
+        self.pattern(start, Role::Binding);
     }
 
     // Top-level names, named functions, and all names in an eval-using file stay intact.
     // Use a distinct short name per binding across the module, never capturing a free read.
-    pub fn resolve(&mut self) {
+    pub fn resolve(&mut self) -> Result<(), String> {
         let mut names = HashMap::new();
         let mut taken = [false; 128];
         for t in &self.tokens {
@@ -220,22 +232,50 @@ impl<'a> Plan<'a> {
             }
         }
         for t in &self.tokens {
-            if !matches!(t.role, Role::Binding | Role::Fixed) {
+            if matches!(t.role, Role::Plain | Role::Reference) {
                 continue;
             }
             let Text::Source(name) = t.text else { continue };
-            names.entry((t.scope, name)).or_insert_with(|| {
-                if self.direct_eval
-                    || t.scope <= 1
-                    || t.role == Role::Fixed
-                    || name.len() <= 1
-                    || self.preserved.contains(name)
-                {
-                    None
-                } else {
-                    available.next().map(char::from)
+            let mut target = t.scope;
+            while t.role == Role::Var && !self.scopes[target].function {
+                target = self.scopes[target].parent;
+            }
+            // A body var with a parameter's name starts with its value. Keep their spellings
+            // together without making other body vars visible inside parameter defaults.
+            let scope = &self.scopes[target];
+            if scope.body && matches!(names.get(&(scope.parent, name)), Some((Role::Binding, _))) {
+                if t.role == Role::Var {
+                    continue;
                 }
-            });
+                if matches!(t.role, Role::Lexical | Role::Class) {
+                    return Err(format!(
+                        "binding conflicts with parameter {name} at byte {}",
+                        t.offset
+                    ));
+                }
+            }
+            let slot = names.entry((target, name));
+            if let std::collections::hash_map::Entry::Occupied(old) = &slot {
+                let (role, _) = old.get();
+                if matches!(role, Role::Lexical | Role::Class)
+                    || matches!(t.role, Role::Lexical | Role::Class)
+                    || (*role == Role::Binding && t.role == Role::Binding)
+                {
+                    return Err(format!("duplicate binding {name} at byte {}", t.offset));
+                }
+                continue;
+            }
+            let short = if self.direct_eval
+                || target <= 1
+                || matches!(t.role, Role::Fixed | Role::Class)
+                || name.len() <= 1
+                || self.preserved.contains(name)
+            {
+                None
+            } else {
+                available.next().map(char::from)
+            };
+            slot.or_insert((t.role, short));
         }
         self.bindings = names.len();
         for t in &mut self.tokens {
@@ -245,7 +285,12 @@ impl<'a> Plan<'a> {
             let Text::Source(name) = t.text else { continue };
             let mut scope = t.scope;
             while scope > 0 {
-                if let Some(replacement) = names.get(&(scope, name)) {
+                if let Some((role, replacement)) = names.get(&(scope, name)) {
+                    // A var crosses blocks but cannot cross a lexical declaration of the
+                    // same name. A class static block is its own var boundary.
+                    if t.role == Role::Var && matches!(role, Role::Lexical | Role::Class) {
+                        return Err(format!("conflicting var {name} at byte {}", t.offset));
+                    }
                     t.replacement = *replacement;
                     if t.role == Role::Reference {
                         self.references += 1;
@@ -255,6 +300,7 @@ impl<'a> Plan<'a> {
                 scope = self.scopes[scope].parent;
             }
         }
+        Ok(())
     }
 
     fn helper(&self, out: &mut String, index: usize, compact: bool) {
@@ -371,7 +417,10 @@ impl<'a> Plan<'a> {
 fn separate(a: u8, b: u8) -> bool {
     let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$');
     // Without the gap in `/x/ instanceof RegExp`, the keyword becomes regexp flags.
+    // Keep a separator between a word and an opening brace, including anonymous class
+    // headers. Class source can be observed by implicit coercion to a string.
     ((word(a) || a == b'/') && word(b))
+        || (word(a) && b == b'{')
         || (a.is_ascii_digit() && b == b'.')
         || matches!(
             (a, b),

@@ -222,6 +222,12 @@ const timings = {}
 for (const [name, files] of Object.entries(comparable)) timings[name] = measure(files)
 if (destination) await writeFile(destination, JSON.stringify({ environment, results, timings }, null, 2) + '\n', { flag: 'wx' })
 
+// Class syntax has a dedicated acceptance contract as well as the execution comparison.
+for (const [name, family] of Object.entries(results.js.families)) {
+  if (name.startsWith('class/')) assert.equal(family.executed, family.valid, name)
+  if (name.startsWith('invalid/class-')) assert.equal(family.acceptedInvalid, 0, name)
+}
+
 // This is a coverage experiment, not yet a parser acceptance gate. But a successful transform
 // must produce executable code with the same observations, or the run fails with the report.
 for (const row of rows) {

@@ -2,7 +2,9 @@
 use crate::Edge;
 use crate::emit::{Plan, Role};
 mod jsx;
+mod members;
 use crate::lexer::{Lexer, Result, cook, identifier};
+use members::{Context, Kind, Owner, PrivateScope};
 
 pub fn parse(source: &str, jsx: bool) -> Result<Vec<Edge<'_>>> {
     Ok(program(source, jsx, false)?.edges)
@@ -10,7 +12,7 @@ pub fn parse(source: &str, jsx: bool) -> Result<Vec<Edge<'_>>> {
 
 pub fn transform(source: &str, jsx: bool) -> Result<Box<Plan<'_>>> {
     let mut plan = program(source, jsx, true)?.lex.plan.unwrap();
-    plan.resolve();
+    plan.resolve()?;
     Ok(plan)
 }
 
@@ -21,6 +23,10 @@ fn program(source: &str, jsx: bool, emit: bool) -> Result<Parser<'_>> {
         edges: Vec::new(),
         shadowed: false,
         var_require: false,
+        context: Context::MODULE,
+        private: Vec::new(),
+        targets: Vec::new(),
+        target_base: 0,
     };
     if emit {
         parser.lex.plan = Some(Box::new(Plan::new(source)));
@@ -40,6 +46,11 @@ struct Parser<'a> {
     edges: Vec<Edge<'a>>,
     shadowed: bool,
     var_require: bool,
+    context: Context,
+    private: Vec<PrivateScope<'a>>,
+    // The empty label is a loop or switch; only loop targets allow continue.
+    targets: Vec<(&'a str, bool)>,
+    target_base: usize,
 }
 
 // Parenthesized expressions may become arrow parameters. Retain only the facts needed
@@ -49,18 +60,75 @@ enum Shape<'a> {
     Literal(&'a str),
     Require,
     PatternWithRequire,
+    AsyncParameters(bool),
+    PrivateAccess,
     Other,
 }
 use Shape::*;
 
 impl Shape<'_> {
     fn binds(self) -> bool {
-        matches!(self, Require | PatternWithRequire)
+        matches!(self, Require | PatternWithRequire | AsyncParameters(true))
     }
 }
 
 fn quoted(token: &str) -> bool {
     token.starts_with(['\'', '"'])
+}
+
+// These are legal property names but not bindings in an ES module.
+fn reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "arguments"
+            | "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "eval"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "implements"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "interface"
+            | "let"
+            | "new"
+            | "null"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "return"
+            | "static"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+    )
 }
 
 impl<'a> Parser<'a> {
@@ -77,7 +145,9 @@ impl<'a> Parser<'a> {
         let start = self.edges.len();
         let outer = std::mem::replace(&mut self.shadowed, binds);
         let var = self.var_require;
+        let base = self.target_base;
         if function {
+            self.target_base = self.targets.len();
             self.var_require = false;
         }
         body(self)?;
@@ -90,6 +160,7 @@ impl<'a> Parser<'a> {
         self.shadowed = outer;
         if function {
             self.var_require = var;
+            self.target_base = base;
         }
         Ok(())
     }
@@ -123,6 +194,49 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn function_body(&mut self, simple: bool) -> Result<()> {
+        self.lex.expect("{")?;
+        // Parameter defaults cannot see a var declared by the body.
+        self.scope(true, false, |p| {
+            if let Some(plan) = &mut p.lex.plan {
+                plan.function_body();
+            }
+            let mut directives = !simple;
+            while !p.lex.eat("}")? {
+                directives &= quoted(p.lex.token);
+                if directives && matches!(p.lex.token, "\"use strict\"" | "'use strict'") {
+                    let next = Lexer::new(p.lex.rest)?;
+                    if matches!(next.token, ";" | "}")
+                        || (next.line_break && identifier(next.token))
+                    {
+                        return Err("use strict with non-simple parameters".into());
+                    }
+                }
+                p.statement(false)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn single_statement(&mut self) -> Result<()> {
+        if matches!(self.lex.token, "class" | "let" | "const" | "function") {
+            return Err(self.lex.error("statement, not declaration"));
+        }
+        self.statement(false)
+    }
+
+    fn loop_body(&mut self) -> Result<()> {
+        self.targets.push(("", true));
+        self.single_statement()?;
+        self.targets.pop();
+        Ok(())
+    }
+
+    fn async_declaration(&self) -> Result<bool> {
+        let next = Lexer::new(self.lex.rest)?;
+        Ok(!next.line_break && next.token == "function")
+    }
+
     fn condition(&mut self) -> Result<()> {
         self.lex.expect("(")?;
         self.expression(0)?;
@@ -153,11 +267,22 @@ impl<'a> Parser<'a> {
                     }
                     return self.end();
                 }
-                let default = self.lex.eat("default")?;
-                if default && self.lex.eat("function")? {
-                    return self.function(false);
+                if !self.lex.eat("default")? {
+                    return self.statement(false);
                 }
-                return self.statement(false);
+                if self.lex.eat("class")? {
+                    return self.class(true, true);
+                }
+                if self.lex.eat("function")? {
+                    return self.function(false, false);
+                }
+                if self.lex.token == "async" && self.async_declaration()? {
+                    self.lex.advance()?;
+                    self.lex.expect("function")?;
+                    return self.function(false, true);
+                }
+                self.expression(1)?;
+                return self.end();
             }
             "import" if module => {
                 self.lex.advance()?;
@@ -191,35 +316,65 @@ impl<'a> Parser<'a> {
                     return self.specifier();
                 }
             }
+            "class" => {
+                self.lex.advance()?;
+                return self.class(true, false);
+            }
             "function" => {
                 self.lex.advance()?;
-                return self.function(true);
+                return self.function(true, false);
+            }
+            "async" if self.async_declaration()? => {
+                self.lex.advance()?;
+                self.lex.expect("function")?;
+                return self.function(true, true);
             }
             "const" | "let" | "var" => self.declarations(false)?,
             "if" | "while" => {
                 let branch = self.lex.advance()? == "if";
                 self.condition()?;
-                self.statement(false)?;
-                if branch && self.lex.eat("else")? {
-                    self.statement(false)?;
+                if !branch {
+                    return self.loop_body();
+                }
+                self.single_statement()?;
+                if self.lex.eat("else")? {
+                    self.single_statement()?;
                 }
                 return Ok(());
             }
             "do" => {
                 self.lex.advance()?;
-                self.statement(false)?;
+                self.loop_body()?;
                 self.lex.expect("while")?;
                 self.condition()?;
                 self.lex.eat(";")?;
                 return Ok(());
             }
             label if identifier(label) && self.lex.rest.trim_start().starts_with(':') => {
-                self.lex.advance()?;
-                self.lex.expect(":")?;
-                return self.statement(false);
+                let start = self.targets.len();
+                while identifier(self.lex.token) && self.lex.rest.trim_start().starts_with(':') {
+                    let label = self.lex.advance()?;
+                    self.lex.expect(":")?;
+                    if self.targets[self.target_base..]
+                        .iter()
+                        .any(|&(name, _)| name == label)
+                    {
+                        return Err(format!("duplicate label {label}"));
+                    }
+                    self.targets.push((label, false));
+                }
+                if matches!(self.lex.token, "for" | "while" | "do") {
+                    for (_, iteration) in &mut self.targets[start..] {
+                        *iteration = true;
+                    }
+                }
+                self.single_statement()?;
+                self.targets.truncate(start);
+                return Ok(());
             }
             "for" => {
                 self.lex.advance()?;
+                let asynchronous = self.context.asynchronous() && self.lex.eat("await")?;
                 self.lex.expect("(")?;
                 return self.scope(false, false, |p| {
                     if matches!(p.lex.token, "let" | "var" | "const") {
@@ -227,8 +382,10 @@ impl<'a> Parser<'a> {
                     } else if p.lex.token != ";" {
                         p.expression(0)?;
                     }
-                    if p.lex.eat("of")? || p.lex.eat("in")? {
+                    if p.lex.eat("of")? || (!asynchronous && p.lex.eat("in")?) {
                         p.expression(0)?;
+                    } else if asynchronous {
+                        return Err(p.lex.error("of"));
                     } else if p.lex.eat(";")? {
                         if p.lex.token != ";" {
                             p.expression(0)?;
@@ -239,7 +396,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                     p.lex.expect(")")?;
-                    p.statement(false)
+                    p.loop_body()
                 });
             }
             "switch" => {
@@ -247,6 +404,7 @@ impl<'a> Parser<'a> {
                 self.condition()?;
                 self.lex.expect("{")?;
                 return self.scope(false, false, |p| {
+                    p.targets.push(("", false));
                     while !p.lex.eat("}")? {
                         if p.lex.eat("case")? {
                             p.expression(0)?;
@@ -257,6 +415,7 @@ impl<'a> Parser<'a> {
                             p.statement(false)?;
                         }
                     }
+                    p.targets.pop();
                     Ok(())
                 });
             }
@@ -283,16 +442,29 @@ impl<'a> Parser<'a> {
             }
             "break" | "continue" | "return" | "throw" => {
                 let keyword = self.lex.advance()?;
+                if keyword == "return"
+                    && !self.context.returning
+                    && self.context.owner == Owner::Initializer
+                {
+                    return Err(self.lex.error("static block statement"));
+                }
                 if keyword == "throw" && self.lex.line_break {
                     return Err(self.lex.error("throw argument"));
                 }
-                if !self.lex.line_break && !matches!(self.lex.token, "" | ";" | "}") {
-                    if matches!(keyword, "break" | "continue") {
-                        // Statement labels have a separate namespace from lexical bindings.
-                        self.lex.name()?;
-                    } else {
-                        self.expression(0)?;
+                let argument = !self.lex.line_break && !matches!(self.lex.token, "" | ";" | "}");
+                if matches!(keyword, "break" | "continue") {
+                    let label = if argument { self.lex.name()? } else { "" };
+                    if !self.targets[self.target_base..]
+                        .iter()
+                        .rev()
+                        .any(|&(name, iteration)| {
+                            name == label && (keyword == "break" || iteration)
+                        })
+                    {
+                        return Err(format!("invalid {keyword} target {label}"));
                     }
+                } else if argument {
+                    self.expression(0)?;
                 }
             }
             _ => {
@@ -302,24 +474,36 @@ impl<'a> Parser<'a> {
         self.end()
     }
 
+    fn binding(&mut self, role: Role) -> Result<bool> {
+        let mark = self.lex.mark();
+        let binds = match self.lex.token {
+            "{" => self.object()?,
+            "[" => self.list("[", "]")?,
+            name if reserved(name) => {
+                return Err(self.lex.error("binding identifier"));
+            }
+            _ => {
+                let name = self.lex.name()?;
+                if let Some(plan) = &mut self.lex.plan {
+                    plan.role(Role::Reference);
+                }
+                name == "require"
+            }
+        };
+        if let Some(plan) = &mut self.lex.plan {
+            plan.pattern(mark, role);
+        }
+        Ok(binds)
+    }
+
     fn declarations(&mut self, in_loop: bool) -> Result<()> {
         let keyword = self.lex.advance()?;
         loop {
-            let mark = self.lex.mark();
-            let binds = match self.lex.token {
-                "{" => self.object()?,
-                "[" => self.list("[", "]")?,
-                _ => {
-                    let name = self.lex.name()?;
-                    if let Some(plan) = &mut self.lex.plan {
-                        plan.role(Role::Reference);
-                    }
-                    name == "require"
-                }
-            };
-            if let Some(plan) = &mut self.lex.plan {
-                plan.pattern(mark, keyword == "var");
-            }
+            let binds = self.binding(if keyword == "var" {
+                Role::Var
+            } else {
+                Role::Lexical
+            })?;
             if keyword == "var" {
                 self.var_require |= binds;
             } else {
@@ -336,15 +520,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn function(&mut self, declaration: bool) -> Result<()> {
-        self.lex.eat("*")?;
+    fn function(&mut self, declaration: bool, asynchronous: bool) -> Result<()> {
+        let kind = Kind::method(asynchronous, self.lex.eat("*")?);
         if !declaration && identifier(self.lex.token) {
             return self.scope(false, false, |p| {
                 let binds = p.lex.name()? == "require";
                 if let Some(plan) = &mut p.lex.plan {
                     plan.role(Role::Fixed);
                 }
-                p.method(binds)
+                p.callable(Owner::Function, kind, binds)
             });
         }
         let binds = declaration && self.lex.name()? == "require";
@@ -354,19 +538,7 @@ impl<'a> Parser<'a> {
             }
             self.shadowed |= binds;
         }
-        self.method(binds)
-    }
-
-    fn method(&mut self, binds: bool) -> Result<()> {
-        self.scope(true, binds, |p| {
-            let mark = p.lex.mark();
-            let params = p.list("(", ")")?;
-            if let Some(plan) = &mut p.lex.plan {
-                plan.pattern(mark, false);
-            }
-            p.shadowed |= params;
-            p.block()
-        })
+        self.callable(Owner::Function, kind, binds)
     }
 
     fn named(&mut self, import: bool) -> Result<()> {
@@ -463,39 +635,7 @@ impl<'a> Parser<'a> {
             if self.lex.eat("...")? {
                 binds |= self.expression(1)?.binds();
             } else {
-                let key = if self.lex.eat("[")? {
-                    let mark = self.lex.mark();
-                    self.expression(0)?;
-                    if let Some(plan) = &mut self.lex.plan {
-                        plan.initializer(mark);
-                    }
-                    self.lex.expect("]")?;
-                    ""
-                } else if identifier(self.lex.token)
-                    || quoted(self.lex.token)
-                    || self.lex.token.starts_with(|c: char| c.is_ascii_digit())
-                {
-                    self.lex.advance()?
-                } else {
-                    return Err(self.lex.error("object key"));
-                };
-                if self.lex.eat(":")? {
-                    binds |= self.expression(1)?.binds();
-                } else if self.lex.token == "(" {
-                    self.method(false)?;
-                } else {
-                    binds |= key == "require";
-                    if let Some(plan) = &mut self.lex.plan {
-                        plan.shorthand();
-                    }
-                    if self.lex.eat("=")? {
-                        let mark = self.lex.mark();
-                        self.expression(1)?;
-                        if let Some(plan) = &mut self.lex.plan {
-                            plan.initializer(mark);
-                        }
-                    }
-                }
+                binds |= self.object_member()?;
             }
             if !self.lex.eat(",")? {
                 self.lex.expect("}")?;
@@ -556,43 +696,94 @@ impl<'a> Parser<'a> {
                 self.lex.advance()?;
                 self.import_expr()?;
             }
-            "function" => {
+            "function" | "class" => {
                 if let Some(plan) = &mut self.lex.plan {
                     plan.keep_inferred_name(mark);
                 }
-                self.lex.advance()?;
-                self.function(false)?;
+                if self.lex.advance()? == "class" {
+                    self.class(false, true)?;
+                } else {
+                    self.function(false, false)?;
+                }
             }
             "async" => {
                 self.lex.advance()?;
-                if self.lex.eat("function")? {
+                if !self.lex.line_break && self.lex.eat("function")? {
                     if let Some(plan) = &mut self.lex.plan {
                         plan.keep_inferred_name(mark);
                     }
-                    self.function(false)?;
-                } else if self.lex.token == "(" {
+                    self.function(false, true)?;
+                } else if !self.lex.line_break && self.lex.token == "(" {
                     let params = self.parentheses()?;
                     if self.lex.token == "=>" {
-                        shape = params;
+                        shape = AsyncParameters(params.binds());
+                    } else if let Some(plan) = &mut self.lex.plan {
+                        plan.reference_at(mark);
                     }
-                } else if identifier(self.lex.token) {
-                    if self.lex.name()? == "require" {
-                        shape = Require;
-                    }
+                } else if !self.lex.line_break
+                    && identifier(self.lex.token)
+                    && !matches!(self.lex.token, "in" | "instanceof")
+                    && (self.lex.token != "of" || self.lex.rest.trim_start().starts_with("=>"))
+                {
+                    shape = AsyncParameters(self.lex.name()? == "require");
                     if let Some(plan) = &mut self.lex.plan {
                         plan.role(Role::Reference);
                     }
+                } else if let Some(plan) = &mut self.lex.plan {
+                    plan.role(Role::Reference);
                 }
             }
-            "!" | "~" | "+" | "-" | "++" | "--" | "new" | "typeof" | "void" | "delete"
-            | "await" => {
+            "#" if min <= 9 => {
+                self.private_use()?;
+                self.lex.expect("in")?;
+                self.expression(10)?;
+            }
+            "super" => {
                 self.lex.advance()?;
-                self.expression(15)?;
+                match (self.context.owner, self.lex.token) {
+                    (Owner::DerivedConstructor, "(") => {}
+                    (Owner::Method | Owner::Initializer | Owner::DerivedConstructor, ".") => {
+                        self.lex.advance()?;
+                        self.lex.name()?;
+                    }
+                    (Owner::Method | Owner::Initializer | Owner::DerivedConstructor, "[") => {}
+                    _ => return Err(self.lex.error("valid super access")),
+                }
+            }
+            "new" => {
+                self.lex.advance()?;
+                if self.lex.eat(".")? {
+                    if self.context.owner == Owner::Module {
+                        return Err(self.lex.error("new.target in function"));
+                    }
+                    self.lex.expect("target")?;
+                } else {
+                    if self.lex.token == "super" && self.lex.rest.trim_start().starts_with('(') {
+                        return Err(self.lex.error("constructor expression"));
+                    }
+                    self.expression(15)?;
+                }
+            }
+            "arguments" if self.context.owner == Owner::Initializer => {
+                return Err(self.lex.error("class initializer expression"));
+            }
+            "await" if !self.context.asynchronous() => return Err(self.lex.error("async context")),
+            "!" | "~" | "+" | "-" | "++" | "--" | "typeof" | "void" | "delete" | "await" => {
+                let op = self.lex.advance()?;
+                if self.expression(15)? == PrivateAccess && op == "delete" {
+                    return Err(self.lex.error("deletable property"));
+                }
             }
             "yield" => {
+                if !matches!(self.context.kind, Kind::Generator | Kind::AsyncGenerator) {
+                    return Err(self.lex.error("generator context"));
+                }
                 self.lex.advance()?;
-                self.lex.eat("*")?;
-                if !self.lex.line_break && !matches!(self.lex.token, ";" | "}" | "") {
+                let delegated = !self.lex.line_break && self.lex.eat("*")?;
+                if delegated
+                    || (!self.lex.line_break
+                        && !matches!(self.lex.token, ";" | "}" | "" | "," | ")" | "]" | ":"))
+                {
                     self.expression(1)?;
                 }
             }
@@ -630,13 +821,14 @@ impl<'a> Parser<'a> {
                 "(" => {
                     self.list("(", ")")?;
                 }
-                "." => {
-                    self.lex.advance()?;
-                    self.lex.name()?;
-                }
-                "?." => {
-                    self.lex.advance()?;
-                    if !matches!(self.lex.token, "[" | "(") {
+                "." | "?." => {
+                    let optional = self.lex.advance()? == "?.";
+                    if self.lex.token == "#" {
+                        self.private_use()?;
+                        shape = PrivateAccess;
+                        continue;
+                    }
+                    if !optional || !matches!(self.lex.token, "[" | "(") {
                         self.lex.name()?;
                     }
                 }
@@ -656,16 +848,24 @@ impl<'a> Parser<'a> {
                         plan.keep_inferred_name(mark);
                     }
                     self.lex.advance()?;
+                    let previous = self.context;
+                    self.context.kind = if matches!(shape, AsyncParameters(_)) {
+                        Kind::Async
+                    } else {
+                        Kind::Plain
+                    };
+                    self.context.returning = true;
                     self.scope(true, shape.binds(), |p| {
                         if let Some(plan) = &mut p.lex.plan {
                             plan.parameters(mark);
                         }
                         if p.lex.token == "{" {
-                            p.block()
+                            p.function_body(true)
                         } else {
                             p.expression(1).map(|_| ())
                         }
                     })?;
+                    self.context = previous;
                     if min > 0 {
                         return Ok(Other);
                     }

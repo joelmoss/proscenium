@@ -91,6 +91,23 @@ const probes = [
   ['jsx text', `<><X.Button data-x="import('no')">require('no'){/* gap */}</X.Button>{import('yes')}</>`, ['dynamic:yes']],
   ['jsx expression', `const node = <X {...props} child={<Y onClick={() => import('lazy')} />} />`, ['dynamic:lazy']],
   ['labelled loop', `again: do { if (ok) break again; import('x') } while (busy)`, ['dynamic:x']],
+  ['class field', `class Controller { #view = import('view') }`, ['dynamic:view']],
+  ['class initialization', `export default class extends mix(require("base")) {
+    [require("key")] = import("value")
+    static { require("setup") }
+    async #load() { return import("next") }
+  }`, ['require:base', 'require:key', 'dynamic:value', 'require:setup', 'dynamic:next']],
+  ['class scopes', `const Controller = class require { static view = require("hidden") };
+    class View {
+      static { var require = local; require("local") }
+      run(require) { require("parameter") }
+      render() { return require("view") }
+    }
+    require("outside")`, ['require:view', 'require:outside']],
+  ['class declaration shadows require', `require('early'); class require { load() { require('late') } }`, []],
+  ['method parameter scope', `class C {
+    read(input = require('default')) { var require = local; return require(input) }
+  }`, ['require:default']],
   ['numeric division', `const n = .5 / require('half') + 1.3e-2 + 0x1f`, ['require:half']],
   ['invalid number', `const bad = 1abc`, null],
   ['malformed import', `import {x from 'oops'`, null],
@@ -106,7 +123,6 @@ const boundaries = [
   ['folded argument', `import('./a' + '.js')`],
   ['computed alternatives', `require(flag ? 'a' : 'b')`],
   ['unicode identifier', `const café = () => import('coffee')`],
-  ['class field', `class Controller { #view = import('view') }`],
   ['duplicate binding', `let a; let a;`],
   ['invalid arrow', `const f = (1) => 2`],
 ]
@@ -201,6 +217,44 @@ const expressionProbe = {
 }
 
 const scopeProbes = [
+  [`function create(value, property) {
+      const Parent = class { constructor(input) { this.input = input } };
+      const Child = class Named extends Parent {
+        #stored = value;
+        static { var value = 10; this.seed = value; }
+        get [property]() { return this.#stored + this.input }
+        set [property](next) { this.#stored = next }
+        async read() { return [this[property], Named.seed, Child === Named] }
+      };
+      return Child;
+    }
+    const Item = create(3, 'count');
+    const instance = new Item(2);
+    const before = instance.count;
+    instance.count = 7;
+    export default [before, ...await instance.read()]`, [5, 9, 10, true]],
+  [`function create(value) {
+      return class {
+        read(initial = value, other = 9) {
+          var value = 20, other;
+          return [initial, value, other];
+        }
+      }
+    }
+    const Item = create(7);
+    export default new Item().read()`, [7, 20, 9]],
+  [`class Outer {
+      read() {
+        const host = this;
+        return new class {
+          #local = 4;
+          get #item() { return host.#value + this.#local }
+          result() { return this.#item }
+        }().result();
+      }
+      #value = 6;
+    }
+    export default new Outer().read()`, 10],
   [`function run(outer) {
       const read = () => outer;
       let inner;
@@ -270,12 +324,14 @@ async function candidates(groups) {
   const names = `function run() {
     const handleClick = () => 1;
     const handleChange = function () {};
-    return [handleClick.name, handleChange.name];
+    const Controller = class {};
+    const Parent = class Named {};
+    return [handleClick.name, handleChange.name, Controller.name, Parent.name];
   } export default run()`
   const [named] = run('flyrail', JSON.stringify([{ source: names, path: 'names.js' }]), 0, 'both')
   for (const mode of ['readable', 'compact']) {
     const mod = await import(`data:text/javascript;base64,${Buffer.from(named[mode]).toString('base64')}`)
-    assert.deepEqual(mod.default, ['handleClick', 'handleChange'])
+    assert.deepEqual(mod.default, ['handleClick', 'handleChange', 'Controller', 'Named'])
   }
   const invalid = 'const icon = <i>☃</b>'
   const [diagnostic] = run('flyrail', JSON.stringify([{ source: invalid, path: 'mismatch.jsx' }]))

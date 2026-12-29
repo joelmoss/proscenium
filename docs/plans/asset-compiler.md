@@ -769,3 +769,65 @@ categories for local files. It includes the source of generated failures for rep
 ```sh
 bundle exec ruby bench.rb flyrail --differential --samples 9 --json tmp/flyrail-differential.json
 ```
+
+## Native classes in Flyrail
+
+The [class parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/members.rs)
+keeps declarations, expressions, inheritance, fields, methods and static blocks in source
+order. The browser runs [class initialisation](https://tc39.es/ecma262/#sec-runtime-semantics-classdefinitionevaluation).
+Flyrail does not turn fields into constructor assignments or private names into helper calls.
+It resolves forward references to private names, checks accessor pairs and distinguishes
+a method's parameter defaults from its body. Object literals share the method parser.
+
+### Application coverage
+
+We repeated the previous trial on the same eight checkouts. A pass means Flyrail transformed
+the complete file and both outputs parsed as modules. We did not execute application code.
+
+| Valid local modules | Before | With classes | Total |
+| --- | ---: | ---: | ---: |
+| JavaScript | 392 | 689 | 689 |
+| JSX | 662 | 694 | 736 |
+| All | 1054 | 1383 | 1425 |
+
+All 329 gains were new passes. No previously accepted valid file regressed. Six checkouts
+passed in full. The other two had 42 JSX rejections. The first error was an unsupported
+entity in 37 files and an attribute the parser could not read in five. Fixing the first
+error may expose another. One more input failed the reference module parse and is not
+in the table.
+
+### Behaviour and errors
+
+The [differential driver](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+now requires all 113 dedicated class programs to execute and all 90 invalid class heads
+and elements to fail. Both outputs matched V8 on the class programs, including computed
+names, static initialisation, inheritance and private access. All 86 generated JSX component
+cases ran, including the 12 that previously failed to parse.
+
+One wider case exposed a compact printing difference. Adding a value to `class {}` coerced
+the class to a string. Removing the space before `{` changed the result. The printer now
+keeps a word separator there. This does not guarantee identical `Function.prototype.toString()`
+results for arbitrary minified programs.
+
+Both outputs matched the references on all 1,921 JavaScript and 1,930 JSX programs that
+ran. Across all 10,376 inputs, Flyrail rejected 268 of 7,272 valid modules and accepted
+973 of 3,104 invalid ones, down from 1,494. It still accepted all 53 invalid assignment
+targets, 10 of 48 invalid bindings and 45 of 101 invalid cases in the module family.
+The separate runs passed 34 dependency probes, 72 scope checks and 12 Chromium checks.
+
+### Native time with the larger sample
+
+| Input | Programs | Source bytes | Flyrail readable ms | Oxc readable ms | Flyrail compact ms | Oxc compact ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| JavaScript | 1920 | 439032 | 3.740 | 3.899 | 3.930 | 4.372 |
+| JSX | 1930 | 1839688 | 12.030 | 14.249 | 12.218 | 19.533 |
+
+These are nine sample medians using the command above. The batches grew, so comparing
+their totals with the earlier run would not measure the cost of class support. On the
+unchanged fixtures with `--jsx --samples 24`, readable JavaScript took 42.15 µs in Flyrail
+and 40.32 µs in Oxc. Compact JSX took 44.34 µs and 76.07 µs respectively. Neither trial
+measures Rails request time, bundling or tree shaking.
+
+**Next experiment:** close the JSX entity and attribute gaps, then run the same checkouts
+again. Treat assignment target and module validation as separate correctness work before
+using Flyrail in an application.
