@@ -23,9 +23,59 @@ pub(super) struct Reachable {
     pub live: Vec<bool>,
     pub imports: Vec<(usize, Target)>,
     pub exports: Option<Vec<(String, Target)>>,
+    // Class indices whose heritage must still be evaluated if the class is dead.
+    guards: Vec<usize>,
 }
 
-pub(super) fn trace(graph: &[Module<'_>]) -> Result<Vec<Reachable>, String> {
+// A completed class has a non-writable, non-configurable prototype data property.
+// Ordinary functions do not have that guarantee. Visit the actual evaluation order,
+// including statement order within a module, so a cycle never proves an early read safe.
+fn heritage(
+    graph: &[Module<'_>],
+    order: &[usize],
+    uses: &mut [Reachable],
+    pending: &mut Vec<Target>,
+) {
+    let mut initialized = HashSet::new();
+    for &id in order {
+        let unit = &graph[id].unit;
+        if unit.records.isolated {
+            continue;
+        }
+        let slots = &unit.sites.names;
+        for (index, class) in unit.records.classes.iter().enumerate() {
+            if let Some(base) = &class.base {
+                let slot = slots.get(base).copied();
+                let target = slot.map(|slot| {
+                    uses[id]
+                        .imports
+                        .iter()
+                        .find(|(local, _)| *local == slot)
+                        .map_or(Target::Slot(id, slot), |&(_, target)| target)
+                });
+                if !matches!(target, Some(Target::Slot(owner, binding)) if initialized.contains(&(owner, binding)))
+                {
+                    // Keep the original extends expression, not just the read: it can throw
+                    // or invoke a proxy's prototype trap. Methods and instance fields need
+                    // not keep their own dependencies alive until the class itself is used.
+                    if class.body.is_empty() {
+                        pending.push(Target::Slot(id, slots[&class.name]));
+                    } else {
+                        uses[id].guards.push(index);
+                        if let Some(slot) = slot {
+                            pending.push(Target::Slot(id, slot));
+                        }
+                    }
+                }
+            }
+            if !class.written {
+                initialized.insert((id, slots[&class.name]));
+            }
+        }
+    }
+}
+
+pub(super) fn trace(graph: &[Module<'_>], order: &[usize]) -> Result<Vec<Reachable>, String> {
     let mut result = Vec::with_capacity(graph.len());
     let mut pending = vec![Target::Namespace(0)];
     let mut seen = HashSet::new();
@@ -74,6 +124,7 @@ pub(super) fn trace(graph: &[Module<'_>]) -> Result<Vec<Reachable>, String> {
         result.push(reachable);
     }
 
+    heritage(graph, order, &mut result, &mut pending);
     while let Some(root) = pending.pop() {
         match root {
             Target::Slot(id, slot) => {
@@ -101,12 +152,26 @@ pub(super) fn trace(graph: &[Module<'_>]) -> Result<Vec<Reachable>, String> {
 
 // Apply the same sorted deletions to text, patch offsets and source positions.
 // Keep the original source and offsets intact for sourcesContent and stacks.
-pub(super) fn prune(unit: &mut Unit, live: &[bool]) -> usize {
+pub(super) fn prune(unit: &mut Unit, uses: &mut Reachable) -> (usize, usize) {
     let sites = &mut unit.sites;
     let mut dead = std::mem::take(&mut sites.parts);
-    dead.retain(|part| !live[sites.patches[part.patches.start].1]);
+    for &index in &uses.guards {
+        let class = &unit.records.classes[index];
+        dead[class.part].bytes = class.body.clone();
+    }
+    dead.retain(|part| !uses.live[sites.patches[part.patches.start].1]);
     if dead.is_empty() {
-        return 0;
+        return (0, 0);
+    }
+    // Give a surviving header a slot without tracing the now discarded body.
+    let mut trimmed = 0;
+    for &index in &uses.guards {
+        let class = &unit.records.classes[index];
+        let slot = sites.names[&class.name];
+        if !uses.live[slot] {
+            uses.live[slot] = true;
+            trimmed += 1;
+        }
     }
     let mut text = std::mem::take(&mut unit.body).into_bytes();
     let mut cursor = 0;
@@ -144,5 +209,5 @@ pub(super) fn prune(unit: &mut Unit, live: &[bool]) -> usize {
     sites.reserved.retain_mut(|(at, _)| reserved(at));
     let mut locations = filter();
     unit.locations.retain_mut(|point| locations(&mut point[0]));
-    dead.len()
+    (dead.len() - trimmed, trimmed)
 }

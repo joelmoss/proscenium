@@ -2613,3 +2613,74 @@ include name collisions, escaped globals, reexports and local declarations
 whose removal could turn an ordinary string into a strict mode directive.
 The differential counts were unchanged on 10,387 inputs. All 48 dependency
 probes, 96 scope probes and 12 Chromium checks passed.
+
+## Superclass effects across modules
+
+Flyrail now drops unused methods and instance fields from `Toast` while
+keeping the superclass check. The remaining declaration takes 33 bytes
+instead of 295. Each of the two larger React bundles saved 114 bytes
+after gzip. React and its JSX runtime remain outside the bundles.
+
+### What can disappear
+
+The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/members.rs)
+records named module classes whose bodies can be skipped. The
+[linker](../../benchmarks/flyrail/trials/javascript/src/linker/scope/shake.rs)
+follows imports and reexports to the defining binding. It checks classes in
+module evaluation order and in statement order within each module.
+
+* For an unused class with an eligible body, Flyrail removes the entire
+  declaration if its base is an earlier eligible class with no writes.
+  The class constructor has a fixed `prototype` data property. A cycle
+  alone does not prove that the base has initialized.
+* For an unknown base named by an identifier, Flyrail keeps the declaration
+  with an empty body. The engine still reads the binding, checks the
+  superclass and reads its `prototype` at the original point in evaluation.
+  A proxy trap can run and an invalid superclass can throw. Imports used
+  only by discarded methods no longer keep those bindings alive.
+* Flyrail keeps used classes intact. It also keeps classes with computed
+  keys, static blocks, static field initializers or complex superclass
+  expressions. A superclass expression can expose a closure over the class
+  itself. Ordinary functions do not qualify as known class constructors
+  because their `prototype` property can be reassigned.
+
+See ECMAScript [ClassDefinitionEvaluation](https://tc39.es/ecma262/multipage/ecmascript-language-functions-and-classes.html#sec-runtime-semantics-classdefinitionevaluation)
+and [MakeConstructor](https://tc39.es/ecma262/multipage/ordinary-and-exotic-objects-behaviours.html#sec-makeconstructor).
+The React fixture exports `HostReact.Component` from a host adapter.
+Flyrail cannot prove its value from this graph. It does not assume that
+anything named `Component` is a safe superclass.
+
+### Sizes and times
+
+JavaScript bytes after gzip level 9. The previous binary is `92afe40d13`.
+The `--keep-names` column measures a different esbuild option, not a
+guarantee that the tools preserve exactly the same names.
+
+| Entry | Previous Flyrail | Flyrail | Default esbuild | esbuild `--keep-names` |
+| --- | ---: | ---: | ---: | ---: |
+| Inbox | 1,853 | 1,739 | 1,577 | 1,786 |
+| Shop | 2,289 | 2,175 | 1,953 | 2,194 |
+| Pricing | 425 | 425 | 519 | 572 |
+
+Median milliseconds over 14 native builds per tool on the Apple M5 Pro.
+The timings include startup and reading and writing files, including maps.
+Neither Three.js entry changed in raw or compressed size.
+
+| Entry | Previous Flyrail | Flyrail | Default esbuild |
+| --- | ---: | ---: | ---: |
+| Inbox | 4.16 | 4.17 | 8.95 |
+| Shop | 4.26 | 4.32 | 9.06 |
+| Pricing | 2.97 | 2.97 | 7.45 |
+| Three.js, full | 150.28 | 154.67 | 227.34 |
+| Three.js, four names | 146.55 | 140.92 | 217.31 |
+
+Run `bundle exec ruby bench.rb flyrail --shake --samples 14 --json tmp/classes.json`
+with `FLYRAIL_BEFORE` pointing to the previous release binary. Set
+`FLYRAIL_THREE` as above for the two large graphs. The `trimmed` count
+records discarded class bodies separately from whole declarations.
+
+All workloads passed. The [linker probes](../../benchmarks/flyrail/trials/javascript/link.mjs)
+matched 56 executions against native modules, rejected 16 graphs and
+verified four source positions. The differential counts matched the
+previous run across 10,387 inputs. The 48 dependency probes, 96 scope
+probes and 12 Chromium checks passed.

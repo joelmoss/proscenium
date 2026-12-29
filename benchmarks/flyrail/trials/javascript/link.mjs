@@ -237,6 +237,106 @@ const cases = [
     'child.js': `function updated() { return 42 } export function next() { next = updated; return 1 }`,
   }, probe: '[B.first, B.relay(), B.relay.name]' },
 
+  { name: 'dead class chain follows named, default and star reexports in evaluation order', files: {
+    'entry.js': `
+      import { Panel as Root } from './barrel.js';
+      class DiscardedLeaf extends Root { label = log.push('instance'); method() { return 'dead-leaf' } }
+      export const value = 42;`,
+    'barrel.js': `export * from './panel.js';`,
+    'panel.js': `
+      import Parent from './base.js';
+      log.push('panel');
+      export class Panel extends Parent { method() { return 'dead-panel' } }`,
+    'base.js': `log.push('base'); export default class BaseView { render() { return 'dead-base' } }`,
+  }, probe: 'B.value', absent: ['DiscardedLeaf', 'BaseView', 'Panel', 'dead-leaf', 'dead-panel', 'dead-base'] },
+
+  { name: 'an opaque base keeps prototype reads but not dead methods or their imports', files: {
+    'entry.js': `
+      import { Component } from './host.js'; import { helper } from './helper.js';
+      log.push('before');
+      class Wrapper extends Component {
+        initialized = log.push('instance');
+        render() { return helper('dead-render') }
+      }
+      class DeadChild extends Wrapper { #value = 'dead-child' }
+      log.push('after'); export const result = 1;`,
+    'host.js': `
+      export const Component = new Proxy(class {}, {
+        get(target, key) { log.push('read:' + String(key)); return target[key] }
+      });`,
+    'helper.js': `log.push('helper'); export function helper(value) { return ['dead-dependency', value] }`,
+  }, probe: 'B.result', absent: ['DeadChild', 'dead-child', 'dead-dependency', 'dead-render', 'instance'] },
+
+  { name: 'a used derived class retains its ancestry and fields', files: {
+    'entry.js': `
+      import { Middle } from './middle.js';
+      class Leaf extends Middle { suffix = 'leaf'; text() { return super.text() + this.suffix } }
+      export const value = new Leaf().text();`,
+    'middle.js': `import { Base } from './base.js'; export class Middle extends Base {
+      text() { return super.text() + 'middle:' }
+    }`,
+    'base.js': `export class Base { prefix = 'base:'; text() { return this.prefix } }`,
+  }, probe: 'B.value' },
+
+  { name: 'an unused class must still fail across a cycle', throws: 'ReferenceError', files: {
+    'entry.js': `import './early.js'; export class Later {}`,
+    'early.js': `import { Later } from './entry.js'; log.push('early'); class Early extends Later { run() { return 'dead-early' } }`,
+  }, absent: ['dead-early'] },
+
+  { name: 'a later class in the same module is not initialized', throws: 'ReferenceError', files: {
+    'entry.js': `class Unused extends Later { method() {} } class Later {}`,
+  } },
+
+  { name: 'a superclass reassigned by an exported function is not stable', throws: 'TypeError', files: {
+    'entry.js': `import { Base as Parent, invalidate } from './base.js'; invalidate(); class Dead extends Parent { field = 'dead-field' }`,
+    'base.js': `export class Base {} export function invalidate() { Base = () => 1; log.push('changed') }`,
+  }, absent: ['dead-field'] },
+
+  { name: 'writes through a destructuring alias disqualify an earlier class', throws: 'TypeError', files: {
+    'entry.js': `import { View } from './base.js'; class Dead extends View {}`,
+    'base.js': `export class View {} ({ next: View } = { next: 3 })`,
+  } },
+
+  { name: 'loop assignment invalidates an imported class proof', throws: 'TypeError', files: {
+    'entry.js': `import { View } from './base.js'; class Dead extends View { render() { return 'dead-loop' } }`,
+    'base.js': `export class View {} for (View of [1]) log.push('assigned');`,
+  }, absent: ['dead-loop'] },
+
+  { name: 'an unused subclass of a namespace must still throw', throws: 'TypeError', files: {
+    'entry.js': `import * as ns from './base.js'; class Dead extends ns { constructor() { super('dead-ns') } }`,
+    'base.js': `export class View {}`,
+  }, absent: ['dead-ns'] },
+
+  { name: 'an entry namespace keeps a reexported class live', files: {
+    'entry.js': `export * as ui from './view.js'`,
+    'view.js': `import { Component } from './host.js'; export class Button extends Component {
+      render() { return 'button:' + this.value }
+    }`,
+    'host.js': `export const Component = class { value = 9 }`,
+  }, probe: 'new B.ui.Button().render()' },
+
+  { name: 'a function prototype can be a primitive', throws: 'TypeError', files: {
+    'entry.js': `import { Base } from './base.js'; class Dead extends Base { method() { return 'dead-method' } }`,
+    'base.js': `export function Base() {} Base.prototype = 42;`,
+  }, absent: ['dead-method'] },
+
+  { name: 'an opaque superclass can throw while reading prototype', throws: 'RangeError', files: {
+    'entry.js': `import { Base } from './base.js'; class Dead extends Base { method() { return 'dead-proxy' } }`,
+    'base.js': `export const Base = new Proxy(class {}, { get() { log.push('prototype'); throw new RangeError() } });`,
+  }, absent: ['dead-proxy'] },
+
+  { name: 'computed keys, static initialization and complex heritage are observable', files: {
+    'entry.js': `
+      import { Base } from './base.js';
+      class Key extends Base { [log.push('computed')]() {} }
+      class Field extends Base { static value = log.push('field') }
+      class Block extends Base { static { log.push('block') } }
+      let inspect;
+      class Escapes extends (inspect = () => Escapes, Base) { method() { return 'kept' } }
+      export const value = new (inspect())().method();`,
+    'base.js': `export class Base {}`,
+  }, probe: 'B.value' },
+
   { name: 'a hoisted class keeps its inner name after reassignment', files: {
     'entry.js': `
       import { early, Model, rename } from './model.js';
@@ -670,6 +770,9 @@ async function checkMap() {
       }; export { inner };`,
     'lib/inner.js': `/* 😀 é */ export const mark = '𝐀☃'; export const literal = ['😀', 'marker-inner-literal'];
       function removed() { return 'removed before mapped stack' }
+      class RemovedBase {}
+      class RemovedLeaf extends RemovedBase { body() { return 'removed before mapped derived' } }
+      class Opaque extends Object { body() { return 'removed before mapped guard' } }
 
       export function inner(label = 'é😀') {
         const unused = /* @__PURE__ */ Boolean('removed before mapped call');

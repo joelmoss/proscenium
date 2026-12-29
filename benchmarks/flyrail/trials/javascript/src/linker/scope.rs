@@ -156,11 +156,14 @@ pub(super) fn emit<'a>(
         prefix: "$".repeat(dollars + 1),
         next: 0,
     };
-    let reachable = shake::trace(&graph)?;
+    let mut reachable = shake::trace(&graph, &order)?;
     let mut removed = 0;
+    let mut trimmed = 0;
     let mut scopes = Vec::with_capacity(graph.len());
-    for (module, uses) in graph.iter_mut().zip(&reachable) {
-        removed += shake::prune(&mut module.unit, &uses.live);
+    for (module, uses) in graph.iter_mut().zip(&mut reachable) {
+        let (whole, bodies) = shake::prune(&mut module.unit, uses);
+        removed += whole;
+        trimmed += bodies;
         scopes.push(Scope::new(module, uses, &mut names));
     }
     let namespace = names.fresh();
@@ -263,5 +266,6 @@ pub(super) fn emit<'a>(
         wrappers,
         namespaces,
         removed,
+        trimmed,
     })
 }

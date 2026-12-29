@@ -28,6 +28,16 @@ pub struct Records {
     pub anonymous_function: bool,
     pub runtime: Option<usize>,
     pub removable: Vec<Range<usize>>,
+    pub classes: Vec<Class>,
+}
+
+pub struct Class {
+    pub name: String,
+    pub base: Option<String>,
+    pub written: bool,
+    pub part: usize,
+    // Interior of the braces, converted from token positions to compact bytes by the printer.
+    pub body: Range<usize>,
 }
 
 // Each module can be parsed, compacted and released before its dependencies
@@ -92,6 +102,7 @@ pub struct Bundle<'a> {
     pub wrappers: usize,
     pub namespaces: usize,
     pub removed: usize,
+    pub trimmed: usize,
 }
 
 fn quote(s: &str) -> String {

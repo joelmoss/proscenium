@@ -132,6 +132,8 @@ impl<'a> Parser<'a> {
         let declaration = decl != Declaration::Expression;
         let start = self.lex.mark();
         let mut pure = true;
+        let mut base = None;
+        let mut body = 0..0;
         let named = !matches!(self.lex.token, "extends" | "{");
         if !named && declaration && decl != Declaration::Default {
             return Err(self.lex.error("class name"));
@@ -162,7 +164,6 @@ impl<'a> Parser<'a> {
                 }
             }
             let derived = p.lex.eat("extends")?;
-            pure &= !derived;
             if derived {
                 if matches!(
                     p.lex.token,
@@ -179,15 +180,24 @@ impl<'a> Parser<'a> {
                 ) {
                     return Err(p.lex.error("class heritage"));
                 }
-                p.expression(15)?;
+                // Only a bare name can be resolved without running user code. A complex
+                // expression can even leak a closure over the class's inner binding.
+                match p.expression(15)? {
+                    Shape::Name(name) => base = Some(name),
+                    _ => pure = false,
+                }
             }
             p.lex.expect("{")?;
+            body.start = p.lex.mark();
             p.private.push(PrivateScope::default());
             let mut constructor = false;
             while !p.lex.eat("}")? {
                 if !p.lex.eat(";")? {
                     p.class_element(derived, &mut constructor, &mut pure)?;
                 }
+            }
+            if outer.is_some() {
+                body.end = p.lex.mark() - 1;
             }
             // Private declarations can follow a use, including a use in a nested class.
             let scope = p.private.pop().unwrap();
@@ -203,10 +213,18 @@ impl<'a> Parser<'a> {
             }
             Ok(())
         })?;
-        if let Some((_, at)) = outer {
+        if let Some((name, at)) = outer {
             let plan = self.lex.plan.as_mut().unwrap();
             plan.generated(";", at);
             if pure {
+                let records = plan.link.as_mut().unwrap();
+                records.classes.push(crate::linker::Class {
+                    name: name.to_owned(),
+                    base: base.map(str::to_owned),
+                    written: false,
+                    part: records.removable.len(),
+                    body,
+                });
                 plan.removable(start - 1);
             }
         }

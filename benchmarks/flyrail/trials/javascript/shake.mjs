@@ -81,6 +81,7 @@ async function measure({ name, files, check }) {
         assert.ok(bundle.code === code, `${name}: file and memory builds disagree`)
         assert.ok(JSON.stringify(bundle.map) === await readFile(`${path}.map`, 'utf8'), `${name}: maps disagree`)
         row.removed = bundle.removed
+        row.trimmed = bundle.trimmed
         row.modules = bundle.modules
         if (jsx) assert.ok(row.removed > 0)
       }
