@@ -93,14 +93,14 @@ function empty() {
 // not proof that the class caused a rejection, so classify the parser's first diagnostic.
 function rejection(message, source) {
   if (message.startsWith('unsupported non-ASCII')) return 'non-ASCII token'
-  if (message.startsWith('unsupported JSX entity')) return 'JSX entity'
+  if (message.startsWith('unsupported JSX surrogate')) return 'JSX surrogate'
   const match = message.match(/^expected (.+?) at byte (\d+)/)
   if (!match) return 'other'
   const [, expected, offset] = match
   const before = Buffer.from(source).subarray(0, Number(offset)).toString()
   const keyword = before.match(/\b(class|get|set|async)\s*$/)?.[1]
   if (keyword) return `after ${keyword}`
-  const labels = ['end of statement', 'expression', 'identifier', 'name', 'object key', '}', ')', ']', ':', '(', '{', '=>']
+  const labels = ['end of statement', 'expression', 'identifier', 'JSX identifier', 'name', 'object key', '}', ')', ']', ':', '(', '{', '=>']
   if (labels.includes(expected)) return `expected ${expected}`
   return 'other'
 }
@@ -227,6 +227,11 @@ for (const [name, family] of Object.entries(results.js.families)) {
   if (name.startsWith('class/')) assert.equal(family.executed, family.valid, name)
   if (name.startsWith('invalid/class-')) assert.equal(family.acceptedInvalid, 0, name)
 }
+
+for (const [name, family] of Object.entries(results.jsx.families)) {
+  if (family.valid) assert.equal(family.executed, family.valid, name)
+}
+assert.equal(results.jsx.families['jsx-invalid-elements'].acceptedInvalid, 0, 'invalid JSX elements')
 
 // This is a coverage experiment, not yet a parser acceptance gate. But a successful transform
 // must produce executable code with the same observations, or the run fails with the report.

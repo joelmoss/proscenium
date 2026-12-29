@@ -147,6 +147,7 @@ dependencies = [
  "oxc_transformer",
  "serde",
  "serde_json",
+ "unicode-id-start",
 ]
 
 [[package]]

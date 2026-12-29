@@ -415,7 +415,7 @@ impl<'a> Plan<'a> {
 }
 
 fn separate(a: u8, b: u8) -> bool {
-    let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$');
+    let word = |c: u8| !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$');
     // Without the gap in `/x/ instanceof RegExp`, the keyword becomes regexp flags.
     // Keep a separator between a word and an opening brace, including anonymous class
     // headers. Class source can be observed by implicit coercion to a string.

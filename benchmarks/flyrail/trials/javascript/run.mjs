@@ -90,6 +90,13 @@ const probes = [
   ['import binding', `import { load as require } from 'custom'; require('hidden')`, ['static:custom']],
   ['jsx text', `<><X.Button data-x="import('no')">require('no'){/* gap */}</X.Button>{import('yes')}</>`, ['dynamic:yes']],
   ['jsx expression', `const node = <X {...props} child={<Y onClick={() => import('lazy')} />} />`, ['dynamic:lazy']],
+  ['jsx attribute comments', `const node = <X
+    // import("ignore")
+    title /* require("ignore") */ = "/* literal */"
+    icon=<Él view={import('icon')} />
+    action=<>go &raquo; {require('next')}</>
+  />`, ['dynamic:icon', 'require:next']],
+  ['unicode identifier', `const café = () => import('coffee')`, ['dynamic:coffee']],
   ['labelled loop', `again: do { if (ok) break again; import('x') } while (busy)`, ['dynamic:x']],
   ['class field', `class Controller { #view = import('view') }`, ['dynamic:view']],
   ['class initialization', `export default class extends mix(require("base")) {
@@ -122,7 +129,6 @@ const boundaries = [
   ['dead branch', `if (false) require('dead')`],
   ['folded argument', `import('./a' + '.js')`],
   ['computed alternatives', `require(flag ? 'a' : 'b')`],
-  ['unicode identifier', `const café = () => import('coffee')`],
   ['duplicate binding', `let a; let a;`],
   ['invalid arrow', `const f = (1) => 2`],
 ]

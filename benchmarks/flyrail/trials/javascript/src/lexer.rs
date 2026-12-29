@@ -18,14 +18,38 @@ pub struct Lexer<'a> {
 }
 
 pub fn identifier(s: &str) -> bool {
-    matches!(
-        s.as_bytes().first(),
-        Some(b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_')
-    )
+    match s.as_bytes().first() {
+        Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$') => true,
+        Some(128..) => unicode_id_start::is_id_start_unicode(s.chars().next().unwrap()),
+        _ => false,
+    }
 }
 
 fn word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+// Both lexical goals use IdentifierPart. Only JSX admits a hyphen after the first character.
+pub fn identifier_len(s: &str, jsx: bool) -> usize {
+    if !identifier(s) {
+        return 0;
+    }
+    let mut i = s.chars().next().unwrap().len_utf8();
+    while let Some(&b) = s.as_bytes().get(i) {
+        if word(b) || (jsx && b == b'-') {
+            i += 1;
+        } else if !b.is_ascii() {
+            let c = s[i..].chars().next().unwrap();
+            if !matches!(c, '\u{200c}' | '\u{200d}') && !unicode_id_start::is_id_continue_unicode(c)
+            {
+                break;
+            }
+            i += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    i
 }
 
 fn number(bytes: &[u8]) -> Result<usize> {
@@ -81,6 +105,7 @@ fn operator(bytes: &[u8]) -> usize {
         [b'!', b'=', b'=', ..] => 3,
         [a, b'=', ..] if b"!%=<>+-*/&|^".contains(a) => 2,
         [a, b, ..] if a == b && b"<>+-*&|?".contains(a) => 2,
+        [b'?', b'.', b'0'..=b'9', ..] => 1, // conditional followed by a decimal literal
         [b'=', b'>', ..] | [b'?', b'.', ..] => 2,
         _ => 1,
     }
@@ -139,67 +164,75 @@ impl<'a> Lexer<'a> {
                 self.size - rest.len() - old.len(),
             );
         }
-        self.line_break = false;
-        loop {
-            let s = self.rest;
-            let bytes = s.as_bytes();
-            let Some(&first) = bytes.first() else {
-                self.token = "";
-                return Ok(old);
-            };
-            let len = match first {
-                b' ' | b'\t' | b'\n' | b'\r' | 11 | 12 => {
-                    self.line_break |= matches!(first, b'\r' | b'\n');
-                    self.rest = &s[1..];
-                    continue;
-                }
-                0xe2 if s.starts_with(['\u{2028}', '\u{2029}']) => {
-                    self.line_break = true;
-                    self.rest = &s[3..];
-                    continue;
-                }
-                b'/' if s.starts_with("//") => {
-                    self.rest = &s[s.find(LINE_ENDS).unwrap_or(s.len())..];
-                    continue;
-                }
-                b'/' if s.starts_with("/*") => {
-                    let (comment, rest) = s[2..].split_once("*/").ok_or("unclosed comment")?;
-                    self.line_break |= comment.contains(LINE_ENDS);
-                    self.rest = rest;
-                    continue;
-                }
-                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => {
-                    let mut i = 1;
-                    while i < bytes.len() && word(bytes[i]) {
-                        i += 1;
-                    }
-                    i
-                }
-                b'0'..=b'9' => number(bytes)?,
-                b'.' if bytes.get(1).is_some_and(u8::is_ascii_digit) => number(bytes)?,
-                b'\'' | b'"' => {
-                    let mut i = 1;
-                    loop {
-                        match bytes.get(i) {
-                            Some(c) if *c == first => break i + 1,
-                            Some(b'\\') => i += 2,
-                            Some(b'\n' | b'\r') | None => return Err("unclosed string".into()),
-                            _ => i += 1,
-                        }
-                    }
-                }
-                128.. => {
+        self.skip_trivia()?;
+        let s = self.rest;
+        let bytes = s.as_bytes();
+        let Some(&first) = bytes.first() else {
+            self.token = "";
+            return Ok(old);
+        };
+        let len = match first {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 128.. => {
+                let n = identifier_len(s, false);
+                if n == 0 {
                     return Err(format!(
                         "unsupported non-ASCII token at byte {}",
                         self.size - s.len()
                     ));
                 }
-                _ => operator(bytes),
-            };
-            self.gap = &rest[..rest.len() - s.len()];
-            (self.token, self.rest) = s.split_at(len);
-            return Ok(old);
+                n
+            }
+            b'0'..=b'9' => number(bytes)?,
+            b'.' if bytes.get(1).is_some_and(u8::is_ascii_digit) => number(bytes)?,
+            b'\'' | b'"' => {
+                let mut i = 1;
+                loop {
+                    match bytes.get(i) {
+                        Some(c) if *c == first => break i + 1,
+                        Some(b'\\') => i += 2,
+                        Some(b'\n' | b'\r') | None => return Err("unclosed string".into()),
+                        _ => i += 1,
+                    }
+                }
+            }
+            _ => operator(bytes),
+        };
+        self.gap = &rest[..rest.len() - s.len()];
+        (self.token, self.rest) = s.split_at(len);
+        Ok(old)
+    }
+
+    // In a JSX tag whitespace and comments separate tokens, but the next token may be a
+    // quoted attribute, not a JavaScript string. Don't read past the trivia.
+    pub fn skip_trivia(&mut self) -> Result<()> {
+        self.line_break = false;
+        while let Some(&first) = self.rest.as_bytes().first() {
+            let s = self.rest;
+            match first {
+                b' ' | b'\t' | b'\n' | b'\r' | 11 | 12 => {
+                    self.line_break |= matches!(first, b'\r' | b'\n');
+                    self.rest = &s[1..];
+                }
+                128.. => {
+                    let c = s.chars().next().unwrap();
+                    if c != '\u{feff}' && (!c.is_whitespace() || c == '\u{85}') {
+                        break;
+                    }
+                    self.line_break |= matches!(c, '\u{2028}' | '\u{2029}');
+                    self.rest = &s[c.len_utf8()..];
+                }
+                b'/' if s.starts_with("//") => {
+                    self.rest = &s[s.find(LINE_ENDS).unwrap_or(s.len())..];
+                }
+                b'/' if s.starts_with("/*") => {
+                    let (comment, rest) = s[2..].split_once("*/").ok_or("unclosed comment")?;
+                    self.line_break |= comment.contains(LINE_ENDS);
+                    self.rest = rest;
+                }
+                _ => break,
+            }
         }
+        Ok(())
     }
 
     pub fn eat(&mut self, token: &str) -> Result<bool> {

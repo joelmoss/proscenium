@@ -831,3 +831,57 @@ measures Rails request time, bundling or tree shaking.
 **Next experiment:** close the JSX entity and attribute gaps, then run the same checkouts
 again. Treat assignment target and module validation as separate correctness work before
 using Flyrail in an application.
+
+## JSX text and attributes in Flyrail
+
+**Both outputs parsed for every valid module in all eight checkouts.** The same survey
+now passes 689 of 689 JavaScript files and 736 of 736 JSX files. One additional file
+still fails the reference ES module parse. We did not execute private code, resolve its
+imports or build the applications.
+
+The 37 entity failures needed more than the six names in the first parser. The
+[JSX grammar](https://github.com/facebook/jsx/blob/main/spec.emu) uses the
+[252 HTML 4 names](https://www.w3.org/TR/1999/REC-html401-19991224/sgml/entities.html),
+not the full HTML 5 list. Flyrail also recognises `&apos;` like both reference compilers.
+A separate probe put all 253 names in both a quoted attribute and a child. Both outputs,
+Oxc and esbuild produced the same characters. Unknown names stay literal, `&amp;lt;`
+decodes only once and strings inside JavaScript expressions do not undergo JSX decoding.
+
+The other five files had lint comments inside start tags. The
+[JSX parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/jsx.rs) now skips
+comments between tokens in a tag but keeps comment text in quoted attributes and children.
+It accepts elements and fragments as attribute values and checks tag and attribute names
+separately. Component names and JavaScript bindings share Unicode identifier rules.
+
+### Execution and validation
+
+All 2,096 valid generated JSX programs ran, up from 1,930. Both forms agreed with Oxc
+and esbuild in every case. The [driver](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+now requires that result and rejection of all 292 malformed element cases. Flyrail still
+accepted 38 invalid JSX programs involving expressions or how an element was used.
+
+Across the 10,376 inputs, 30 valid modules still failed to transform. Both forms matched
+the references on all 4,020 generated programs that ran. Flyrail accepted 922 of 3,104
+invalid inputs, down from 973. It rejected 52 more malformed JSX inputs but accepted
+[one additional identifier](https://github.com/tc39/test262-parser-tests/blob/0e808c74fbec780646434cad17bb22dc52461003/fail/c060a3014ad24dfd.js).
+Flyrail and Oxc use [Unicode 18 tables](https://github.com/oxc-project/unicode-id-start/blob/main/CHANGELOG.md)
+and accepted U+2B81E. Node 26.15.1 reported Unicode 17 and rejected it. We kept the
+runtime's verdict. The separate runs passed 36 dependency probes, 72 scope checks and
+12 Chromium checks.
+
+### Native time
+
+| Input | Programs | Source bytes | Flyrail readable ms | Oxc readable ms | Flyrail compact ms | Oxc compact ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| JavaScript | 1923 | 439214 | 3.801 | 3.726 | 4.008 | 4.253 |
+| JSX | 2096 | 1972912 | 12.871 | 14.114 | 13.061 | 19.468 |
+
+These are medians of nine samples on the larger common batches. On the unchanged
+`--jsx --samples 24` fixtures, Flyrail's compact JSX median rose from 44.34 to 47.45 µs.
+Oxc took 75.74 µs. Readable JavaScript took 44.16 µs in Flyrail and 39.56 µs in Oxc.
+The application coverage gain did not make every transform faster.
+
+**Next experiment:** reject invalid assignment targets, including destructuring,
+updates and JSX in assignment positions. Require the valid equivalents to keep their
+results in both modes. The current parser accepts all 53 invalid assignment targets in
+the JavaScript family.

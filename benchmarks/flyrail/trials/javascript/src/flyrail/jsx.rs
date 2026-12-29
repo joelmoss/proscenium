@@ -1,7 +1,9 @@
 use super::Parser;
 use crate::emit::{Helper, Role, Text};
-use crate::lexer::{LINE_ENDS, Result};
+use crate::lexer::{LINE_ENDS, Result, identifier_len};
 use std::borrow::Cow;
+
+mod entities;
 
 // JSX whitespace differs from both HTML and JS strings. Only trim the edges adjacent to
 // line breaks. A single space between an expression and another element is significant.
@@ -29,54 +31,90 @@ fn child_text(raw: &str) -> Cow<'_, str> {
     Cow::Owned(text)
 }
 
+// Unrecognised references are literal text. Scan only the candidate after each '&' so
+// many ampersands without a semicolon still take linear time. Never decode a result twice.
 fn decode(value: Cow<'_, str>) -> Result<Cow<'_, str>> {
-    if !value.contains('&') {
+    let mut text = String::new();
+    let mut copied = 0;
+    for (at, _) in value.match_indices('&') {
+        let after = &value[at + 1..];
+        let len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'#')
+            .count();
+        if after.as_bytes().get(len) != Some(&b';') {
+            continue;
+        }
+        let name = &after[..len];
+        let c = if let Some(number) = name.strip_prefix('#') {
+            let (digits, base) = number.strip_prefix('x').map_or((number, 10), |s| (s, 16));
+            let Ok(code) = u32::from_str_radix(digits, base) else {
+                continue;
+            };
+            if code > 0x10ffff {
+                continue;
+            }
+            char::from_u32(code).ok_or_else(|| format!("unsupported JSX surrogate &{name};"))?
+        } else {
+            let Some(c) = entities::named(name) else {
+                continue;
+            };
+            c
+        };
+        if copied == 0 {
+            text.reserve(value.len());
+        }
+        text.push_str(&value[copied..at]);
+        text.push(c);
+        copied = at + len + 2;
+    }
+    if copied == 0 {
         return Ok(value);
     }
-    let mut text = String::new();
-    let mut tail = value.as_ref();
-    while let Some((before, after)) = tail.split_once('&') {
-        text.push_str(before);
-        if let Some((name, rest)) = after.split_once(';')
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
-        {
-            let c = match name {
-                "amp" => '&',
-                "gt" => '>',
-                "lt" => '<',
-                "quot" => '"',
-                "apos" => '\'',
-                "nbsp" => '\u{a0}',
-                _ => {
-                    let code = if let Some(hex) = name.strip_prefix("#x") {
-                        u32::from_str_radix(hex, 16).ok()
-                    } else {
-                        name.strip_prefix('#').and_then(|s| s.parse().ok())
-                    };
-                    code.and_then(char::from_u32)
-                        .ok_or_else(|| format!("unsupported JSX entity &{name};"))?
-                }
-            };
-            text.push(c);
-            tail = rest;
-        } else {
-            text.push('&');
-            tail = after;
-        }
-    }
-    text.push_str(tail);
+    text.push_str(&value[copied..]);
     Ok(Cow::Owned(text))
 }
 
 impl<'a> Parser<'a> {
-    fn jsx_name(&mut self) -> &'a str {
+    fn jsx_identifier(&mut self) -> Result<()> {
+        let len = identifier_len(self.lex.rest, true);
+        if len == 0 {
+            return Err(self.lex.error("JSX identifier"));
+        }
+        self.lex.rest = &self.lex.rest[len..];
+        Ok(())
+    }
+
+    fn jsx_name(&mut self, tag: bool) -> Result<&'a str> {
         let s = self.lex.rest;
-        let len = s
-            .bytes()
-            .take_while(|c| c.is_ascii_alphanumeric() || b"_$.:-".contains(c))
-            .count();
-        self.lex.rest = &s[len..];
-        &s[..len]
+        if tag && s.starts_with('>') {
+            return Ok(""); // fragment
+        }
+        self.jsx_identifier()?;
+        if let Some(rest) = self.lex.rest.strip_prefix(':') {
+            self.lex.rest = rest;
+            self.jsx_identifier()?;
+        } else if tag {
+            while let Some(rest) = self.lex.rest.strip_prefix('.') {
+                self.lex.rest = rest;
+                self.jsx_identifier()?;
+            }
+        }
+        let name = &s[..s.len() - self.lex.rest.len()];
+        if name.contains('.') && name.contains('-') {
+            return Err(self.lex.error("JSX member name"));
+        }
+        Ok(name)
+    }
+
+    fn tag_end(&mut self) -> Result<()> {
+        self.lex.skip_trivia()?;
+        self.lex.rest = self
+            .lex
+            .rest
+            .strip_prefix('>')
+            .ok_or_else(|| self.lex.error(">"))?;
+        Ok(())
     }
 
     fn emit(&mut self, s: &'static str, offset: usize) {
@@ -102,7 +140,9 @@ impl<'a> Parser<'a> {
 
     pub(super) fn element(&mut self, offset: usize, gap: &'a str) -> Result<()> {
         self.lex.token = "";
-        let name = self.jsx_name();
+        self.lex.skip_trivia()?;
+        let name_at = self.lex.size - self.lex.rest.len();
+        let name = self.jsx_name(true)?;
         let call = self.lex.mark();
         if let Some(plan) = &mut self.lex.plan {
             plan.push(Text::Runtime(Helper::Jsx), gap, offset);
@@ -112,13 +152,13 @@ impl<'a> Parser<'a> {
             } else if !name.contains('.')
                 && (name.as_bytes()[0].is_ascii_lowercase() || name.contains(['-', ':']))
             {
-                plan.push(Text::Quoted(Cow::Borrowed(name)), "", offset + 1);
+                plan.push(Text::Quoted(Cow::Borrowed(name)), "", name_at);
             } else {
                 let root = name.split('.').next().unwrap();
-                plan.push(Text::Source(root), "", offset + 1);
+                plan.push(Text::Source(root), "", name_at);
                 plan.role(Role::Reference);
                 if name != root {
-                    plan.generated(&name[root.len()..], offset + 1 + root.len());
+                    plan.generated(&name[root.len()..], name_at + root.len());
                 }
             }
             plan.generated(", {", offset);
@@ -127,10 +167,11 @@ impl<'a> Parser<'a> {
         let mut key = None;
         let mut spread = false;
         let closed = loop {
-            self.lex.rest = self.lex.rest.trim_start();
+            self.lex.skip_trivia()?;
             let at = self.lex.size - self.lex.rest.len();
-            if let Some(rest) = self.lex.rest.strip_prefix("/>") {
+            if let Some(rest) = self.lex.rest.strip_prefix('/') {
                 self.lex.rest = rest;
+                self.tag_end()?;
                 break true;
             }
             if let Some(rest) = self.lex.rest.strip_prefix('>') {
@@ -148,10 +189,7 @@ impl<'a> Parser<'a> {
                 spread = true;
                 continue;
             }
-            let attr = self.jsx_name();
-            if attr.is_empty() {
-                return Err("expected JSX attribute".into());
-            }
+            let attr = self.jsx_name(false)?;
             // In React 18 the config key takes precedence over the separate key argument.
             // Keep a key following a spread in the config so the last written value wins.
             let separate = attr == "key" && !spread;
@@ -177,10 +215,16 @@ impl<'a> Parser<'a> {
                 self.emit(": ", at);
                 props = true;
             }
-            if let Some(value) = self.lex.rest.trim_start().strip_prefix('=') {
-                let value = value.trim_start();
+            self.lex.skip_trivia()?;
+            if let Some(rest) = self.lex.rest.strip_prefix('=') {
+                self.lex.rest = rest;
+                self.lex.skip_trivia()?;
+                let value = self.lex.rest;
                 let origin = self.lex.size - value.len();
-                if let Some(rest) = value.strip_prefix('{') {
+                if let Some(rest) = value.strip_prefix('<') {
+                    self.lex.rest = rest;
+                    self.element(origin, "")?;
+                } else if let Some(rest) = value.strip_prefix('{') {
                     self.lex.rest = rest;
                     self.lex.advance()?;
                     self.container(false)?;
@@ -210,15 +254,11 @@ impl<'a> Parser<'a> {
             let at = self.lex.size - raw.len();
             if let Some(rest) = raw.strip_prefix("</") {
                 self.lex.rest = rest;
-                if self.jsx_name() != name {
+                self.lex.skip_trivia()?;
+                if self.jsx_name(true)? != name {
                     return Err(format!("mismatched closing tag for {name} at byte {at}"));
                 }
-                self.lex.rest = self
-                    .lex
-                    .rest
-                    .trim_start()
-                    .strip_prefix('>')
-                    .ok_or("expected >")?;
+                self.tag_end()?;
                 break;
             }
             let pos = raw.find(['<', '{']).ok_or("unclosed JSX element")?;
