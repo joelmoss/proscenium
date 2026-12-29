@@ -1,6 +1,7 @@
 // Trial only. Tokens borrow the input. The parser annotates identifier roles, so the printer
 // never has to infer a declaration from the spelling of a word or parse JavaScript again.
 use crate::lexer::{Names, matches_key};
+use crate::linker::{Binding as Export, Records, Unit};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -13,6 +14,7 @@ pub enum Role {
     Class,
     Var,
     Fixed,
+    Import,
 }
 
 #[derive(Clone, Copy)]
@@ -25,6 +27,7 @@ pub enum Helper {
 pub enum Text<'a> {
     Source(&'a str),
     Boolean(bool),
+    Default,
     Generated(&'a str),
     Quoted(Cow<'a, str>),
     Runtime(Helper),
@@ -48,6 +51,7 @@ const INITIALIZER: u8 = 2;
 const SEMICOLON: u8 = 4;
 const OMIT: u8 = 8;
 const CHECK_GAP: u8 = 16;
+const IMPORT_READ: u8 = 32;
 
 struct Scope {
     parent: usize,
@@ -153,6 +157,7 @@ const MAX_RETAINED_BYTES: usize = 128 * 1024;
 pub struct TokenBuffer<'a>(Vec<Token<'a>>);
 
 pub struct Plan<'a> {
+    pub link: Option<Box<Records>>,
     source: &'a str,
     tokens: Vec<Token<'a>>,
     scopes: Vec<Scope>,
@@ -175,6 +180,7 @@ impl<'a> Plan<'a> {
         let TokenBuffer(mut tokens) = buffer;
         tokens.reserve_exact(source.len() / 4);
         Ok(Self {
+            link: None,
             source,
             tokens,
             scopes: vec![Scope {
@@ -193,6 +199,52 @@ impl<'a> Plan<'a> {
             preserved: HashSet::new(),
             bindings: 0,
             references: 0,
+        })
+    }
+
+    pub fn erase_from(&mut self, start: usize) {
+        for token in &mut self.tokens[start..] {
+            token.flags |= OMIT;
+        }
+    }
+
+    pub fn anonymous_default(&mut self, at: usize, function: bool) {
+        let link = self.link.as_mut().unwrap();
+        link.exports.insert("default".into(), Export::Default);
+        link.anonymous_function = function;
+        self.push(Text::Default, "", at);
+    }
+
+    pub fn anonymous_class(&mut self, at: usize) {
+        self.anonymous_default(at, false);
+        let last = self.tokens.len() - 1;
+        self.tokens.swap(last - 1, last);
+    }
+
+    pub fn linked(mut self) -> Result<Unit, String> {
+        if self.direct_eval {
+            return Err("direct eval can access unrewritten import names".into());
+        }
+        let records = self.link.as_mut().unwrap();
+        if self.used.contains(&true) {
+            let dep = records.requests.len();
+            records.requests.push("react/jsx-runtime".into());
+            records.runtime = Some(dep);
+            for (i, name) in ["jsx", "jsxs", "Fragment"].iter().enumerate() {
+                if self.used[i] {
+                    let import = Export::Named(dep, name.to_string());
+                    self.helpers[i] = Cow::Owned(format!("(0,{})", records.expression(&import)));
+                    self.aliases[i] = None;
+                    records.imports.insert(format!("*{name}*"), import);
+                }
+            }
+        }
+        let mut locations = Vec::new();
+        let body = self.print(true, Some(&mut locations));
+        Ok(Unit {
+            records: *self.link.take().unwrap(),
+            body,
+            locations,
         })
     }
 
@@ -364,6 +416,17 @@ impl<'a> Plan<'a> {
             let preserved = std::mem::take(&mut self.preserved);
             self.preserved = preserved.into_iter().map(|n| identifiers.get(n)).collect();
         }
+        if let Some(link) = &mut self.link
+            && identifiers.escaped()
+        {
+            while identifiers.contains(&link.prefix)
+                || identifiers.contains(&format!("{}n", link.prefix))
+                || identifiers.contains(&format!("{}d", link.prefix))
+                || self.source.contains(&link.prefix)
+            {
+                link.prefix.push('$');
+            }
+        }
         let mut taken = [false; 128];
         for t in &mut self.tokens {
             if let Text::Runtime(h) = t.text {
@@ -379,7 +442,7 @@ impl<'a> Plan<'a> {
                     let target = t.binding_scope(&self.scopes);
                     let scope = &mut self.scopes[target];
                     scope.declarations = scope.declarations.saturating_add(1);
-                    if !matches!(t.role, Role::Fixed | Role::Class)
+                    if !matches!(t.role, Role::Fixed | Role::Class | Role::Import)
                         && name.len() > 1
                         && !self.preserved.contains(name)
                     {
@@ -477,6 +540,10 @@ impl<'a> Plan<'a> {
                     if t.role == Role::Var && matches!(role, Role::Lexical | Role::Class) {
                         return Err(format!("conflicting var {name} at byte {}", t.offset));
                     }
+                    if role == Role::Import {
+                        t.flags |= IMPORT_READ;
+                        t.text = Text::Source(name);
+                    }
                     t.replacement = replacement;
                     if t.role == Role::Reference {
                         self.references += 1;
@@ -500,7 +567,7 @@ impl<'a> Plan<'a> {
     // Locations are generated byte -> original byte pairs for this experiment, not a v3 map.
     pub fn print(&self, compact: bool, mut locations: Option<&mut Vec<[usize; 2]>>) -> String {
         let mut out = String::with_capacity(self.source.len() + 128);
-        if self.used.contains(&true) {
+        if self.link.is_none() && self.used.contains(&true) {
             out.push_str("import {");
             for (i, name) in ["jsx", "jsxs", "Fragment"].iter().enumerate() {
                 if !self.used[i] {
@@ -519,6 +586,12 @@ impl<'a> Plan<'a> {
                 "} from \"react/jsx-runtime\";\n"
             });
         }
+        let imports = self.link.as_ref().map(|link| {
+            link.imports
+                .iter()
+                .map(|(name, b)| (name.as_str(), link.expression(b)))
+                .collect::<HashMap<_, _>>()
+        });
         for (i, t) in self.tokens.iter().enumerate() {
             if let Text::Layout(indent) = t.text {
                 if !compact {
@@ -552,6 +625,7 @@ impl<'a> Plan<'a> {
                 let next = match &t.text {
                     Text::Runtime(_) => b'$',
                     Text::Boolean(_) => b'!',
+                    Text::Default => b'c',
                     Text::Source(s) | Text::Generated(s) => {
                         s.as_bytes().first().copied().unwrap_or(b' ')
                     }
@@ -579,7 +653,7 @@ impl<'a> Plan<'a> {
             }
             match &t.text {
                 Text::Source(s) => {
-                    if compact && t.replacement != 0 {
+                    if compact && (t.replacement != 0 || t.flags & IMPORT_READ != 0) {
                         if t.flags & SHORTHAND != 0 {
                             // A colon after a plain __proto__ would set the prototype.
                             if matches_key(s, "__proto__") == Ok(true) {
@@ -589,9 +663,42 @@ impl<'a> Plan<'a> {
                                 out.push(':');
                             }
                         }
-                        out.push(char::from(t.replacement));
+                        if t.flags & IMPORT_READ != 0 {
+                            // Strip the receiver for calls and tags, even through parentheses.
+                            // Keep a reference elsewhere: a write to an import must throw at
+                            // evaluation, not turn the whole bundle into a syntax error.
+                            let expr = &imports.as_ref().unwrap()[*s];
+                            let next = self.tokens[i + 1..].iter().find(|token| {
+                                token.flags & OMIT == 0
+                                    && !matches!(token.text, Text::Source(")") | Text::Layout(_))
+                            });
+                            if next.is_some_and(|token| {
+                                matches!(token.text,Text::Source(s)
+                                if matches!(s, "(" | "?.") || s.starts_with('`'))
+                            }) {
+                                out.push_str("(0,");
+                                out.push_str(expr);
+                                out.push(')');
+                            } else {
+                                out.push_str(expr);
+                            }
+                        } else {
+                            out.push(char::from(t.replacement));
+                        }
                     } else {
                         out.push_str(s);
+                    }
+                }
+                Text::Default => {
+                    let link = self.link.as_ref().unwrap();
+                    if link.anonymous_function {
+                        out.push(' ');
+                        out.push_str(&link.prefix);
+                        out.push('d');
+                    } else {
+                        out.push_str("const ");
+                        out.push_str(&link.prefix);
+                        out.push_str("d={default:");
                     }
                 }
                 Text::Boolean(value) => out.push_str(match (compact, value) {

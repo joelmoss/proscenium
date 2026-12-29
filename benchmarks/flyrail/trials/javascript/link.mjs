@@ -1,0 +1,649 @@
+// Benchmark only. Link synthetic static module graphs and compare the executed bundle with V8's own
+// module linker. Every input is written or generated here, so reports hold no application source.
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { SourceMap } from 'node:module'
+import { availableParallelism, platform, tmpdir } from 'node:os'
+import { join, posix, resolve } from 'node:path'
+import { SourceTextModule, createContext, runInContext } from 'node:vm'
+import * as esbuild from 'esbuild'
+import { build, run } from './run.mjs'
+
+const root = resolve(import.meta.dirname, '../../../..')
+const cli = join(root, 'tmp/flyrail-js/release', platform() === 'win32' ? 'flyrail-js.exe' : 'flyrail-js')
+const cores = availableParallelism()
+const timeout = 5000
+
+const attempt = `export const attempt = read => { try { return read() } catch (error) { return error.name } }`
+const state = `log.push('state'); export let count = 1; export const bump = (by = 1) => { count += by; return count }`
+
+// The first file is the entry. Modules append to a global log; the probe then reads the entry
+// namespace B in strict code. `reference` replaces a source which V8 cannot parse.
+const cases = [
+  { name: 'shared state through a diamond', files: {
+    'entry.js': `
+      import { left } from './left.js'; import { right } from './right.js'; import { count, bump } from './state.js';
+      log.push(['entry', count]); export { left, right, count, bump };`,
+    'left.js': `import { bump, count } from './state.js'; log.push(['left', bump()]); export const left = () => count;`,
+    'right.js': `import { bump as raise, count as total } from './state.js'; log.push(['right', raise(2)]); export { total as right };`,
+    'state.js': state,
+  }, probe: `[B.count, B.left(), B.right, B.bump(5), B.count, B.left(), B.right]` },
+
+  { name: 'cyclic hoisted functions', files: {
+    'entry.js': `
+      import { odd, early, before } from './odd.js';
+      export function even(n) { return n === 0 || odd(n - 1) }
+      export var assigned = 'set'; log.push(['entry', before]); export { early, odd };`,
+    'odd.js': `
+      import { even, assigned } from './entry.js';
+      export const early = [typeof even, even(0)]; export const before = assigned;
+      export function odd(n) { return n !== 0 && even(n - 1) }
+      export const later = () => assigned; log.push(['odd', odd(3)]);`,
+  }, probe: `[B.even(6), B.odd(6), B.early, B.assigned]` },
+
+  { name: 'hoisted anonymous default function', files: {
+    'entry.js': `
+      import { early } from './peer.js'; export { early };
+      export default function (n) { return this === undefined ? n * 2 : 'bound' }`,
+    'peer.js': `import twice from './entry.js'; export const early = twice(21); log.push(early);`,
+  }, probe: `[B.early, B.default(4), typeof B.default]` },
+
+  { name: 'self import', files: {
+    'entry.js': `
+      import * as self from './entry.js'; import { one as alias } from './entry.js';
+      export let one = 1; export const step = () => { one += 1; return [self.one, alias, one] }; export { self };`,
+  }, probe: `[B.step(), B.step(), B.self.self === B.self, B.self.one]` },
+
+  { name: 'namespace identity and live reads', files: {
+    'entry.js': `
+      import * as direct from './state.js'; import { state as first } from './first.js';
+      import { state as second } from './second.js'; import * as wrapper from './first.js';
+      const key = 'count';
+      const write = () => { try { direct[key] = 90; return 'written' } catch (error) { return error.name } };
+      export const same = [direct === first, first === second, wrapper.state === direct];
+      export const read = () => [direct.count, first[key], second?.count, wrapper.state.count, key in direct, 'none' in direct];
+      export { first as state, write }; export const keys = Object.keys(direct);
+      const { count: copied } = direct; export { copied };`,
+    'first.js': `export * as state from './state.js';`,
+    'second.js': `import * as state from './state.js'; export { state };`,
+    'state.js': state,
+  }, probe: `[B.same, B.read(), B.state.bump(4), B.read(), B.write(), B.state.count, B.keys, B.copied]` },
+
+  { name: 'aliases and star re-exports', files: {
+    'entry.js': `
+      import * as all from './relay.js'; import { renamed as alias, 'quoted name' as quoted, own } from './relay.js';
+      export * from './relay.js'; export { alias, quoted, own as 'own name' };
+      export const keys = Object.keys(all); export const missing = ['shared' in all, 'default' in all, all.shared];`,
+    'relay.js': `
+      export * from './a.js'; export * from './b.js'; export const own = 'relay';
+      export { default as 'quoted name', onlyA as renamed } from './a.js';`,
+    'a.js': `export const shared = 'a', onlyA = 'A'; export default 'a default';`,
+    'b.js': `export const shared = 'b', onlyB = 'B', own = 'b own';`,
+  }, probe: `[B.alias, B.quoted, B['own name'], B.keys, B.missing, B.onlyA, B.onlyB, B.own]` },
+
+  { name: 'one binding through two stars, and a star cycle', files: {
+    'entry.js': `
+      import { same, change } from './both.js'; import * as cycle from './p.js';
+      change(); export { same }; export const names = Object.keys(cycle); export { fromP, fromQ } from './q.js';`,
+    'both.js': `export * from './one.js'; export * from './two.js';`,
+    'one.js': `export * from './origin.js';`,
+    'two.js': `export { same, change } from './origin.js';`,
+    'origin.js': `export let same = 'before'; export const change = () => { same = 'after' };`,
+    'p.js': `export * from './q.js'; export const fromP = 'p';`,
+    'q.js': `export * from './p.js'; export const fromQ = 'q';`,
+  }, probe: `[B.same, B.names, B.fromP, B.fromQ]` },
+
+  { name: 'default exports', files: {
+    'entry.js': `
+      import snapshot, { change as changeValue } from './value.js'; import live, { change as changeLive } from './live.js';
+      import run, { swap } from './function.js'; import Kind from './class.js'; import { default as Named } from './named.js';
+      import arrow from './arrow.js';
+      const before = [snapshot, live, run()]; changeValue(); changeLive(); swap();
+      export const values = [before, snapshot, live, run(), new Kind().read(), Kind.kind, new Named().self(), arrow(3)];
+      export default values.length`,
+    'value.js': `let value = 1; export default value; export const change = () => { value = 2 };`,
+    'live.js': `let value = 1; export { value as default }; export const change = () => { value = 2 };`,
+    'function.js': `export default function run() { return 'first' } export function swap() { run = () => 'second' }`,
+    'class.js': `export default class { static kind = 'kind'; #value = 5; read() { return this.#value } }`,
+    'named.js': `export default class Named { self() { return this instanceof Named } }`,
+    'arrow.js': `export default (value, by = value) => value * by`,
+  }, probe: `[B.values, B.default]` },
+
+  { name: 'evaluation order', files: {
+    'entry.js': `
+      log.push('entry'); import './a.js'; export { late } from './late.js'; import './b.js'; import './a.js';
+      import * as again from './b.js'; export * from './star.js'; log.push(Object.keys(again).length);`,
+    'a.js': `import './deep/c.js'; log.push('a');`,
+    'b.js': `log.push('b');`,
+    'deep/c.js': `import '../b.js'; import './d.js'; log.push('c');`,
+    'deep/d.js': `import '../a.js'; log.push('d');`,
+    'late.js': `log.push('late'); export const late = true;`,
+    'star.js': `log.push('star');`,
+  }, probe: `B.late` },
+
+  { name: 'shadowing, shorthand and colliding names', files: {
+    'entry.js': `
+      import { value, make, read as fetch } from './one.js'; import { value as other, read } from './two.js';
+      const local = 'entry local', FlyrailBundle = 'entry bundle';
+      const nested = (value = 'default', { other: inner = value } = {}) => { const read = { value, inner }; return { ...read, other } };
+      const block = () => { const seen = [value]; { let value = 'block'; seen.push({ value }) } return seen };
+      const caught = () => { try { throw 'thrown' } catch (value) { return { value } } };
+      const loop = () => { const out = []; for (const value of [1, 2]) out.push(() => value); return out.map(f => f()) };
+      const hoist = () => { const early = typeof read; var read = 'var'; return [early, read] };
+      export const all = [{ value, other, local, FlyrailBundle }, nested(), nested('given', { other: 'x' }), block(), caught(),
+        loop(), hoist(), make('made'), { fetch: fetch(), read: read(), value: { value } }];`,
+    'one.js': `
+      const local = 'one local'; export const value = 'one';
+      export const make = value => { const inner = local; return { value, inner, local } }; export const read = () => ({ local, value });`,
+    'two.js': `const local = 'two local'; export const value = 'two'; export function read() { return { local, value } }`,
+  }, probe: `B.all` },
+
+  { name: 'free globals beside renamed bindings', files: {
+    'entry.js': `
+      import './globals.js'; import { names } from './names.js'; import * as builtins from './builtins.js';
+      const first = 'first', second = 'second', third = 'third';
+      export const result = [first, second, third, a, b, c, e, t, $, _, typeof missing, names, builtins.Object, Object.keys({ kept: 1 })];`,
+    'globals.js': `for (const name of ['a', 'b', 'c', 'e', 't', '$', '_']) globalThis[name] = 'global ' + name;`,
+    'names.js': `const a = 'module a', b = 'module b', $ = 'module $'; export const names = { a, b, $, c, t };`,
+    'builtins.js': `const Object = 'local Object', Symbol = 'local Symbol'; export { Object, Symbol };`,
+  }, probe: `B.result` },
+
+  { name: 'receiver of imported calls', files: {
+    'entry.js': `
+      import who, { receiver, box } from './receiver.js'; import * as ns from './receiver.js';
+      const top = this, arrow = () => this;
+      export const calls = [receiver(), receiver\`tag\`, (0, receiver)(), receiver?.(), who(), top === undefined, arrow() === undefined];
+      export const kept = [ns.self() === ns, box.self() === box, (box.self)() === box, new receiver() instanceof receiver];`,
+    'receiver.js': `
+      export function receiver() { return this === undefined } export default receiver;
+      export function self() { return this } export const box = { self };`,
+  }, probe: `[B.calls, B.kept]` },
+
+  { name: 'writes to imports fail when evaluated', files: {
+    'entry.js': `
+      import { count, bump } from './state.js'; import * as ns from './state.js';
+      import { attempt } from './attempt.js';
+      const failures = [() => count++, () => count = 2, () => ns = 1, () => ({ count } = { count: 3 })].map(attempt);
+      export const result = [failures, count, ns.count, bump(), count];`,
+    'state.js': state,
+    'attempt.js': attempt,
+  }, probe: 'B.result' },
+
+  { name: 'wrapper names and escaped identifiers', files: {
+    'entry.js': String.raw`
+      import { counter as c\u006funt, add } from './state.js';
+      const $$ = 8, $$$n = 2, \u0024\u0024\u0024\u0024d = 3;
+      export default [typeof N, typeof I, typeof G, $$, $$$n, $$$$d, count, (add)(), count]`,
+    'state.js': `export let counter = 0; export function add() { if (this === undefined) counter++; return counter }`,
+  }, probe: 'B.default' },
+
+  { name: 'exported patterns and writes', files: {
+    'entry.js': `
+      import { x, z, rest, index, item, unset, run, numbers } from './patterns.js';
+      const before = [x, z, rest, index, item, unset]; run();
+      export const result = [before, [x, z, rest, index, item, unset], [...numbers(3)]]; export * from './patterns.js';`,
+    'patterns.js': `
+      export let { x, y: [, z = 'fallback'], ...rest } = { x: 1, y: [2], more: 3 };
+      export let index = 0, item, unset;
+      export function run() {
+        for (index = 5; index < 8; index++); for (item of ['p', 'q']); x **= 2; --x;
+        ({ x: z, ...rest } = { x: 'assigned', other: 4 }); unset ??= [index++, ++index];
+      }
+      export function* numbers(count) { while (count) yield count-- }`,
+  }, probe: `[B.result, B.x, B.z, B.rest, B.index, B.item, B.unset]` },
+
+  { name: 'module joins without semicolons', files: {
+    'entry.js': `import './one.js'\nimport './two.js'\nimport './three.js'\nimport './four.js'\nexport const done = true // end`,
+    'one.js': `const value = () => log.push('one')\nvalue() // trailing comment`,
+    'two.js': `(function () { log.push(['two', this === undefined]) })()\nconst last = log`,
+    'three.js': `[1, 2].forEach(n => log.push(n))\nlet text = 'x' /* open */`,
+    'four.js': `'use strict';\n/x/.test('x') && log.push('four')`,
+  }, probe: `B.done` },
+
+  { name: 'Unicode', files: {
+    'entry.js': String.raw`
+      import { café, 𝐀 as bold, 'имя ☃' as named, text } from './größe.js';
+      export { café, bold as '😀' }; export const all = { café, bold, named, text, '𝐀': '\u{1f600}' };`,
+    'größe.js': String.raw`
+      const caf\u00e9 = 'coffee ☕'; const 𝐀 = '𝐀'; const имя = 'снег'; export { café, 𝐀, имя as 'имя ☃' };
+      export const text = ['\u2028', '😀'.length, ${'`é ${имя}`'}, /^.$/u.test('😀')];`,
+  }, probe: `[B.café, B['😀'], B.all]` },
+
+  { name: 'caught reads before initialization', files: {
+    'entry.js': `
+      import { early, retry } from './peer.js';
+      export const later = 'ready'; export class Later {} export let slow = 1; export default 40 + 2;
+      log.push('entry'); export { early, retry };`,
+    'peer.js': `
+      import { attempt } from './attempt.js'; import value, { later, Later, slow } from './entry.js'; import * as ns from './entry.js';
+      const reads = [() => later, () => typeof later, () => new Later() instanceof Later, () => slow, () => value, () => ns.later];
+      export const early = reads.map(attempt); export const retry = () => reads.map(attempt); log.push('peer');`,
+    'attempt.js': attempt,
+  }, probe: `[B.early, B.retry()]` },
+
+  { name: 'uncaught read before initialization', throws: 'ReferenceError', files: {
+    'entry.js': `import './first.js'; import './peer.js'; export const later = 1; log.push('unreachable');`,
+    'first.js': `log.push('first');`,
+    'peer.js': `import { later } from './entry.js'; log.push('peer'); export const now = later + 1; log.push('unreachable');`,
+  } },
+
+  { name: 'bare identifiers and JSX', files: {
+    'app/entry.jsx': `
+      import { label } from '../label.js'; import scoped from '@scope/kit/index.js'; import { answer } from 'answer';
+      const jsx = 'local jsx'; export const view = <section id="a"><b>{label}</b>{scoped}</section>; export { jsx, answer };`,
+    'label.js': `export const label = 'label';`,
+    '@scope/kit/index.js': `export { default } from './part.js';`,
+    '@scope/kit/part.js': `export default 'scoped';`,
+    answer: `export const answer = 42;`,
+    'react/jsx-runtime': `
+      export const Fragment = 'fragment'; export const jsx = (type, props, key) => ({ type, props, key });
+      export const jsxs = (type, props, key) => ({ type, props, key, several: true });`,
+  }, reference: { 'app/entry.jsx': `
+      import { jsx as one, jsxs as several } from 'react/jsx-runtime';
+      import { label } from '../label.js'; import scoped from '@scope/kit/index.js'; import { answer } from 'answer';
+      const jsx = 'local jsx'; export { jsx, answer };
+      export const view = several('section', { id: 'a', children: [one('b', { children: label }), scoped] });`,
+  }, probe: `[B.view, B.jsx, B.answer]` },
+
+  { name: 'no exports', files: { 'entry.js': `log.push('ran')` }, probe: `null` },
+]
+
+// V8 must refuse to link each of these too.
+const broken = [
+  ['missing relative module', { 'entry.js': `import './absent.js'` }],
+  ['missing bare module', { 'entry.js': `import value from 'absent'; export { value }` }],
+  ['missing nested module', { 'entry.js': `import './a.js'`, 'a.js': `export * from './absent.js'` }],
+  ['missing export', { 'entry.js': `import { none } from './a.js'; log.push(none)`, 'a.js': `export const some = 1` }],
+  ['missing unused export', { 'entry.js': `import { none } from './a.js'`, 'a.js': `export const some = 1` }],
+  ['missing re-export', { 'entry.js': `export { none } from './a.js'`, 'a.js': `export const some = 1` }],
+  ['default through a star', { 'entry.js': `import value from './a.js'; log.push(value)`,
+    'a.js': `export * from './b.js'`, 'b.js': `export default 1` }],
+  ['ambiguous named import', { 'entry.js': `import { same } from './relay.js'; log.push(same)`,
+    'relay.js': `export * from './a.js'; export * from './b.js'`, 'a.js': `export const same = 1`, 'b.js': `export const same = 1` }],
+  ['ambiguous named re-export', { 'entry.js': `export { same as other } from './relay.js'`,
+    'relay.js': `export * from './a.js'; export * from './b.js'`, 'a.js': `export let same`, 'b.js': `export let same` }],
+  ['circular re-export', { 'entry.js': `export { x } from './a.js'`, 'a.js': `export { x } from './entry.js'` }],
+]
+
+// Valid modules, but outside one synchronous closed script.
+const unsupported = [
+  ['top-level await', { 'entry.js': `export const value = await 1` }],
+  ['top-level await in a dependency', { 'entry.js': `import './a.js'`, 'a.js': `for await (const x of []) log.push(x)` }],
+  ['dynamic import', { 'entry.js': `import './a.js'; export const load = () => import('./a.js')`, 'a.js': `log.push('a')` }],
+  ['import.meta', { 'entry.js': `export const url = () => import.meta.url` }],
+  ['module arguments', { 'entry.js': `export const f = () => typeof arguments` }],
+  ['direct eval', { 'entry.js': `export const f = () => eval('1')` }],
+]
+
+// Differences here are reported, not asserted: the contract does not promise exotic objects or names.
+const boundaryFiles = {
+  'entry.js': `import * as inner from './other.js'; export { inner }; export { read as second } from './other.js';
+    export let value = 1; export function read() {} export default function () {}`,
+  'other.js': `export let value = 2; export function read() {}`,
+}
+const boundaries = [
+  ['entry namespace tag', `Object.prototype.toString.call(B)`],
+  ['inner namespace tag', `Object.prototype.toString.call(B.inner)`],
+  ['entry has null prototype', `Object.getPrototypeOf(B) === null`],
+  ['inner has null prototype', `Object.getPrototypeOf(B.inner) === null`],
+  ['entry is extensible', `Object.isExtensible(B)`],
+  ['inner is extensible', `Object.isExtensible(B.inner)`],
+  ['entry descriptor', `Object.keys(Object.getOwnPropertyDescriptor(B, 'value')).sort().join()`],
+  ['anonymous default name', `B.default.name`],
+  ['colliding function names', `[B.read.name, B.second.name].join()`],
+]
+
+const list = files => Object.entries(files).map(([path, source]) => ({ path, source }))
+
+function sandbox() {
+  const context = createContext({})
+  runInContext('globalThis.log = []', context)
+  return context
+}
+
+async function link(files) {
+  const context = sandbox()
+  const modules = new Map(files.map(({ path, source }) => [path, new SourceTextModule(source, { context, identifier: path })]))
+  const entry = modules.get(files[0].path)
+  await entry.link((name, parent) => {
+    const path = /^\.\.?\//.test(name) ? posix.join(posix.dirname(parent.identifier), name) : name
+    if (!modules.has(path)) throw new Error(`No module ${path}`)
+    return modules.get(path)
+  })
+  return { context, entry }
+}
+
+async function native(files) {
+  const { context, entry } = await link(files)
+  try {
+    await entry.evaluate({ timeout })
+  } catch (error) {
+    return { context, throws: error.name }
+  }
+  context.FlyrailBundle = entry.namespace
+  return { context }
+}
+
+function execute(code) {
+  const context = sandbox()
+  try {
+    runInContext(code, context, { filename: 'bundle.js', timeout })
+  } catch (error) {
+    return { context, throws: error.name }
+  }
+  return { context }
+}
+
+// Both sides run the same probe inside their own realm. Text avoids comparing realms' prototypes.
+function observe({ context, throws }, probe) {
+  if (throws) return { throws, log: JSON.parse(runInContext('JSON.stringify(log)', context)) }
+  return JSON.parse(runInContext(`(() => {
+    'use strict'
+    const B = FlyrailBundle
+    const show = (key, value) => value === undefined ? '~undefined' : typeof value === 'function' ? '~function' : value
+    const seen = { keys: Object.keys(B), value: ${probe}, log }
+    return JSON.stringify({ ...seen, globals: Object.keys(globalThis).sort() }, show)
+  })()`, context, { timeout }))
+}
+
+function bundle(files) {
+  const input = JSON.stringify(files)
+  const result = run('flyrail', input, 0, 'bundle', 1)
+  assert.deepEqual(run('flyrail', input, 0, 'bundle', 4), result, 'Worker count changed the bundle')
+  assert.equal(typeof result.code, 'string')
+  assert.equal(result.modules, files.length)
+  assert.equal(result.map.version, 3)
+  assert.ok(!result.code.includes('sourceMappingURL'))
+  const paths = new Set(files.map(file => file.path))
+  for (const source of result.map.sources) assert.ok(paths.has(source), `Unexpected map source ${source}`)
+  return result
+}
+
+async function checkCases() {
+  for (const { name, files, reference = {}, throws, probe } of cases) {
+    const expected = observe(await native(list({ ...files, ...reference })), probe)
+    assert.equal(expected.throws, throws, `${name}: unexpected native outcome`)
+    const { code } = bundle(list(files))
+    assert.deepEqual(observe(execute(code), probe), expected, name)
+  }
+}
+
+function assertRejected(name, files) {
+  let failure
+  try {
+    execFileSync(cli, ['flyrail', '0', 'bundle', '4'], { input: JSON.stringify(files), stdio: 'pipe' })
+  } catch (error) {
+    failure = error
+  }
+  assert.ok(failure, `${name}: accepted`)
+  // Rust exits with 101 after a panic, which is a crash and not a diagnosis.
+  assert.ok(failure.status > 0 && failure.status !== 101, `${name}: ${failure.message}`)
+  assert.equal(failure.stdout.length, 0, `${name}: wrote a result`)
+  assert.ok(failure.stderr.length, `${name}: no diagnostic`)
+}
+
+async function checkRejections() {
+  for (const [group, links] of [[broken, false], [unsupported, true]]) {
+    for (const [name, graph] of group) {
+      const files = list(graph)
+      const linked = await link(files).then(() => true, () => false)
+      assert.equal(linked, links, `${name}: unexpected native outcome`)
+      assertRejected(name, files)
+    }
+  }
+}
+
+// Zero-based position of an offset, with columns in UTF-16 units as in source maps and stacks.
+function position(text, offset) {
+  const before = text.slice(0, offset).split('\n')
+  return { line: before.length - 1, column: before.at(-1).length }
+}
+
+function frame(stack) {
+  const [, path, line, column] = stack.match(/(?:\(|at )([^()\n]+):(\d+):(\d+)\)?$/m)
+  return { path, line: line - 1, column: column - 1 }
+}
+
+function original(map, { line, column }) {
+  const entry = map.findEntry(line, column)
+  return { path: entry.originalSource, line: entry.originalLine, column: entry.originalColumn }
+}
+
+// Check literals by position, then let V8 report where errors were made in each version.
+async function checkMap() {
+  const files = list({
+    'entry.js': `import { inner } from './lib/inner.js';
+      const lines = \`☃
+        😀 \${inner.name}\`; export const text = ['é😀', 'marker-entry-literal', lines];
+      export const outer = () => { const snow = '☃😀'; return [snow, new Error('outer')][1] }; export { inner };`,
+    'lib/inner.js': `/* 😀 é */ export const mark = '𝐀☃'; export const literal = ['😀', 'marker-inner-literal'];
+
+      export function inner(label = 'é😀') { return label && new Error(label) }`,
+  })
+  const { code, map } = bundle(files)
+  const decoded = new SourceMap(map)
+  let checks = 0
+  for (const [marker, { path, source }] of [['marker-entry-literal', files[0]], ['marker-inner-literal', files[1]]]) {
+    assert.equal(code.split(marker).length, 2, `${marker} must appear once`)
+    // Start at the opening quote, where the literal's own token begins.
+    const generated = position(code, code.indexOf(marker) - 1)
+    assert.deepEqual(original(decoded, generated), { path, ...position(source, source.indexOf(marker) - 1) }, marker)
+    checks++
+  }
+  const reference = await native(files)
+  const linked = execute(code)
+  assert.equal(linked.throws, undefined)
+  for (const name of ['outer', 'inner']) {
+    const [expected, actual] = [reference, linked]
+      .map(({ context }) => frame(runInContext(`FlyrailBundle.${name}().stack`, context)))
+    assert.equal(actual.path, 'bundle.js')
+    assert.deepEqual(original(decoded, actual), expected, `${name} stack`)
+    checks++
+  }
+  return checks
+}
+
+async function observeBoundaries() {
+  const files = list(boundaryFiles)
+  const reference = await native(files)
+  const linked = execute(bundle(files).code)
+  return boundaries.map(([name, probe]) => ({ name,
+    native: observe(reference, probe).value, flyrail: observe(linked, probe).value }))
+}
+
+// 128 modules: a tree of parts with cross links and shared state, re-exported by eight groups.
+function workload() {
+  const groups = 8
+  const parts = 128 - groups - 3
+  const pathOf = i => `features/area-${i % 7}/part-${i}.js`
+  const files = {}
+  const add = (path, create) => {
+    files[path] = create(to => {
+      const relative = posix.relative(posix.dirname(path), to)
+      return `'${relative.startsWith('.') ? relative : `./${relative}`}'`
+    })
+  }
+  const numbers = Array.from({ length: groups }, (_, i) => i)
+  add('entry.js', from => `${numbers.map(i => `import * as group${i} from ${from(`groups/group-${i}.js`)};`).join('\n')}
+import { entries, total } from ${from('shared/state.js')};
+
+const groups = [${numbers.map(i => `group${i}`).join(', ')}];
+export const result = groups.map(group => Object.keys(group).sort().map(key => {
+  const value = group[key];
+  return typeof value === 'function' ? value(4) : [value.calls, new value.Item().describe('entry')];
+}));
+export { entries, total };
+`)
+  add('shared/state.js', () => `export let total = 0;
+export const entries = [];
+export function register(label, value) {
+  total += 1;
+  return entries.push([label, value]);
+}
+`)
+  add('shared/math.js', () => `export const table = { step: 2 };
+export default (value, low, high) => Math.min(high, Math.max(low, value));
+`)
+  for (const group of numbers) {
+    add(`groups/group-${group}.js`, from => {
+      let source = ''
+      for (let i = group; i < parts; i += groups) {
+        source += `export { score as score${i}, default as run${i} } from ${from(pathOf(i))};
+export * as part${i} from ${from(pathOf(i))};
+`
+      }
+      return source
+    })
+  }
+  for (let i = 0; i < parts; i++) {
+    const children = [2 * i + 1, 2 * i + 2].filter(n => n < parts)
+    const peer = i + 9 < parts
+    const weights = Array.from({ length: 6 }, (_, n) => (i * 7 + n * 5) % 23)
+    add(pathOf(i), from => `import { register, total as seen } from ${from('shared/state.js')};
+import clamp, { table } from ${from('shared/math.js')};
+${children.map((child, n) => `import { score as score${n}, Item as Base${n}, calls as calls${n} } from ${from(pathOf(child))};\n`).join('')}${
+  peer ? `import * as peer from ${from(pathOf(i + 9))};\n` : ''}
+const label = 'part ${i}';
+const weights = [${weights.join(', ')}];
+let hidden = 0;
+export let calls = 0;
+
+// Each class extends the one in its first child module.
+export class Item${children.length ? ' extends Base0' : ''} {
+  #value = ${i};
+  get value() {
+    return this.#value${children.length ? ' + super.value' : ''};
+  }
+  describe(label = 'item', { suffix = '!' } = {}) {
+    return \`\${label} \${this.value}\${suffix}\`;
+  }
+}
+
+export function score(input, options = {}) {
+  const { base = ${i % 5 + 1}, ...rest } = options;
+  calls += 1;
+  let sum = clamp(base * input, 0, 1000);
+  for (const [index, weight] of weights.entries()) {
+    if (weight % 2 === 0) continue;
+    sum += weight * (index + table.step);
+  }
+${children.map((_, n) => `  sum += score${n}(input % 7 + ${n}, rest) % 97;\n`).join('')}  return sum;
+}
+
+export const select = (items, { limit = 3, order = 'up' } = {}) => {
+  const sorted = [...items].sort((a, b) => (order === 'up' ? a - b : b - a));
+  return sorted.slice(0, limit).map(value => ({ value, label }));
+};
+
+function summary() {
+  try {
+    hidden += score(label.length);
+    return { label, hidden, calls, seen, nested: [${children.map((_, n) => `calls${n}`).join(', ')}] };
+  } finally {
+    hidden = 0;
+  }
+}
+
+register(label, summary());
+export default value => select([value, ...weights]).length + ${peer ? 'peer.calls' : 'calls'};
+`)
+  }
+  return list(files)
+}
+
+function median(values) {
+  const sorted = values.toSorted((a, b) => a - b)
+  return (sorted[Math.floor(sorted.length / 2)] + sorted[Math.floor((sorted.length - 1) / 2)]) / 2
+}
+
+async function measure(samples) {
+  const files = workload()
+  assert.equal(files.length, 128)
+  const probe = '[B.result, B.entries, B.total]'
+  const expected = observe(await native(files), probe)
+  assert.equal(expected.throws, undefined, 'The workload must run natively')
+  const input = JSON.stringify(files)
+  const linked = bundle(files)
+  assert.deepEqual(observe(execute(linked.code), probe), expected, 'flyrail workload')
+  const codeBytes = Buffer.byteLength(linked.code)
+  const mapBytes = Buffer.byteLength(JSON.stringify(linked.map))
+  const rows = [...new Set([1, Math.min(cores, files.length)])].map(workers => ({ engine: 'flyrail', workers,
+    codeBytes, mapBytes, iterations: 16, firstMs: [], warmMs: [] }))
+
+  const directory = await mkdtemp(join(tmpdir(), 'flyrail-link-'))
+  try {
+    for (const { path, source } of files) {
+      await mkdir(join(directory, posix.dirname(path)), { recursive: true })
+      await writeFile(join(directory, path), source)
+    }
+    execFileSync(cli, ['bundle', files[0].path, 'flyrail.js'], { cwd: directory })
+    const diskCode = await readFile(join(directory, 'flyrail.js'), 'utf8')
+    const diskMap = JSON.parse(await readFile(join(directory, 'flyrail.js.map'), 'utf8'))
+    assert.equal(diskCode, linked.code, 'File and in-memory linking diverged')
+    assert.deepEqual(diskMap, linked.map, 'File and in-memory maps diverged')
+    const options = {
+      absWorkingDir: directory, entryPoints: [files[0].path], outfile: 'bundle.js', write: false, logLevel: 'silent',
+      bundle: true, minify: true, sourcemap: 'external', sourcesContent: Array.isArray(linked.map.sourcesContent),
+      format: 'iife', globalName: 'FlyrailBundle', treeShaking: false, target: 'esnext',
+    }
+    // This untimed build also starts the service.
+    const { outputFiles } = await esbuild.build(options)
+    const code = outputFiles.find(file => file.path.endsWith('.js'))
+    const map = outputFiles.find(file => file.path.endsWith('.map'))
+    assert.deepEqual(observe(execute(code.text), probe), expected, 'esbuild workload')
+    rows.push({ engine: 'esbuild', workers: 'Go default', codeBytes: code.contents.length, mapBytes: map.contents.length,
+      iterations: 4, firstMs: null, warmMs: [] })
+
+    for (let i = 0; i < samples; i++) {
+      for (let j = 0; j < rows.length; j++) {
+        const row = rows[(i + j) % rows.length]
+        if (row.engine === 'esbuild') {
+          const start = process.hrtime.bigint()
+          for (let n = 0; n < row.iterations; n++) await esbuild.build(options)
+          row.warmMs.push(Number(process.hrtime.bigint() - start) / row.iterations / 1e6)
+          continue
+        }
+        const result = run('flyrail', input, row.iterations, 'bundle', row.workers)
+        assert.equal(result.workers, row.workers)
+        assert.equal(result.count, (codeBytes + mapBytes) * row.iterations, 'Timed output size')
+        row.firstMs.push(result.firstNs / 1e6)
+        row.warmMs.push(result.ns / row.iterations / 1e6)
+      }
+    }
+  } finally {
+    await esbuild.stop()
+    await rm(directory, { recursive: true, force: true })
+  }
+  return {
+    modules: files.length, bytes: files.reduce((n, file) => n + Buffer.byteLength(file.source), 0), esbuild: esbuild.version,
+    boundaries: {
+      flyrail: 'Wall time inside the native process: graph, transform, print and map. Excludes process start, JSON input and disk.',
+      esbuild: 'Wall time around the npm API with a running service. Includes reading the files from a warm disk cache, IPC and copying output to JS.',
+    },
+    rows,
+  }
+}
+
+async function compareLink(samples, json) {
+  const environment = { ...await build(), node: process.version, cores, samples }
+  await checkCases()
+  await checkRejections()
+  const mapped = await checkMap()
+  const observations = await observeBoundaries()
+  const checks = { graphs: cases.length, rejections: broken.length + unsupported.length, mapped }
+  console.log(environment, `\n${checks.graphs} graphs matched V8, ${checks.rejections} were rejected and ${mapped} source positions matched.`)
+  console.log('Observed but not required:')
+  console.table(observations)
+  const timing = await measure(samples)
+  console.log(`${timing.modules} generated modules, ${timing.bytes} bytes, npm esbuild ${timing.esbuild}. The timers differ:`)
+  console.log(timing.boundaries)
+  console.table(timing.rows.map(({ engine, workers, codeBytes, mapBytes, firstMs, warmMs }) => ({
+    engine, workers, 'code bytes': codeBytes, 'map bytes': mapBytes,
+    'first ms': firstMs ? +median(firstMs).toFixed(3) : 'n/a', 'warm ms': +median(warmMs).toFixed(3),
+    'p95 ms': samples >= 20 ? +warmMs.toSorted((a, b) => a - b)[Math.ceil(samples * .95) - 1].toFixed(3) : 'n/a',
+  })))
+  if (json) await writeFile(json, JSON.stringify({ environment, checks, observations, timing }, null, 2) + '\n', { flag: 'wx' })
+}
+
+await compareLink(Number(process.argv[2]), process.argv[3])

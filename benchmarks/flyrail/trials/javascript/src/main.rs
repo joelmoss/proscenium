@@ -2,8 +2,10 @@
 mod emit;
 mod flyrail;
 mod lexer;
+mod linker;
 mod oxc;
 mod oxc_emit;
+mod sourcemap;
 
 use oxc_allocator::Allocator;
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
@@ -157,6 +159,15 @@ fn differential<'a>(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::args().nth(1).as_deref() == Some("bundle") {
+        let mut paths = env::args().skip(2);
+        let entry = paths.next().ok_or("expected entry path")?;
+        let output = paths.next().ok_or("expected output path")?;
+        if paths.next().is_some() {
+            return Err("expected bundle ENTRY OUTPUT".into());
+        }
+        return linker::files(&entry, &output);
+    }
     let mut args = env::args().skip(1);
     let use_oxc = match args.next().as_deref() {
         Some("oxc") => true,
@@ -167,7 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = args.next().unwrap_or_else(|| "discovery".into());
     match mode.as_str() {
         "discovery" | "compact" | "readable" => {}
-        "both" | "plan" if !use_oxc => {}
+        "both" | "plan" | "bundle" if !use_oxc => {}
         "differential" if iterations == 0 => {}
         _ => return Err(format!("unsupported output mode {mode}").into()),
     }
@@ -190,6 +201,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    if mode == "bundle" {
+        if iterations == 0 {
+            let bundle = linker::build(&inputs, pool.as_ref())?;
+            serde_json::to_writer(io::stdout().lock(), &bundle)?;
+            return Ok(());
+        }
+        let pass = || -> Result<usize, String> {
+            let bundle = linker::build(&inputs, pool.as_ref())?;
+            let map = serde_json::to_vec(&bundle.map).map_err(|e| e.to_string())?;
+            Ok(black_box(bundle.code).len() + black_box(map).len())
+        };
+        pass()?;
+        let first_ns = cold.elapsed().as_nanos();
+        for _ in 0..2 {
+            pass()?;
+        }
+        let start = Instant::now();
+        let mut count = 0;
+        for _ in 0..iterations {
+            count += pass()?;
+        }
+        let ns = start.elapsed().as_nanos();
+        println!("{{\"ns\":{ns},\"count\":{count},\"workers\":{workers},\"firstNs\":{first_ns}}}");
+        return Ok(());
+    }
     let mut arena = use_oxc.then(Allocator::default);
     let mut results = Vec::new();
     let mut pass = |inspect| match &pool {

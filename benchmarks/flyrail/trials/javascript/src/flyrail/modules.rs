@@ -4,6 +4,7 @@ use super::{Parser, identifier, quoted, reserved};
 use crate::Edge;
 use crate::emit::Role;
 use crate::lexer::{Result, cook};
+use crate::linker::{Binding, Records};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -124,6 +125,10 @@ fn spelling(token: &str) -> Result<Cow<'_, str>> {
 }
 
 impl<'a> Parser<'a> {
+    fn records(&mut self) -> Option<&mut Records> {
+        self.lex.plan.as_mut()?.link.as_deref_mut()
+    }
+
     pub(super) fn declare(
         &mut self,
         name: &'a str,
@@ -139,6 +144,16 @@ impl<'a> Parser<'a> {
             // An earlier var may already have declared the same export.
             plan.preserve(name);
         }
+        if matches!(decl, Declaration::Exported | Declaration::Default)
+            && let Some(records) = self.records()
+        {
+            let key = if decl == Declaration::Default {
+                "default".into()
+            } else {
+                spelling(name)?.into_owned()
+            };
+            records.exports.insert(key, Binding::Local(name.to_owned()));
+        }
         self.module.declare(name, decl, role == Role::Var, at)
     }
 
@@ -152,13 +167,19 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn import_binding(&mut self) -> Result<()> {
+    fn import_binding(&mut self, imported: Option<&str>) -> Result<()> {
         let at = self.lex.offset();
         let name = self.lex.name()?;
-        self.bind_import(name, at, Role::Lexical)
+        self.bind_import(name, at, Role::Lexical, imported)
     }
 
-    fn bind_import(&mut self, name: &'a str, at: usize, role: Role) -> Result<()> {
+    fn bind_import(
+        &mut self,
+        name: &'a str,
+        at: usize,
+        mut role: Role,
+        imported: Option<&str>,
+    ) -> Result<()> {
         let expected = || format!("expected import alias at byte {at}");
         if quoted(name) {
             return Err(expected());
@@ -168,6 +189,15 @@ impl<'a> Parser<'a> {
             return Err(expected());
         }
         self.module.declare(name, Declaration::Local, false, at)?;
+        if let Some(records) = self.records() {
+            let dep = records.requests.len();
+            let binding = match imported {
+                Some(key) => Binding::Named(dep, spelling(key)?.into_owned()),
+                None => Binding::Namespace(dep),
+            };
+            records.imports.insert(name.to_owned(), binding);
+            role = Role::Import;
+        }
         self.shadowed |= name == "require";
         if let Some(plan) = &mut self.lex.plan {
             plan.role(role);
@@ -180,7 +210,7 @@ impl<'a> Parser<'a> {
             return self.specifier();
         }
         if identifier(self.lex.token) {
-            self.import_binding()?;
+            self.import_binding(Some("default"))?;
             if !self.lex.eat(",")? {
                 self.lex.expect("from")?;
                 return self.specifier();
@@ -188,7 +218,7 @@ impl<'a> Parser<'a> {
         }
         if self.lex.eat("*")? {
             self.lex.expect("as")?;
-            self.import_binding()?;
+            self.import_binding(None)?;
         } else {
             self.lex.expect("{")?;
             while !self.lex.eat("}")? {
@@ -196,10 +226,10 @@ impl<'a> Parser<'a> {
                 let name = self.external_name()?;
                 if self.lex.eat("as")? {
                     spelling(name)?;
-                    self.import_binding()?;
+                    self.import_binding(Some(name))?;
                 } else {
                     // Without an alias this token is also the external name.
-                    self.bind_import(name, at, Role::Fixed)?;
+                    self.bind_import(name, at, Role::Fixed, Some(name))?;
                 }
                 if !self.lex.eat(",")? {
                     self.lex.expect("}")?;
@@ -214,6 +244,7 @@ impl<'a> Parser<'a> {
     fn export_list(&mut self) -> Result<()> {
         // Only the `from` after the closing brace tells us whether these are local reads.
         let start = self.module.pending.len();
+        let mut keys = Vec::new();
         while !self.lex.eat("}")? {
             let at = self.lex.offset();
             let name = self.external_name()?;
@@ -229,13 +260,28 @@ impl<'a> Parser<'a> {
             } else {
                 name
             };
-            self.module.export(spelling(public)?, at)?;
+            let key = spelling(public)?;
+            if self.records().is_some() {
+                keys.push(key.to_string());
+            }
+            self.module.export(key, at)?;
             if !self.lex.eat(",")? {
                 self.lex.expect("}")?;
                 break;
             }
         }
-        if self.lex.eat("from")? {
+        let forward = self.lex.eat("from")?;
+        if let Some(records) = self.lex.plan.as_mut().and_then(|p| p.link.as_deref_mut()) {
+            for (key, &(local, _)) in keys.into_iter().zip(&self.module.pending[start..]) {
+                let binding = if forward {
+                    Binding::Named(records.requests.len(), spelling(local)?.into_owned())
+                } else {
+                    Binding::Local(local.to_owned())
+                };
+                records.exports.insert(key, binding);
+            }
+        }
+        if forward {
             self.module.pending.truncate(start);
             self.specifier()
         } else {
@@ -249,21 +295,41 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn export_declaration(&mut self) -> Result<()> {
+        let start = self.lex.mark();
         self.lex.expect("export")?;
-        if self.lex.eat("*")? {
-            if self.lex.eat("as")? {
-                let at = self.lex.offset();
-                let name = self.external_name()?;
-                self.module.export(spelling(name)?, at)?;
+        if matches!(self.lex.token, "*" | "{") {
+            if self.lex.advance()? == "*" {
+                if self.lex.eat("as")? {
+                    let at = self.lex.offset();
+                    let name = spelling(self.external_name()?)?;
+                    if let Some(records) = self.records() {
+                        records
+                            .exports
+                            .insert(name.to_string(), Binding::Namespace(records.requests.len()));
+                    }
+                    self.module.export(name, at)?;
+                } else if let Some(records) = self.records() {
+                    records.stars.push(records.requests.len());
+                }
+                self.lex.expect("from")?;
+                self.specifier()?;
+            } else {
+                self.export_list()?;
             }
-            self.lex.expect("from")?;
-            return self.specifier();
-        }
-        if self.lex.eat("{")? {
-            return self.export_list();
+            if let Some(plan) = &mut self.lex.plan
+                && plan.link.is_some()
+            {
+                plan.erase_from(start);
+            }
+            return Ok(());
         }
         let at = self.lex.offset();
         let default = self.lex.eat("default")?;
+        if let Some(plan) = &mut self.lex.plan
+            && plan.link.is_some()
+        {
+            plan.erase_from(start);
+        }
         let decl = if default {
             self.module.export(Cow::Borrowed("default"), at)?;
             Declaration::Default
@@ -273,7 +339,21 @@ impl<'a> Parser<'a> {
         match self.lex.token {
             "class" => {
                 self.lex.advance()?;
-                self.class(decl)
+                let anonymous = default && matches!(self.lex.token, "extends" | "{");
+                if anonymous
+                    && let Some(plan) = &mut self.lex.plan
+                    && plan.link.is_some()
+                {
+                    plan.anonymous_class(at);
+                }
+                self.class(decl)?;
+                if anonymous
+                    && let Some(plan) = &mut self.lex.plan
+                    && plan.link.is_some()
+                {
+                    plan.generated("}.default;", at);
+                }
+                Ok(())
             }
             "function" => {
                 self.lex.advance()?;
@@ -289,7 +369,17 @@ impl<'a> Parser<'a> {
                 self.end()
             }
             _ if default => {
+                if let Some(plan) = &mut self.lex.plan
+                    && plan.link.is_some()
+                {
+                    plan.anonymous_default(at, false);
+                }
                 self.expression(1)?;
+                if let Some(plan) = &mut self.lex.plan
+                    && plan.link.is_some()
+                {
+                    plan.generated("}.default", at);
+                }
                 self.end()
             }
             _ => Err(self.lex.error("export declaration")),
@@ -301,11 +391,17 @@ impl<'a> Parser<'a> {
             return Err(self.lex.error("module string"));
         }
         let path = spelling(self.lex.advance()?)?;
+        if let Some(records) = self.records() {
+            records.requests.push(path.to_string());
+        }
         self.edges.push(Edge {
             kind: "static",
             path,
         });
         if self.lex.eat("with")? {
+            if self.records().is_some() {
+                return Err("import attributes need a loader".into());
+            }
             self.lex.expect("{")?;
             let mut keys = HashSet::new();
             while !self.lex.eat("}")? {

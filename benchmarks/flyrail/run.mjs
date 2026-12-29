@@ -17,6 +17,7 @@ const { values } = parseArgs({ options: {
   javascript: { type: 'boolean' },
   jsx: { type: 'boolean' },
   parallel: { type: 'boolean' },
+  link: { type: 'boolean' },
   differential: { type: 'boolean' },
   minify: { type: 'boolean' },
   aggregate: { type: 'boolean' },
@@ -35,7 +36,7 @@ const { values } = parseArgs({ options: {
 } })
 const compareVersions = values.versioned || values.incremental || values.graph
 const scale = values.adaptive || values['page-local'] || compareVersions
-const experiments = [values.differential, values.parallel, values.jsx, values.minify, values.javascript, values.trials, values.aggregate, values.adaptive, values['page-local'],
+const experiments = [values.differential, values.parallel, values.link, values.jsx, values.minify, values.javascript, values.trials, values.aggregate, values.adaptive, values['page-local'],
   values.versioned, values.incremental, values.graph, values.identity, values.parity, values.rollout].filter(Boolean)
 const standalone = experiments.length && !values.trials
 assert.ok(experiments.length <= 1 && !(standalone && values.idle),
@@ -43,8 +44,8 @@ assert.ok(experiments.length <= 1 && !(standalone && values.idle),
 assert.ok(scale || !(values.modules || values.latency || values.mbps), 'Network and module options require a scale experiment')
 const samples = Number(values.samples)
 assert.ok(Number.isSafeInteger(samples) && samples > 0, '--samples must be a positive integer')
-if (values.differential) {
-  const script = join(import.meta.dirname, 'trials/javascript/differential.mjs')
+if (values.differential || values.link) {
+  const script = join(import.meta.dirname, 'trials/javascript', values.link ? 'link.mjs' : 'differential.mjs')
   const args = ['--experimental-vm-modules', script, String(samples)]
   if (values.json) args.push(values.json)
   execFileSync(process.execPath, args, { stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production' } })

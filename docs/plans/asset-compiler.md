@@ -1965,9 +1965,10 @@ constructors, reported revision 108 and returned length 5 for `(3, 4, 0)`.
 With `ROME_CACHE=0`, the Rome bundle built Rome itself and wrote an entry
 and source map.
 
-The Flyrail and Oxc trial adapters emit individual modules. Neither links a
-bundle or writes a standard source map. Flyrail also lacks a TypeScript parser.
-There is no comparable Flyrail or Oxc time for either full build.
+The original Flyrail and Oxc trials emitted individual modules. The
+[Flyrail linker trial](#linking-static-es-modules) below now builds the
+Three.js bundle and its source map. Flyrail still lacks a TypeScript parser
+for Rome.
 
 ### Same modules, same stages
 
@@ -2222,3 +2223,87 @@ trials passed 48 dependency probes, 96 scope probes and 12 Chromium checks.
 New cases cover a group beginning a statement after a line break following
 `return`. Removing its parentheses can turn a function or class expression
 into an invalid anonymous declaration.
+
+## Linking static ES modules
+
+Flyrail built the ten copies of Three.js in 35% less time than esbuild.
+The resulting JavaScript took 48% longer to start in Node. The next
+experiment should reduce the work the bundle does at startup before we
+try to speed up the compiler further.
+
+| Three.js r108, 3,691 modules | Flyrail | esbuild 0.28.2 |
+| --- | ---: | ---: |
+| Build from disk to disk (ms) | 112.93 | 174.92 |
+| JavaScript (bytes) | 7,662,107 | 6,084,998 |
+| JavaScript with gzip level 9 (bytes) | 1,632,147 | 1,536,877 |
+| External map with sources (bytes) | 23,683,878 | 20,629,279 |
+| V8 script compilation (ms) | 50.03 | 68.06 |
+| V8 script evaluation (ms) | 76.69 | 17.91 |
+| Total startup in V8 (ms) | 127.33 | 85.80 |
+
+We used the [Three.js input from the esbuild FAQ](#full-builds-from-the-esbuild-faq)
+on the M5 Pro. Each build started a fresh native process with only the entry
+path and output options. Both tools read the graph from disk and wrote one
+compact script and an external source map. We left the filesystem cache warm.
+After one untimed build per tool, we alternated which tool ran first over ten
+rounds. The table gives the median for each measurement.
+
+The comparison differs from the published FAQ. We turned off tree shaking
+in esbuild because Flyrail doesn't remove unused exports yet. Each tool used
+its own minifier. Neither bundle included a source map URL. From the input
+directory, with the native binaries on `PATH`, the commands were:
+
+```sh
+flyrail-js bundle entry.js flyrail.js
+esbuild entry.js --bundle --target=esnext --minify --tree-shaking=false \
+  --global-name=FlyrailBundle --sourcemap=external --format=iife --outfile=esbuild.js --log-level=error
+```
+
+We measured startup separately in ten fresh Node 26.15.1 processes per
+bundle. We timed `new vm.Script(code)` and `script.runInContext(context)`
+after reading the file and creating the context. Total startup is the
+median of the combined times. The measurements exclude network and disk
+time and don't predict page load time in a browser.
+
+Both bundles exposed the same 435 export names per copy. Each copy reported
+revision 108 and had a distinct `Vector3` constructor. All ten returned
+length 5 for `(3, 4, 0)` and determinant 1 for a new `Matrix4`.
+
+### What runs at startup
+
+The [linker](../../benchmarks/flyrail/trials/javascript/src/linker.rs)
+wraps each module in a generator. The first pass creates all module
+namespaces and installs getters for exports. The second resumes the
+generators in dependency order. A function can be called through a cycle
+before its module body runs. Reading a `let` binding before initialization
+still throws. An imported value changes when its owner updates it.
+
+The bundle pays for a generator and a namespace even when no other module
+can observe them. Try emitting direct references for ordinary imports
+and keeping the wrappers only where cycles or namespace access require
+them. Compare startup and compressed size as well as build time.
+
+### Scope and checks
+
+Run `bundle exec ruby bench.rb flyrail --link --samples 21`. The
+[driver](../../benchmarks/flyrail/trials/javascript/link.mjs) builds the
+native binary in `tmp/flyrail-js/release`. It compares the output with
+Node's native ES modules. All 21 cases matched, including the JSX case
+with a supplied runtime and a manually lowered reference. Flyrail rejected
+10 invalid graphs and six unsupported cases. Two literals and two stack
+frames mapped back to their original positions.
+
+The generated graph of 128 modules also ran in both bundles and as native
+modules. Flyrail produced identical code and maps from disk and from memory.
+The driver's in-memory Flyrail timer excludes input and process startup.
+Its esbuild timer includes file reads and calls to the npm service. Use
+the separate native CLI comparison above for relative build speed.
+
+The trial accepts synchronous static imports with exact paths. It doesn't
+resolve npm packages, split chunks or handle dynamic imports, `import.meta`
+or top-level `await`. Its namespace getters differ from native module
+property descriptors. The trial doesn't change how Rails serves assets.
+
+The differential checks kept the same results on 10,387 inputs, including
+4,037 execution comparisons. The 48 dependency probes, 96 scope probes and
+12 Chromium checks passed.

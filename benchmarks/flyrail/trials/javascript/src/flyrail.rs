@@ -11,7 +11,7 @@ use modules::{Blocks, Declaration, Module};
 use targets::{Shape, Shape::*};
 
 pub fn parse(source: &str, jsx: bool) -> Result<Vec<Edge<'_>>> {
-    Ok(program(source, jsx, None)?.edges)
+    Ok(program(source, jsx, None, false)?.edges)
 }
 
 // Only the empty allocation crosses files. Each module gets fresh scopes and bindings.
@@ -29,7 +29,7 @@ impl<'a> Batch<'a> {
         emit: impl FnOnce(&Plan<'a>) -> T,
     ) -> Result<T> {
         let tokens = std::mem::take(&mut self.tokens);
-        let mut lex = program(source, jsx, Some(tokens))?.lex;
+        let mut lex = program(source, jsx, Some(tokens), false)?.lex;
         let mut plan = lex.plan.take().unwrap();
         plan.resolve(&mut lex.names)?;
         let output = emit(&plan);
@@ -38,7 +38,22 @@ impl<'a> Batch<'a> {
     }
 }
 
-fn program<'a>(source: &'a str, jsx: bool, tokens: Option<TokenBuffer<'a>>) -> Result<Parser<'a>> {
+pub fn link(source: &str, jsx: bool) -> Result<crate::linker::Unit> {
+    let mut parser = program(source, jsx, Some(TokenBuffer::default()), true)?;
+    if parser.edges.iter().any(|e| e.kind != "static") {
+        return Err("only static ES module dependencies can be bundled".into());
+    }
+    let mut plan = parser.lex.plan.take().unwrap();
+    plan.resolve(&mut parser.lex.names)?;
+    plan.linked()
+}
+
+fn program<'a>(
+    source: &'a str,
+    jsx: bool,
+    tokens: Option<TokenBuffer<'a>>,
+    link: bool,
+) -> Result<Parser<'a>> {
     let mut parser = Parser {
         lex: Lexer::new(source)?,
         jsx,
@@ -53,7 +68,11 @@ fn program<'a>(source: &'a str, jsx: bool, tokens: Option<TokenBuffer<'a>>) -> R
         blocks: Blocks::default(),
     };
     if let Some(tokens) = tokens {
-        parser.lex.plan = Some(Box::new(Plan::new(source, tokens)?));
+        let mut plan = Box::new(Plan::new(source, tokens)?);
+        if link {
+            plan.link = Some(Box::new(crate::linker::Records::new(source)));
+        }
+        parser.lex.plan = Some(plan);
     }
     parser.scope(true, false, |p| {
         while !p.lex.token.is_empty() {
@@ -274,7 +293,14 @@ impl<'a> Parser<'a> {
             "import" if module => {
                 self.lex.advance()?;
                 if !matches!(self.lex.token, "(" | ".") {
-                    return self.import_declaration();
+                    let start = self.lex.mark();
+                    self.import_declaration()?;
+                    if let Some(plan) = &mut self.lex.plan
+                        && plan.link.is_some()
+                    {
+                        plan.erase_from(start - 1);
+                    }
+                    return Ok(());
                 }
                 self.import_expr()?;
                 self.tail(Other, 0, self.lex.mark(), true)?;
@@ -345,6 +371,17 @@ impl<'a> Parser<'a> {
             "for" => {
                 self.lex.advance()?;
                 let asynchronous = self.context.asynchronous() && self.lex.eat("await")?;
+                if asynchronous
+                    && self.context.owner == Owner::Module
+                    && !self.context.returning
+                    && self
+                        .lex
+                        .plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.link.is_some())
+                {
+                    return Err("top-level for await needs an asynchronous module graph".into());
+                }
                 self.lex.expect("(")?;
                 return self.block_scope(|p| {
                     // Only the outer expression excludes `in`. Parentheses, computed keys
@@ -491,6 +528,16 @@ impl<'a> Parser<'a> {
 
     fn declarations(&mut self, in_loop: bool, mut decl: Declaration) -> Result<()> {
         if self.lex.token == "await" {
+            if self.context.owner == Owner::Module
+                && !self.context.returning
+                && self
+                    .lex
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.link.is_some())
+            {
+                return Err("top-level await using needs an asynchronous module graph".into());
+            }
             if !self.context.asynchronous() {
                 return Err(self.lex.error("async context"));
             }
@@ -560,6 +607,14 @@ impl<'a> Parser<'a> {
         if decl == Declaration::Expression
             || (decl == Declaration::Default && self.lex.token == "(")
         {
+            if decl == Declaration::Default {
+                let offset = self.lex.offset();
+                if let Some(plan) = &mut self.lex.plan
+                    && plan.link.is_some()
+                {
+                    plan.anonymous_default(offset, true);
+                }
+            }
             return self.callable(Owner::Function, kind, false);
         }
         let at = self.lex.offset();
@@ -573,6 +628,14 @@ impl<'a> Parser<'a> {
     }
 
     fn import_expr(&mut self) -> Result<()> {
+        if self
+            .lex
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.link.is_some())
+        {
+            return Err("dynamic import and import.meta need separate module URLs".into());
+        }
         if self.lex.eat(".")? {
             self.lex.expect("meta")
         } else {
@@ -614,6 +677,16 @@ impl<'a> Parser<'a> {
     fn reference(&mut self, raw: &'a str) -> Result<&'a str> {
         let name = self.lex.canonical(raw);
         let allowed = match name {
+            "arguments"
+                if self.context.owner == Owner::Module
+                    && self
+                        .lex
+                        .plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.link.is_some()) =>
+            {
+                return Err("module arguments would refer to the bundle wrapper".into());
+            }
             "arguments" => self.context.owner != Owner::Initializer,
             "eval" => true,
             _ => !reserved(name),
@@ -743,6 +816,17 @@ impl<'a> Parser<'a> {
                         self.arguments()?;
                     }
                 }
+            }
+            "await"
+                if self.context.owner == Owner::Module
+                    && !self.context.returning
+                    && self
+                        .lex
+                        .plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.link.is_some()) =>
+            {
+                return Err("top-level await needs an asynchronous module graph".into());
             }
             "await" if !self.context.asynchronous() => return Err(self.lex.error("async context")),
             "!" | "~" | "+" | "-" | "++" | "--" | "typeof" | "void" | "delete" | "await" => {
