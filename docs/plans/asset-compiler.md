@@ -1889,3 +1889,50 @@ Against `f75a5750e0`, discovery and differential records matched byte for byte
 on all 10,387 inputs. Both outputs and their byte maps matched on all 7,279
 accepted inputs. The trial passed all 4,037 generated execution comparisons,
 48 dependency probes, 90 scope probes and 12 Chromium checks.
+
+## Indexing bindings by scope
+
+The [resolver](../../benchmarks/flyrail/trials/javascript/src/emit.rs) used to
+hash the name and scope together at every step from a read to its declaration.
+We first tried indexing by name, with a separate table for each name declared
+in multiple scopes. In seven paired rounds that cut planning time by 58% for
+deep captures but added 25% for repeated shadowing and 7% for Rails JavaScript.
+We discarded it.
+
+The chosen index counts declarations during the existing scan for names that
+the printer must preserve. Each scope with up to eight declarations links to
+its own slots in a shared array. Wider scopes use one shared hash table to
+bound the number of comparisons. We record each declaration's short name as
+we assign it. Reads still need a separate pass because declarations may come
+later. A `var` also needs that pass because its initializer can write to a
+catch parameter rather than the variable it declares.
+
+### Native time
+
+Median change against `5f6323fd68` within 21 paired rounds, with binary and
+workload order randomised. Negative means faster. Plan includes parsing and
+resolution. Compact also includes printing. Neither measures Rails request time.
+
+| Input | Passes per round | Plan | Compact |
+| --- | ---: | ---: | ---: |
+| 64 Rails JavaScript modules | 2 | −10.6% | −6.3% |
+| 64 Rails JSX modules | 6 | −11.7% | −6.4% |
+| 285 generated scope cases | 6 | −12.0% | −10.1% |
+| 10 JSX fixtures | 48 | −11.1% | −8.5% |
+| Reads through 40 nested blocks | 18 | −47.0% | −44.7% |
+| 450 locals in one function | 16 | −9.5% | −6.8% |
+| 220 sibling functions reusing the same names | 8 | −27.3% | −21.9% |
+
+Both Rails samples took less time in 20 of 21 rounds in each mode. Discovery
+does not run the resolver.
+
+### Correctness
+
+All 10,387 discovery and differential records matched the old binary byte for
+byte. Both outputs, byte maps and binding and reference counts matched for all
+7,279 accepted inputs and the three synthetic workloads. The
+[declaration probes](../../benchmarks/flyrail/trials/javascript/differential.mjs#L588-L601)
+now cover 7, 8, 9 and 260 declarations, including forward reads, shadowing,
+a parameter shared with a `var` and an escaped duplicate. All 4,037 generated
+execution comparisons, 48 dependency probes, 90 scope probes and 12 Chromium
+checks passed.

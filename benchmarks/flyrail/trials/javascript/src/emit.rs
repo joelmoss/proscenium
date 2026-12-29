@@ -47,8 +47,86 @@ const INITIALIZER: u8 = 2;
 
 struct Scope {
     parent: usize,
+    head: u32,        // One-based slot index. Zero ends the chain.
+    declarations: u8, // Saturates above the small scope limit.
     function: bool,
     body: bool,
+}
+
+impl Token<'_> {
+    fn binding_scope(&self, scopes: &[Scope]) -> usize {
+        let mut target = self.scope as usize;
+        if self.role == Role::Var {
+            while !scopes[target].function {
+                target = scopes[target].parent;
+            }
+        }
+        target
+    }
+}
+
+struct Binding<'a> {
+    name: &'a str,
+    next: u32,
+    value: (Role, u8),
+}
+
+// Small scopes share an array of linked slots. Bound the walk by sending wider
+// scopes to a shared hash table from the start, before assigning any short names.
+struct Bindings<'a> {
+    slots: Vec<Binding<'a>>,
+    wide: HashMap<(usize, &'a str), (Role, u8)>,
+}
+
+impl<'a> Bindings<'a> {
+    const LIMIT: u8 = 8;
+
+    fn new(scopes: &[Scope]) -> Self {
+        let mut small = 0;
+        let mut wide = 0;
+        for scope in scopes {
+            if scope.declarations > Self::LIMIT {
+                wide += scope.declarations as usize;
+            } else {
+                small += scope.declarations as usize;
+            }
+        }
+        Self {
+            slots: Vec::with_capacity(small),
+            wide: HashMap::with_capacity(wide),
+        }
+    }
+
+    fn get(&self, scopes: &[Scope], index: usize, name: &'a str) -> Option<(Role, u8)> {
+        let scope = &scopes[index];
+        if scope.declarations > Self::LIMIT {
+            return self.wide.get(&(index, name)).copied();
+        }
+        let mut head = scope.head;
+        while head != 0 {
+            let slot = &self.slots[head as usize - 1];
+            if slot.name == name {
+                return Some(slot.value);
+            }
+            head = slot.next;
+        }
+        None
+    }
+
+    fn insert(&mut self, scopes: &mut [Scope], index: usize, name: &'a str, value: (Role, u8)) {
+        let scope = &mut scopes[index];
+        if scope.declarations > Self::LIMIT {
+            self.wide.insert((index, name), value);
+        } else {
+            self.slots.push(Binding {
+                name,
+                next: scope.head,
+                value,
+            });
+            // Every binding consumes at least one byte of the 32-bit source.
+            scope.head = self.slots.len() as u32;
+        }
+    }
 }
 
 // Limit the allocation kept between files, not the size of a file we can transform.
@@ -84,6 +162,8 @@ impl<'a> Plan<'a> {
             tokens,
             scopes: vec![Scope {
                 parent: 0,
+                head: 0,
+                declarations: 0,
                 function: true,
                 body: false,
             }],
@@ -118,6 +198,8 @@ impl<'a> Plan<'a> {
         self.current = self.scopes.len();
         self.scopes.push(Scope {
             parent,
+            head: 0,
+            declarations: 0,
             function,
             body: false,
         });
@@ -231,7 +313,6 @@ impl<'a> Plan<'a> {
             let preserved = std::mem::take(&mut self.preserved);
             self.preserved = preserved.into_iter().map(|n| identifiers.get(n)).collect();
         }
-        let mut names = HashMap::new();
         let mut taken = [false; 128];
         for t in &self.tokens {
             if let Text::Runtime(h) = t.text {
@@ -243,6 +324,11 @@ impl<'a> Plan<'a> {
             // A plain token can also be a string, which has different escapes.
             if t.role != Role::Plain {
                 name = identifiers.get(name);
+                if t.role != Role::Reference {
+                    let target = t.binding_scope(&self.scopes);
+                    let scope = &mut self.scopes[target];
+                    scope.declarations = scope.declarations.saturating_add(1);
+                }
             }
             if name.len() == 1 {
                 taken[name.as_bytes()[0] as usize] = true;
@@ -265,20 +351,23 @@ impl<'a> Plan<'a> {
                 self.aliases[i] = available.next().map(char::from);
             }
         }
-        for t in &self.tokens {
+        let mut names = Bindings::new(&self.scopes);
+        for t in &mut self.tokens {
             if matches!(t.role, Role::Plain | Role::Reference) {
                 continue;
             }
             let Text::Source(name) = t.text else { continue };
             let name = identifiers.get(name);
-            let mut target = t.scope as usize;
-            while t.role == Role::Var && !self.scopes[target].function {
-                target = self.scopes[target].parent;
-            }
+            let target = t.binding_scope(&self.scopes);
             // A body var with a parameter's name starts with its value. Keep their spellings
             // together without making other body vars visible inside parameter defaults.
             let scope = &self.scopes[target];
-            if scope.body && matches!(names.get(&(scope.parent, name)), Some((Role::Binding, _))) {
+            if scope.body
+                && matches!(
+                    names.get(&self.scopes, scope.parent, name),
+                    Some((Role::Binding, _))
+                )
+            {
                 if t.role == Role::Var {
                     continue;
                 }
@@ -289,15 +378,14 @@ impl<'a> Plan<'a> {
                     ));
                 }
             }
-            let slot = names.entry((target, name));
-            if let std::collections::hash_map::Entry::Occupied(old) = &slot {
-                let (role, _) = old.get();
+            if let Some((role, replacement)) = names.get(&self.scopes, target, name) {
                 if matches!(role, Role::Lexical | Role::Class)
                     || matches!(t.role, Role::Lexical | Role::Class)
-                    || (*role == Role::Binding && t.role == Role::Binding)
+                    || (role == Role::Binding && t.role == Role::Binding)
                 {
                     return Err(format!("duplicate binding {name} at byte {}", t.offset));
                 }
+                t.replacement = replacement;
                 continue;
             }
             let short = if self.direct_eval
@@ -310,24 +398,27 @@ impl<'a> Plan<'a> {
             } else {
                 available.next().unwrap_or(0)
             };
-            slot.or_insert((t.role, short));
+            names.insert(&mut self.scopes, target, name, (t.role, short));
+            t.replacement = short;
+            self.bindings += 1;
         }
-        self.bindings = names.len();
         for t in &mut self.tokens {
-            if t.role == Role::Plain {
+            // Most declarations already have their final spelling. A var can also
+            // refer to a parameter or a catch binding at its initialization site.
+            if !matches!(t.role, Role::Reference | Role::Var) {
                 continue;
             }
             let Text::Source(name) = t.text else { continue };
             let name = identifiers.get(name);
             let mut scope = t.scope as usize;
             while scope > 0 {
-                if let Some((role, replacement)) = names.get(&(scope, name)) {
+                if let Some((role, replacement)) = names.get(&self.scopes, scope, name) {
                     // A var crosses blocks but cannot cross a lexical declaration of the
                     // same name. A class static block is its own var boundary.
                     if t.role == Role::Var && matches!(role, Role::Lexical | Role::Class) {
                         return Err(format!("conflicting var {name} at byte {}", t.offset));
                     }
-                    t.replacement = *replacement;
+                    t.replacement = replacement;
                     if t.role == Role::Reference {
                         self.references += 1;
                     }

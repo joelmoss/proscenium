@@ -585,6 +585,20 @@ async function checkDeclarations(cases) {
   add('try {} catch (item) { { function item() {} } }')
   add('try { throw 1 } catch { let value = 5; log.push(value) }')
   add('{ function item() {} class C { static { var item = 6; log.push(item) } } }')
+  // Resolve captures and forward reads across small and wide scopes, including
+  // a body var that shares a parameter and an escaped duplicate at the far end.
+  for (const width of [7, 8, 9, 260]) {
+    const items = Array.from({ length: width }, (_, i) => `item${i}`)
+    const declarations = items.map((name, i) => `let ${name} = ${i};`).join(' ')
+    add(`function read(value) {
+      const before = () => [item0, item${width - 1}, value];
+      { var value = 3; }
+      ${declarations}
+      { let item0 = 42; log.push(item0, before()); }
+    } read(1)`)
+    add(`{ ${declarations} log.push(${items.join(',')}); }`)
+    add(`{ ${declarations} let \\u0069tem0; }`)
+  }
   const files = sources.map((source, i) => ({ path: `declaration-${i}.js`, source }))
   await checkValues(files)
   checkDiscovery(files.concat(cases.filter(({ family }) => family.startsWith('scope/'))))
