@@ -941,3 +941,49 @@ and printing, not linking or Rails requests. They do not isolate which checks co
 **Next experiment:** validate module declarations and exports. Flyrail still accepts
 43 invalid programs in the JavaScript module family. Check duplicate exports, missing
 local bindings and reexports before relying on that information for tree shaking.
+
+## Module declarations and exports in Flyrail
+
+Both dependency discovery and transformation passed all 162 dedicated module cases.
+Flyrail rejected all 101 invalid declarations and all 21 misplaced declarations. All
+40 valid modules ran in both modes, including four previously rejected programs that
+export a binding under a quoted name before declaring it.
+
+The [module parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/modules.rs)
+checks the distinction between `export { item }` and `export { item } from './other.js'`.
+The first needs a binding somewhere in the current module. The second needs no local
+binding. Both introduce the public name `item`, which cannot be exported twice.
+A plain `export *` does not name individual exports. The parser also checks import
+bindings, names introduced by destructuring and duplicate import attribute keys.
+
+The [linked probe](../../benchmarks/flyrail/trials/javascript/differential.mjs)
+ran three modules together in V8. It read a counter through five paths, changed it
+through a re-exported function and checked that all five reads saw the new value.
+The original source, readable output and compact output agreed. V8 linked the modules,
+not Flyrail. Detecting a missing export in another file or an ambiguous name from two
+star exports still requires a linker. These checks do not implement tree shaking.
+
+### Coverage and cost
+
+Both outputs parsed for all 1,425 valid application modules across eight checkouts.
+The survey did not execute private application code. Across the same 10,376 inputs,
+Flyrail rejected 27 valid modules, down from 31, and accepted 242 invalid inputs,
+down from 440. All 4,024 generated programs that ran matched the references.
+The fixture runs passed 40 dependency probes, 90 scope checks and 12 Chromium checks.
+Both parser paths also rejected 17 additional invalid modules.
+
+Median native time over nine samples, excluding linking and execution:
+
+| Input | Programs | Source bytes | Flyrail readable ms | Oxc readable ms | Flyrail compact ms | Oxc compact ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| JavaScript | 1927 | 439704 | 4.777 | 4.193 | 4.939 | 4.926 |
+| JSX | 2096 | 1972912 | 16.959 | 15.099 | 16.395 | 21.218 |
+
+On the unchanged fixtures with 24 samples, Flyrail's compact JavaScript median rose
+from 46.72 to 49.93 µs and compact JSX from 49.71 to 53.69 µs. Oxc took 45.42 and
+79.68 µs respectively. These runs do not isolate the cost of module validation.
+
+**Next experiment:** profile binding lookup and allocation on the unchanged fixtures.
+Measure discovery separately from transformation. Check whether the module parser and
+compact printer can share binding information without making discovery build a print plan.
+Keep the module and linked behaviour checks as requirements.

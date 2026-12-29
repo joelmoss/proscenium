@@ -73,6 +73,14 @@ const probes = [
   ['reexports', `export * as a from 'one'; export { x as y } from 'two'`, ['static:one', 'static:two']],
   ['attributes', `import data from './f.json' with { type: 'json' }`, ['static:./f.json']],
   ['namespace', `import main, * as helpers from 'lib'; export {main, helpers}`, ['static:lib']],
+  ['forward bindings', `export { value, tail, fromBlock, run };
+    { var fromBlock = 3 }
+    export default function run() {}
+    const { [require('key')]: [value, ...tail] = [] } = source`, ['require:key']],
+  ['re-export names', `export { default as item, missing as 'other name' } from 'dep';
+    export * from 'a'; export * from 'b'`, ['static:dep', 'static:a', 'static:b']],
+  ['named default binding', `require('hidden'); export default function require() {}`,
+    []],
   ['dynamic', `const load = () => import(/* split */ './Details.jsx')`, ['dynamic:./Details.jsx']],
   ['meta', `const url = new URL('image.png', import.meta.url)`, []],
   ['template', 'const s = `import("fake") ${`${import("real")}`}`', ['dynamic:real']],
@@ -367,6 +375,24 @@ async function candidates(groups) {
     const mod = await import(`data:text/javascript;base64,${Buffer.from(named[mode]).toString('base64')}`)
     assert.deepEqual(mod.default, ['handleClick', 'handleChange', 'Controller', 'Named'])
   }
+  const invalidModules = [
+    'export {missing}; export {missing} from "other"',
+    'export {onlyThere} from "other"; export {onlyThere as local}',
+    'export {inner}; { let inner = 1 }',
+    'export {hidden}; class C { static { var hidden = 1 } }',
+    'export {hidden}; const make = () => { var hidden = 1 }',
+    'export {key}; const {[key]: value} = data',
+    'export {fallback}; const {value = fallback} = data',
+    'export default function run() {} export {run as default}',
+    'export const { item: [x, ...rest] } = data; export {x as rest}',
+    'export * as x from "a"; export {y as x} from "b"',
+    'import {x as local} from "a"; {var local}',
+    'import {default} from "a"', 'import {"item"} from "a"',
+    String.raw`import "x" with {type: "json", "t\u0079pe": "json"}`,
+    String.raw`export {x as "na\x6de", y as name} from "x"`,
+    String.raw`export {x as "\ud835\udc00", y as "𝐀"} from "x"`,
+    String.raw`export {"\ud800" as x} from "x"`,
+  ].map((source, i) => ({ source, path: `invalid-module-${i}.js` }))
   const invalidWrites = [
     'a?.b.c = 1', 'a?.[key]++', '--a?.().b', 'a?.b().c ??= 1', '(a?.b) ||= 1',
     '({ value: a?.b } = source)', '[...a?.b] = source', 'for (a?.b in source);',
@@ -374,9 +400,11 @@ async function candidates(groups) {
     'call() += 1', 'new Box()++', '++a++', '({ x = 1 })', 'let { x: a.b } = source',
     '(<X />) = 3', '({ value: <X /> } = source)', 'for (<X /> of items);',
   ].map((source, i) => ({ source, path: `invalid-write-${i}.jsx` }))
+  const rejected = [...invalidWrites, ...invalidModules]
+  const rejectionInput = JSON.stringify(rejected)
   for (const mode of [undefined, 'differential']) {
-    const results = run('flyrail', JSON.stringify(invalidWrites), 0, mode)
-    for (const [i, file] of invalidWrites.entries()) assert.ok(results[i].error, file.source)
+    const results = run('flyrail', rejectionInput, 0, mode)
+    for (const [i, file] of rejected.entries()) assert.ok(results[i].error, file.source)
   }
   const invalid = 'const icon = <i>☃</b>'
   const [diagnostic] = run('flyrail', JSON.stringify([{ source: invalid, path: 'mismatch.jsx' }]))

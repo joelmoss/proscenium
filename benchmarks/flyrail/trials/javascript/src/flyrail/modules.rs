@@ -1,0 +1,250 @@
+// File-local ESM checks. Resolving star exports and checking the exports of a dependency
+// require a linked graph, not a second pass over the source.
+use super::{Parser, identifier, quoted, reserved};
+use crate::Edge;
+use crate::emit::Role;
+use crate::lexer::{Result, cook};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Declaration {
+    Nested,
+    Local,
+    Exported,
+    Default,
+    Expression,
+}
+
+#[derive(Default)]
+pub(super) struct Module<'a> {
+    // Only var declarations may repeat at module scope.
+    locals: HashMap<&'a str, bool>,
+    exports: HashSet<Cow<'a, str>>,
+    default_export: bool,
+    pending: Vec<(&'a str, usize)>,
+}
+
+impl<'a> Module<'a> {
+    fn export(&mut self, name: Cow<'a, str>, at: usize) -> Result<()> {
+        // A module with only a default export needs no export-name allocation.
+        let duplicate = if name == "default" {
+            std::mem::replace(&mut self.default_export, true)
+        } else {
+            !self.exports.insert(name)
+        };
+        if duplicate {
+            return Err(format!("duplicate export at byte {at}"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn declare(
+        &mut self,
+        name: &'a str,
+        decl: Declaration,
+        var: bool,
+        at: usize,
+    ) -> Result<()> {
+        if matches!(decl, Declaration::Nested | Declaration::Expression) {
+            return Ok(());
+        }
+        if let Some(previous_var) = self.locals.insert(name, var)
+            && !(previous_var && var)
+        {
+            return Err(format!("duplicate module binding {name} at byte {at}"));
+        }
+        if decl == Declaration::Exported {
+            self.export(Cow::Borrowed(name), at)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(&self) -> Result<()> {
+        for &(name, at) in &self.pending {
+            if quoted(name) || !self.locals.contains_key(name) {
+                return Err(format!("missing local export {name} at byte {at}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn spelling(token: &str) -> Result<Cow<'_, str>> {
+    if quoted(token) {
+        cook(&token[1..token.len() - 1])
+    } else {
+        Ok(Cow::Borrowed(token))
+    }
+}
+
+impl<'a> Parser<'a> {
+    // ModuleExportName can be a keyword or a string. A local import must be a binding
+    // identifier even when the external name is a string or a reserved word.
+    fn external_name(&mut self) -> Result<&'a str> {
+        if quoted(self.lex.token) {
+            self.lex.advance()
+        } else {
+            self.lex.name()
+        }
+    }
+
+    fn import_binding(&mut self) -> Result<()> {
+        let at = self.lex.offset();
+        let name = self.lex.name()?;
+        self.bind_import(name, at)
+    }
+
+    fn bind_import(&mut self, name: &'a str, at: usize) -> Result<()> {
+        if quoted(name) || reserved(name) {
+            return Err(format!("expected import alias at byte {at}"));
+        }
+        self.module.declare(name, Declaration::Local, false, at)?;
+        self.shadowed |= name == "require";
+        if let Some(plan) = &mut self.lex.plan {
+            plan.role(Role::Fixed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn import_declaration(&mut self) -> Result<()> {
+        if quoted(self.lex.token) {
+            return self.specifier();
+        }
+        if identifier(self.lex.token) {
+            self.import_binding()?;
+            if !self.lex.eat(",")? {
+                self.lex.expect("from")?;
+                return self.specifier();
+            }
+        }
+        if self.lex.eat("*")? {
+            self.lex.expect("as")?;
+            self.import_binding()?;
+        } else {
+            self.lex.expect("{")?;
+            while !self.lex.eat("}")? {
+                let at = self.lex.offset();
+                let name = self.external_name()?;
+                if self.lex.eat("as")? {
+                    spelling(name)?;
+                    self.import_binding()?;
+                } else {
+                    self.bind_import(name, at)?;
+                }
+                if !self.lex.eat(",")? {
+                    self.lex.expect("}")?;
+                    break;
+                }
+            }
+        }
+        self.lex.expect("from")?;
+        self.specifier()
+    }
+
+    fn export_list(&mut self) -> Result<()> {
+        // Only the `from` after the closing brace tells us whether these are local reads.
+        let start = self.module.pending.len();
+        while !self.lex.eat("}")? {
+            let at = self.lex.offset();
+            let name = self.external_name()?;
+            self.module.pending.push((name, at));
+            let public = if self.lex.eat("as")? {
+                spelling(name)?;
+                self.external_name()?
+            } else {
+                name
+            };
+            self.module.export(spelling(public)?, at)?;
+            if !self.lex.eat(",")? {
+                self.lex.expect("}")?;
+                break;
+            }
+        }
+        if self.lex.eat("from")? {
+            self.module.pending.truncate(start);
+            self.specifier()
+        } else {
+            self.end()
+        }
+    }
+
+    pub(super) fn export_declaration(&mut self) -> Result<()> {
+        self.lex.expect("export")?;
+        if self.lex.eat("*")? {
+            if self.lex.eat("as")? {
+                let at = self.lex.offset();
+                let name = self.external_name()?;
+                self.module.export(spelling(name)?, at)?;
+            }
+            self.lex.expect("from")?;
+            return self.specifier();
+        }
+        if self.lex.eat("{")? {
+            return self.export_list();
+        }
+        let at = self.lex.offset();
+        let default = self.lex.eat("default")?;
+        let decl = if default {
+            self.module.export(Cow::Borrowed("default"), at)?;
+            Declaration::Default
+        } else {
+            Declaration::Exported
+        };
+        match self.lex.token {
+            "class" => {
+                self.lex.advance()?;
+                self.class(decl)
+            }
+            "function" => {
+                self.lex.advance()?;
+                self.function(decl, false)
+            }
+            "async" if self.async_declaration()? => {
+                self.lex.advance()?;
+                self.lex.expect("function")?;
+                self.function(decl, true)
+            }
+            "const" | "let" | "var" if !default => {
+                self.declarations(false, decl)?;
+                self.end()
+            }
+            _ if default => {
+                self.expression(1)?;
+                self.end()
+            }
+            _ => Err(self.lex.error("export declaration")),
+        }
+    }
+
+    fn specifier(&mut self) -> Result<()> {
+        if !quoted(self.lex.token) {
+            return Err(self.lex.error("module string"));
+        }
+        let path = spelling(self.lex.advance()?)?;
+        self.edges.push(Edge {
+            kind: "static",
+            path,
+        });
+        if self.lex.eat("with")? {
+            self.lex.expect("{")?;
+            let mut keys = HashSet::new();
+            while !self.lex.eat("}")? {
+                let at = self.lex.offset();
+                if !keys.insert(spelling(self.external_name()?)?) {
+                    return Err(format!("duplicate import attribute at byte {at}"));
+                }
+                self.lex.expect(":")?;
+                if !quoted(self.lex.token) {
+                    return Err(self.lex.error("import attribute string"));
+                }
+                spelling(self.lex.advance()?)?;
+                if !self.lex.eat(",")? {
+                    self.lex.expect("}")?;
+                    break;
+                }
+            }
+        }
+        self.end()
+    }
+}

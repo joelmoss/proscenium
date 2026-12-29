@@ -288,7 +288,23 @@ impl<'a> Lexer<'a> {
     }
 }
 
-// Cook module specifiers only. Ordinary strings and JSX attributes stay in the source buffer.
+fn escaped_code(s: &mut &str, unicode: bool) -> Result<u32> {
+    let digits;
+    if unicode && s.starts_with('{') {
+        (digits, *s) = s[1..].split_once('}').ok_or("unclosed unicode escape")?;
+    } else {
+        (digits, *s) = s
+            .split_at_checked(if unicode { 4 } else { 2 })
+            .ok_or("short escape")?;
+    }
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("bad escape".into());
+    }
+    u32::from_str_radix(digits, 16).map_err(|_| "bad escape".into())
+}
+
+// Compare module names by their string values, not the source spelling. Ordinary
+// strings and JSX attributes stay in the source buffer.
 pub fn cook(raw: &str) -> Result<Cow<'_, str>> {
     if !raw.contains('\\') {
         return Ok(Cow::Borrowed(raw));
@@ -306,25 +322,24 @@ pub fn cook(raw: &str) -> Result<Cow<'_, str>> {
             'b' => '\x08',
             'f' => '\x0c',
             'v' => '\x0b',
-            '0' => '\0',
-            '\n' => continue,
+            '0' if !s.starts_with(|c: char| c.is_ascii_digit()) => '\0',
+            '0'..='9' => return Err("numeric escape in module string".into()),
+            '\n' | '\u{2028}' | '\u{2029}' => continue,
             '\r' => {
                 s = s.strip_prefix('\n').unwrap_or(s);
                 continue;
             }
             'x' | 'u' => {
-                let digits;
-                if c == 'u' && s.starts_with('{') {
-                    (digits, s) = s[1..].split_once('}').ok_or("unclosed unicode escape")?;
-                } else {
-                    (digits, s) = s
-                        .split_at_checked(if c == 'x' { 2 } else { 4 })
-                        .ok_or("short escape")?;
+                let mut code = escaped_code(&mut s, c == 'u')?;
+                if (0xd800..=0xdbff).contains(&code) {
+                    s = s.strip_prefix("\\u").ok_or("unpaired surrogate")?;
+                    let low = escaped_code(&mut s, true)?;
+                    if !(0xdc00..=0xdfff).contains(&low) {
+                        return Err("unpaired surrogate".into());
+                    }
+                    code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
                 }
-                u32::from_str_radix(digits, 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .ok_or("bad escape")?
+                char::from_u32(code).ok_or("bad escape")?
             }
             other => other,
         });

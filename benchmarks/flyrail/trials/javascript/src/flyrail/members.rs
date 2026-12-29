@@ -1,7 +1,7 @@
 // Keep native class elements in source order. Computed names run in the enclosing context,
 // methods introduce functions, and each static block has a separate var environment.
 use super::targets::{Pattern, Shape};
-use super::{Parser, identifier, quoted, reserved};
+use super::{Declaration, Parser, identifier, quoted, reserved};
 use crate::emit::Role;
 use crate::lexer::{Result, cook};
 use std::borrow::Cow;
@@ -114,9 +114,10 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    pub(super) fn class(&mut self, declaration: bool, anonymous: bool) -> Result<()> {
+    pub(super) fn class(&mut self, decl: Declaration) -> Result<()> {
+        let declaration = decl != Declaration::Expression;
         let named = !matches!(self.lex.token, "extends" | "{");
-        if !named && !anonymous {
+        if !named && declaration && decl != Declaration::Default {
             return Err(self.lex.error("class name"));
         }
         if named && super::reserved(self.lex.token) {
@@ -124,7 +125,8 @@ impl<'a> Parser<'a> {
         }
         let binds = self.lex.token == "require";
         if declaration && named {
-            self.lex.name()?;
+            let at = self.lex.offset();
+            self.module.declare(self.lex.name()?, decl, false, at)?;
             if let Some(plan) = &mut self.lex.plan {
                 plan.role(Role::Class);
             }
@@ -304,6 +306,75 @@ impl<'a> Parser<'a> {
         })
     }
 
+    // In a declaration we already know this is a binding pattern. Record the names as
+    // we consume them, without collecting reads in computed keys or default expressions.
+    pub(super) fn binding(&mut self, role: Role, decl: Declaration) -> Result<bool> {
+        let object = self.lex.token == "{";
+        if !object && self.lex.token != "[" {
+            let at = self.lex.offset();
+            let name = self.lex.name()?;
+            return self.bind_name(name, role, decl, at);
+        }
+        self.lex.advance()?;
+        let close = if object { "}" } else { "]" };
+        let mut binds = false;
+        while !self.lex.eat(close)? {
+            if !object && self.lex.eat(",")? {
+                continue;
+            }
+            if self.lex.eat("...")? {
+                if object && !identifier(self.lex.token) {
+                    return Err(self.lex.error("object rest binding"));
+                }
+                binds |= self.binding(role, decl)?;
+                self.lex.expect(close)?;
+                break;
+            }
+            if object {
+                let at = self.lex.offset();
+                let key = self.member(false)?;
+                if key.kind != Kind::Plain {
+                    return Err(self.lex.error("binding property"));
+                }
+                if self.lex.eat(":")? {
+                    binds |= self.binding(role, decl)?;
+                } else {
+                    if let Some(plan) = &mut self.lex.plan {
+                        plan.shorthand();
+                    }
+                    binds |= self.bind_name(key.name, role, decl, at)?;
+                }
+            } else {
+                binds |= self.binding(role, decl)?;
+            }
+            if self.lex.eat("=")? {
+                self.expression(1)?;
+            }
+            if !self.lex.eat(",")? {
+                self.lex.expect(close)?;
+                break;
+            }
+        }
+        Ok(binds)
+    }
+
+    fn bind_name(
+        &mut self,
+        name: &'a str,
+        role: Role,
+        decl: Declaration,
+        at: usize,
+    ) -> Result<bool> {
+        if !identifier(name) || reserved(name) {
+            return Err(format!("expected binding identifier at byte {at}"));
+        }
+        self.module.declare(name, decl, role == Role::Var, at)?;
+        if let Some(plan) = &mut self.lex.plan {
+            plan.role(role);
+        }
+        Ok(name == "require")
+    }
+
     pub(super) fn object_member(&mut self) -> Result<Pattern> {
         let Member { name, kind, .. } = self.member(false)?;
         if kind != Kind::Plain || self.lex.token == "(" {
@@ -348,7 +419,7 @@ impl<'a> Parser<'a> {
                 if rest && kind == Kind::Set {
                     return Err(p.lex.error("single setter parameter"));
                 }
-                p.shadowed |= p.binding(Role::Binding)?;
+                p.shadowed |= p.binding(Role::Binding, Declaration::Nested)?;
                 count += 1;
                 if !rest && p.lex.eat("=")? {
                     simple = false;

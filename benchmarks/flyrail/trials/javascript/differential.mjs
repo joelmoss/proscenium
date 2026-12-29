@@ -199,7 +199,46 @@ function measure(files) {
   return { files: files.length, bytes: files.reduce((n, file) => n + Buffer.byteLength(file.source), 0), rows }
 }
 
+// Keep linked examples separate from the timing corpus. Observe changes through both a
+// local alias and a re-export. A snapshot of the initial namespace would miss a stale copy.
+async function checkModuleGraph() {
+  const files = [
+    { path: 'state.js', source: String.raw`
+      export { count as 'current value', count as '\ud835\udc00' };
+      export let count = 1;
+      export default function advance() { count += 2 }
+      export { advance };
+    ` },
+    { path: 'relay.js', source: `
+      export * from 'state.js';
+      export * as state from 'state.js';
+      export { 'current value' as default, default as change } from 'state.js';
+    ` },
+    { path: 'entry.js', source: `
+      import current, { 'current value' as alias, change, state, count, '𝐀' as unicode } from 'relay.js';
+      export { current, change };
+      export const read = () => [current, alias, state.count, count, unicode];
+    ` },
+  ]
+  const transformed = run('flyrail', JSON.stringify(files), 0, 'differential')
+  for (const mode of ['source', ...modes]) {
+    const modules = new Map(files.map(({ path, source }, i) => {
+      const code = mode === 'source' ? source : transformed[i][mode]
+      return [path, new SourceTextModule(code, { identifier: path })]
+    }))
+    const entry = modules.get('entry.js')
+    await entry.link(name => modules.get(name))
+    await entry.evaluate()
+    const ns = entry.namespace
+    assert.deepEqual(ns.read(), [1, 1, 1, 1, 1], mode)
+    ns.change()
+    assert.equal(ns.current, 3, mode)
+    assert.deepEqual(ns.read(), [3, 3, 3, 3, 3], mode)
+  }
+}
+
 console.log(environment)
+await checkModuleGraph()
 await compare('tc39', grammar())
 const applicationFiles = Object.entries(await application()).flatMap(([family, files]) => files.map(file => ({ ...file, family })))
 await compare('fixtures', applicationFiles)
@@ -228,11 +267,11 @@ for (const [name, family] of Object.entries(results.js.families)) {
   if (name.startsWith('invalid/class-')) assert.equal(family.acceptedInvalid, 0, name)
 }
 
-for (const name of ['invalid/assignment-target', 'invalid/pattern', 'invalid/super']) {
+for (const name of ['invalid/assignment-target', 'invalid/pattern', 'invalid/super', 'invalid/module', 'invalid/module-placement']) {
   assert.equal(results.js.families[name].acceptedInvalid, 0, name)
 }
 for (const [name, family] of Object.entries(results.js.families)) {
-  if (name.startsWith('destructuring/') || name.startsWith('chain/')) {
+  if (name.startsWith('destructuring/') || name.startsWith('chain/') || name.startsWith('module/')) {
     assert.equal(family.executed, family.valid, name)
   }
 }
