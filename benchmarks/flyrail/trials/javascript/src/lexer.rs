@@ -37,7 +37,7 @@ const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 pub struct Names<'a> {
     source: &'a str,
     escaped: bool,
-    known: HashMap<Cow<'a, str>, &'a str>,
+    known: Option<HashMap<Cow<'a, str>, &'a str>>,
 }
 
 impl<'a> Names<'a> {
@@ -52,7 +52,9 @@ impl<'a> Names<'a> {
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.known.contains_key(name)
+        self.known
+            .as_ref()
+            .is_some_and(|names| names.contains_key(name))
     }
 
     pub fn escaped(&self) -> bool {
@@ -61,7 +63,7 @@ impl<'a> Names<'a> {
 
     #[cold]
     fn intern(&mut self, raw: &'a str) -> &'a str {
-        if self.known.is_empty() {
+        let known = self.known.get_or_insert_with(|| {
             // The parser and resolver compare names with these, even if the source never
             // spells them without an escape.
             let fixed = RESERVED.iter().copied().chain(["constructor", "require"]);
@@ -70,19 +72,18 @@ impl<'a> Names<'a> {
                 .source
                 .split(|c: char| !identifier_part(c))
                 .filter(|word| !word.is_empty());
-            self.known.extend(
-                fixed
-                    .chain(letters)
-                    .chain(words)
-                    .map(|word| (Cow::Borrowed(word), word)),
-            );
-        }
-        if let Some(&name) = self.known.get(raw) {
+            fixed
+                .chain(letters)
+                .chain(words)
+                .map(|word| (Cow::Borrowed(word), word))
+                .collect()
+        });
+        if let Some(&name) = known.get(raw) {
             return name;
         }
         let cooked = cook(raw).expect("validated identifier escapes");
-        let name = *self.known.entry(cooked).or_insert(raw);
-        self.known.insert(Cow::Borrowed(raw), name);
+        let name = *known.entry(cooked).or_insert(raw);
+        known.insert(Cow::Borrowed(raw), name);
         name
     }
 }
@@ -100,6 +101,7 @@ pub struct Lexer<'a> {
 }
 
 // A token starting with a backslash is always an escaped identifier.
+#[inline]
 pub fn identifier(s: &str) -> bool {
     match s.as_bytes().first() {
         Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'\\') => true,
@@ -109,7 +111,17 @@ pub fn identifier(s: &str) -> bool {
 }
 
 fn word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+    const PART: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut i = 0;
+        while i < 128 {
+            let c = i as u8;
+            table[i] = c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+            i += 1;
+        }
+        table
+    };
+    PART[b as usize]
 }
 
 fn identifier_part(c: char) -> bool {
@@ -129,6 +141,7 @@ pub fn identifier_len(s: &str, jsx: bool) -> usize {
     identifier_end(s, s.chars().next().unwrap().len_utf8(), jsx)
 }
 
+#[inline(always)]
 fn identifier_end(s: &str, mut i: usize, jsx: bool) -> usize {
     while let Some(&b) = s.as_bytes().get(i) {
         if word(b) || (jsx && b == b'-') {
@@ -254,7 +267,7 @@ impl<'a> Lexer<'a> {
             names: Names {
                 source,
                 escaped: false,
-                known: HashMap::new(),
+                known: None,
             },
             pattern_arena: Allocator::default(),
             line_break: false,
@@ -301,7 +314,13 @@ impl<'a> Lexer<'a> {
                 self.size - rest.len() - old.len(),
             );
         }
-        self.skip_trivia()?;
+        // Most tokens touch their neighbour. Skip the trivia scanner for an ordinary
+        // ASCII token, but always check slash (comments) and Unicode whitespace.
+        if matches!(rest.as_bytes().first(), Some(0..=32 | b'/' | 128..)) {
+            self.skip_trivia()?;
+        } else {
+            self.line_break = false;
+        }
         let s = self.rest;
         let bytes = s.as_bytes();
         let Some(&first) = bytes.first() else {
@@ -310,7 +329,13 @@ impl<'a> Lexer<'a> {
         };
         let len = match first {
             b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'\\' | 128.. => {
-                let mut n = identifier_len(s, false);
+                // Dispatch already checked ASCII identifier starts. Only a Unicode start
+                // needs decoding, and an initial backslash goes straight to the escape path.
+                let mut n = if first.is_ascii() && first != b'\\' {
+                    identifier_end(s, 1, false)
+                } else {
+                    identifier_len(s, false)
+                };
                 if bytes.get(n) == Some(&b'\\') {
                     n = escaped_identifier_end(s, n)
                         .map_err(|reason| format!("{reason} at byte {}", self.size - s.len()))?;
@@ -338,6 +363,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
             }
+            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b':' => 1,
             _ => operator(bytes),
         };
         self.gap = &rest[..rest.len() - s.len()];
@@ -358,33 +384,42 @@ impl<'a> Lexer<'a> {
     // In a JSX tag whitespace and comments separate tokens, but the next token may be a
     // quoted attribute, not a JavaScript string. Don't read past the trivia.
     pub fn skip_trivia(&mut self) -> Result<()> {
-        self.line_break = false;
-        while let Some(&first) = self.rest.as_bytes().first() {
-            let s = self.rest;
+        let mut s = self.rest;
+        let mut line_break = false;
+        while let Some(&first) = s.as_bytes().first() {
             match first {
-                b' ' | b'\t' | b'\n' | b'\r' | 11 | 12 => {
-                    self.line_break |= matches!(first, b'\r' | b'\n');
-                    self.rest = &s[1..];
+                b' ' => {
+                    let mut i = 1;
+                    while s.as_bytes().get(i) == Some(&b' ') {
+                        i += 1;
+                    }
+                    s = &s[i..];
+                }
+                b'\t' | b'\n' | b'\r' | 11 | 12 => {
+                    line_break |= matches!(first, b'\r' | b'\n');
+                    s = &s[1..];
                 }
                 128.. => {
                     let c = s.chars().next().unwrap();
                     if c != '\u{feff}' && (!c.is_whitespace() || c == '\u{85}') {
                         break;
                     }
-                    self.line_break |= matches!(c, '\u{2028}' | '\u{2029}');
-                    self.rest = &s[c.len_utf8()..];
+                    line_break |= matches!(c, '\u{2028}' | '\u{2029}');
+                    s = &s[c.len_utf8()..];
                 }
                 b'/' if s.starts_with("//") => {
-                    self.rest = &s[s.find(LINE_ENDS).unwrap_or(s.len())..];
+                    s = &s[s.find(LINE_ENDS).unwrap_or(s.len())..];
                 }
                 b'/' if s.starts_with("/*") => {
                     let (comment, rest) = s[2..].split_once("*/").ok_or("unclosed comment")?;
-                    self.line_break |= comment.contains(LINE_ENDS);
-                    self.rest = rest;
+                    line_break |= comment.contains(LINE_ENDS);
+                    s = rest;
                 }
                 _ => break,
             }
         }
+        self.rest = s;
+        self.line_break = line_break;
         Ok(())
     }
 

@@ -593,6 +593,7 @@ impl<'a> Parser<'a> {
 impl<'a> Parser<'a> {
     // Unlike a binding, a read may name eval or arguments. A class initializer has no
     // arguments object, including inside its arrow functions.
+    #[inline]
     fn reference(&mut self, raw: &'a str) -> Result<&'a str> {
         let name = self.lex.canonical(raw);
         let allowed = match name {

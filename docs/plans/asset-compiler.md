@@ -1851,3 +1851,41 @@ three passes per round. Positive numbers mean slower.
 **Next experiment:** isolate the extra cost of checking ordinary identifiers
 in files without escapes. Keep the complete generated execution checks and
 compare the same Rails files before and after each change.
+
+## Recovering identifier scanning time
+
+The [lexer](../../benchmarks/flyrail/trials/javascript/src/lexer.rs) now starts
+scanning an ordinary ASCII name at the second byte. It checks each subsequent
+byte against a table and still validates Unicode and escapes separately. It
+creates the name index only when comparing an escaped spelling.
+
+Skipping the first byte check alone made little difference. Sampling the old
+binary on Rails JavaScript found more samples in `skip_trivia` than in
+`identifier_end`. The lexer now skips the whitespace and comment scan when
+the next byte already starts an ordinary ASCII token. It consumes runs of
+spaces together and handles single character delimiters directly. Slash and
+non-ASCII bytes still go through the comment and whitespace checks.
+
+Median change in native time within 21 paired rounds per comparison, with
+binary order randomised. Negative means faster. Each Rails sample contained
+64 files and ran three times per round. The two synthetic samples each ran
+64 times per round. They used the same 24 functions with 28 local declarations
+each, spelling the parameter reads as `value` or `\u0076alue`.
+
+| Baseline | Sample | Discovery | Compact |
+| --- | --- | ---: | ---: |
+| `f75a5750e0` with escaped names | Rails JavaScript | −20.3% | −8.6% |
+| `f75a5750e0` | Rails JSX | −22.3% | −9.5% |
+| `f75a5750e0` | Plain reads | −16.3% | −7.9% |
+| `f75a5750e0` | Escaped reads | −12.3% | −6.6% |
+| `ac87b90978` before escaped names | Rails JavaScript | −8.1% | −2.4% |
+| `ac87b90978` | Rails JSX | −11.2% | −5.5% |
+
+The last two rows compare binaries directly rather than combining percentages
+from different runs. Compact time beat the older binary in 17 of 21 JavaScript
+rounds and 16 of 21 JSX rounds. These timings exclude Rails and file I/O.
+
+Against `f75a5750e0`, discovery and differential records matched byte for byte
+on all 10,387 inputs. Both outputs and their byte maps matched on all 7,279
+accepted inputs. The trial passed all 4,037 generated execution comparisons,
+48 dependency probes, 90 scope probes and 12 Chromium checks.
