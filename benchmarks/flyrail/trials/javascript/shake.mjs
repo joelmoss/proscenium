@@ -47,8 +47,8 @@ async function measure({ name, files, check }) {
         ...jsx ? ['--jsx=automatic', '--alias:react.js=./react.js', '--alias:react/jsx-runtime=./react/jsx-runtime', '--loader:=js'] : []] },
       { engine: 'flyrail', bin: flyrail, args: ['bundle', entry, 'flyrail.js'] },
     ]
+    if (before) tools.push({ engine: 'before', bin: resolve(before), args: ['bundle', entry, 'before.js'] })
     if (!profile) {
-      if (before) tools.push({ engine: 'before', bin: resolve(before), args: ['bundle', entry, 'before.js'] })
       const passes = ['none', 'declarations', 'conditional', 'braces', 'parentheses', 'booleans', 'returns']
       if (jsx) passes.push('annotations', 'locals', 'fold')
       for (const engine of passes) {
@@ -66,6 +66,10 @@ async function measure({ name, files, check }) {
       compile(tool)
       const path = join(cwd, `${tool.engine}.js`)
       const code = await readFile(path, 'utf8')
+      if (profile && tool.engine === 'before') {
+        assert.ok(code === await readFile(join(cwd, 'flyrail.js'), 'utf8'), 'JavaScript changed')
+        assert.ok((await readFile(`${path}.map`)).equals(await readFile(join(cwd, 'flyrail.js.map'))), 'Map changed')
+      }
       await check(code)
       if (jsx && tool.engine !== 'before') assert.ok(!code.includes(marker), `${name}: unused component`)
       const mapBytes = (await stat(`${path}.map`)).size

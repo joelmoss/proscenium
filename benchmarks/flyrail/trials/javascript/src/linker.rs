@@ -220,7 +220,12 @@ pub fn build<'a>(inputs: &'a [Input], pool: Option<&ThreadPool>) -> Result<Bundl
         Some(pool) => pool.install(|| inputs.par_iter().map(transform).collect()),
         None => inputs.iter().map(transform).collect(),
     };
-    assemble(inputs, units)
+    let mut bundle = assemble(inputs, units)?;
+    match pool {
+        Some(pool) => pool.install(|| bundle.map.finish(&bundle.code, true)),
+        None => bundle.map.finish(&bundle.code, false),
+    }
+    Ok(bundle)
 }
 
 // File-to-file trial. Read and compile each newly discovered frontier in parallel.
@@ -253,7 +258,10 @@ pub fn files(entry: &str, output: &str) -> Result<(), Box<dyn std::error::Error>
                 if !file.starts_with(&root) {
                     return Err(format!("outside entry directory: {path}"));
                 }
-                let source = std::fs::read_to_string(file).map_err(|e| format!("{path}: {e}"))?;
+                phase!(read, CANONICALIZE);
+                let file = std::fs::File::open(file).map_err(|e| format!("{path}: {e}"))?;
+                phase!(read, OPEN);
+                let source = std::io::read_to_string(file).map_err(|e| format!("{path}: {e}"))?;
                 phase!(read, READ);
                 let unit = flyrail::link(&source, path.ends_with(".jsx"))
                     .map_err(|e| format!("{path}: {e}"))?;
@@ -275,9 +283,11 @@ pub fn files(entry: &str, output: &str) -> Result<(), Box<dyn std::error::Error>
         }
         phase!(frontier, DISCOVER);
     }
-    let bundle = assemble(&inputs, units)?;
+    let mut bundle = assemble(&inputs, units)?;
     phase!(output_clock);
-    let map = serde_json::to_vec(&bundle.map)?;
+    bundle.map.finish(&bundle.code, true);
+    phase!(output_clock, MAP);
+    let map = bundle.map.json()?;
     phase!(output_clock, MAP_JSON);
     std::fs::write(format!("{output}.map"), map)?;
     std::fs::write(output, bundle.code)?;

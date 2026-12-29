@@ -52,15 +52,12 @@ impl Scope {
             point[0] += shift;
         }
         code.push_str(&unit.body[cursor..]);
-        phase!(mapping);
-        map.add(
+        map.queue(
             &module.input.path,
             &module.input.source,
-            &unit.locations,
-            code,
+            std::mem::take(&mut unit.locations),
             start,
         );
-        phase!(mapping, MAP);
         code.push_str(";\n");
     }
 }

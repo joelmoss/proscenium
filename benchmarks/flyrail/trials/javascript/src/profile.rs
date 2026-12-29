@@ -30,7 +30,16 @@ macro_rules! counters {
     ($($name:ident),*) => { $(pub static $name: AtomicU64 = AtomicU64::new(0);)* };
 }
 
-counters!(READ, PARSE, RESOLVE, LOCAL_PRUNE, LOCAL_NAMES, MODULE_PRINT);
+counters!(
+    CANONICALIZE,
+    OPEN,
+    READ,
+    PARSE,
+    RESOLVE,
+    LOCAL_PRUNE,
+    LOCAL_NAMES,
+    MODULE_PRINT
+);
 counters!(
     DISCOVER,
     GRAPH,
@@ -49,6 +58,8 @@ counters!(
 struct Frontier {
     modules: usize,
     wall: u64,
+    canonicalize: u64,
+    open: u64,
     read: u64,
     parse: u64,
     resolve: u64,
@@ -65,6 +76,8 @@ pub fn frontier(clock: &mut Clock, modules: usize) {
     BATCHES.lock().unwrap().push(Frontier {
         modules,
         wall,
+        canonicalize: CANONICALIZE.swap(0, Relaxed),
+        open: OPEN.swap(0, Relaxed),
         read: READ.swap(0, Relaxed),
         parse: PARSE.swap(0, Relaxed),
         resolve: RESOLVE.swap(0, Relaxed),
@@ -88,8 +101,7 @@ pub fn report() {
             "trace": TRACE.load(Relaxed),
             "prune": PRUNE.load(Relaxed),
             "moduleNames": MODULE_NAMES.load(Relaxed),
-            // Emission alternates between patching JS and encoding each module's map.
-            "bundlePrint": EMIT.load(Relaxed) - map,
+            "bundlePrint": EMIT.load(Relaxed),
             "map": map,
             "mapJson": MAP_JSON.load(Relaxed),
             "write": WRITE.load(Relaxed),

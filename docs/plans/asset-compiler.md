@@ -2981,3 +2981,46 @@ records raw phase times and batch sizes. Only the instrumented binary
 includes the phase clocks. All 70 profiled builds matched the ordinary
 JavaScript and maps byte for byte. A separate three-module case with
 Unicode matched `2a07780fe8` with one and four workers.
+
+## Parallel source maps
+
+The [map writer](../../benchmarks/flyrail/trials/javascript/src/sourcemap.rs)
+encodes each module after the linker patches its identifiers. A module starts
+on a fresh generated line. Only its first segment needs the preceding
+module's source position. The join writes those segments in order and
+counts intervening lines, including modules with no mappings. Below 64 KiB
+of generated code the writer runs serially. The file writer copies the
+mapping alphabet directly into JSON. Paths and source text still use
+serde_json for escaping.
+
+For a direct comparison, set `FLYRAIL_BEFORE` to the absolute path of
+the release binary from `41b58302f1` and repeat the profile command above.
+The runner checks both output files against that binary before timing.
+These are medians in milliseconds from 14 rounds on the same M5 Pro.
+
+| Entry | Previous | New | esbuild | esbuild / new | Rounds at least 2× |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| React inbox | 4.095 | 4.250 | 8.558 | 2.01× | 8/14 |
+| React shop | 4.309 | 4.392 | 8.954 | 2.04× | 12/14 |
+| React pricing | 2.985 | 3.031 | 7.247 | 2.39× | 14/14 |
+| Three.js, full | 132.002 | 90.772 | 193.522 | 2.13× | 7/14 |
+| Three.js, four names | 179.085 | 127.894 | 266.758 | 2.09× | 10/14 |
+
+The new binary beat the previous one in 27 of 28 large rounds. The
+selective run was slower for all three binaries. Compare within each row,
+not across runs. React medians rose by 0.05 to 0.16 ms.
+
+Mean encoding time fell from about 39 ms in the earlier profile to 5.74
+and 7.35 ms. JSON still took 15.93 and 17.98 ms. These separate profiles
+do not establish a consistent serialization speedup.
+
+Across workers, canonicalizing paths and checking containment took 31%
+of summed worker time on both large graphs. Opening files took 38% to
+39%, and reading and closing them took 5%. These costs overlap. The next
+filesystem experiment should target path lookup and opening, not larger
+read buffers. Keep the entry directory boundary and symlink checks.
+
+All five workloads matched the previous JavaScript and maps. All 70
+profiled outputs matched ordinary builds. A large JSX graph with Unicode,
+mixed line endings and reordered positions also matched with one and four
+workers. The linker passed 73 graphs, 16 rejections and four map positions.

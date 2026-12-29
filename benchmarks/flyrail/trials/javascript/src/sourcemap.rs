@@ -1,6 +1,7 @@
 // Incremental source map v3 writer. Lines end at LF, CR, CRLF, U+2028 and U+2029, as in JavaScript,
 // and columns count UTF-16 code units.
 use memchr::memchr3_iter;
+use rayon::prelude::*;
 use serde::{Serialize, Serializer};
 
 const BLOCK: usize = 64;
@@ -23,91 +24,136 @@ pub(crate) struct SourceMap<'a> {
     mappings: String,
     sources_content: Vec<&'a str>,
     #[serde(skip)]
-    generated: Generated,
-    #[serde(skip)]
-    previous: Previous,
-    #[serde(skip)]
-    index: Index,
+    pending: Vec<Body>,
 }
 
-// Resume point in the bundle: `column` is the UTF-16 column of byte `offset`.
+struct Body {
+    start: usize,
+    locations: Vec<[usize; 2]>,
+}
+
 #[derive(Default)]
-struct Generated {
+struct Chunk {
+    first: [usize; 4],
+    last: [usize; 4],
     offset: usize,
-    column: usize,
+    tail: String,
 }
 
-// Mapping fields are deltas from the last segment. The generated column restarts on each line.
-#[derive(Default)]
-struct Previous {
-    generated_column: usize,
-    source: usize,
-    line: usize,
-    column: usize,
+// Each emitted body starts on a fresh line. Its first generated column is independent,
+// but the first source, line and column deltas need the preceding nonempty module.
+fn encode(index: &mut Index, id: usize, source: &str, body: &Body, code: &str) -> Chunk {
+    let mut chunk = Chunk::default();
+    if body.locations.is_empty() {
+        return chunk;
+    }
+    index.reset(source);
+    chunk.tail.reserve(body.locations.len() * 6);
+    let bytes = code.as_bytes();
+    let mut lines = line_starts(bytes, body.start).peekable();
+    let mut offset = body.start;
+    let mut column = 0;
+    let mut line = 0;
+    for (i, &[generated, original]) in body.locations.iter().enumerate() {
+        let target = body.start + generated;
+        let mut newline = false;
+        while let Some(start) = lines.next_if(|&start| start <= target) {
+            if i != 0 {
+                chunk.tail.push(';');
+            }
+            offset = start;
+            column = 0;
+            chunk.last[0] = 0;
+            newline = true;
+        }
+        column += utf16_units(&bytes[offset..target]);
+        offset = target;
+        line = index.line(original, line);
+        let point = [column, id, line, index.column(source, original, line)];
+        if i == 0 {
+            chunk.first = point;
+        } else {
+            if !newline {
+                chunk.tail.push(',');
+            }
+            segment(&mut chunk.tail, point, chunk.last);
+        }
+        chunk.last = point;
+    }
+    chunk.offset = offset;
+    chunk
+}
+
+fn segment(out: &mut String, point: [usize; 4], before: [usize; 4]) {
+    for i in 0..4 {
+        push_vlq(out, point[i] as i64 - before[i] as i64);
+    }
 }
 
 impl<'a> SourceMap<'a> {
-    /// Maps one module body. `code` may only have been appended to since the last call, and all
-    /// offsets must be character boundaries. `locations` holds `[generated, original]` byte offsets,
-    /// with generated relative to `start` and strictly increasing. Original may be in any order.
-    pub(crate) fn add(
+    pub(crate) fn queue(
         &mut self,
         path: &'a str,
         source: &'a str,
-        locations: &[[usize; 2]],
-        code: &str,
+        locations: Vec<[usize; 2]>,
         start: usize,
     ) {
-        let source_id = self.sources.len();
         self.sources.push(path);
         self.sources_content.push(source);
-        if locations.is_empty() {
-            return;
-        }
+        self.pending.push(Body { start, locations });
+    }
 
-        self.index.reset(source);
-        self.mappings.reserve(locations.len() * 6);
-        let bytes = code.as_bytes();
-        let mut lines = line_starts(bytes, self.generated.offset);
-        let mut next_line = lines.next();
-        let mut line = 0;
-
-        for &[generated, original] in locations {
-            let target = start + generated;
-            while let Some(line_start) = next_line
-                && line_start <= target
-            {
+    pub(crate) fn finish(&mut self, code: &str, parallel: bool) {
+        let bodies = std::mem::take(&mut self.pending);
+        let chunks: Vec<_> = if parallel && code.len() >= 64 * 1024 {
+            bodies
+                .par_iter()
+                .enumerate()
+                .map_init(Index::default, |index, (id, body)| {
+                    encode(index, id, self.sources_content[id], body, code)
+                })
+                .collect()
+        } else {
+            let mut index = Index::default();
+            bodies
+                .iter()
+                .enumerate()
+                .map(|(id, body)| encode(&mut index, id, self.sources_content[id], body, code))
+                .collect()
+        };
+        self.mappings
+            .reserve(chunks.iter().map(|c| c.tail.len() + 12).sum());
+        let mut offset = 0;
+        let mut previous = [0; 4];
+        for (body, chunk) in bodies.into_iter().zip(chunks) {
+            if body.locations.is_empty() {
+                continue;
+            }
+            debug_assert!(code[..body.start].ends_with('\n'));
+            let first = body.start + body.locations[0][0];
+            for _ in line_starts(&code.as_bytes()[..first], offset) {
                 self.mappings.push(';');
-                self.generated.offset = line_start;
-                self.generated.column = 0;
-                self.previous.generated_column = 0;
-                next_line = lines.next();
             }
-            self.generated.column += utf16_units(&bytes[self.generated.offset..target]);
-            self.generated.offset = target;
-
-            line = self.index.line(original, line);
-            let column = self.index.column(source, original, line);
-
-            if !matches!(self.mappings.as_bytes().last(), None | Some(b';')) {
-                self.mappings.push(',');
-            }
-            let previous = &self.previous;
-            for (value, before) in [
-                (self.generated.column, previous.generated_column),
-                (source_id, previous.source),
-                (line, previous.line),
-                (column, previous.column),
-            ] {
-                push_vlq(&mut self.mappings, value as i64 - before as i64);
-            }
-            self.previous = Previous {
-                generated_column: self.generated.column,
-                source: source_id,
-                line,
-                column,
-            };
+            previous[0] = 0;
+            segment(&mut self.mappings, chunk.first, previous);
+            self.mappings.push_str(&chunk.tail);
+            previous = chunk.last;
+            offset = chunk.offset;
         }
+    }
+
+    pub(crate) fn json(&self) -> serde_json::Result<Vec<u8>> {
+        let content: usize = self.sources_content.iter().map(|s| s.len()).sum();
+        let mut out = Vec::with_capacity(self.mappings.len() + content + content / 4 + 128);
+        out.extend_from_slice(br#"{"version":3,"sources":"#);
+        serde_json::to_writer(&mut out, &self.sources)?;
+        // Base64 VLQ, commas and semicolons never need JSON escaping.
+        out.extend_from_slice(br#","names":[],"mappings":""#);
+        out.extend_from_slice(self.mappings.as_bytes());
+        out.extend_from_slice(br#"","sourcesContent":"#);
+        serde_json::to_writer(&mut out, &self.sources_content)?;
+        out.push(b'}');
+        Ok(out)
     }
 }
 
