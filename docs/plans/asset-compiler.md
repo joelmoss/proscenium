@@ -3480,3 +3480,28 @@ responses went through the same esbuild ESM transform:
 
 Reprinting can increase size. This compares two development responses
 after identical processing, not the output of two production builds.
+
+### What accounts for the remaining bytes?
+
+Flyrail now folds braced environment guards without an `else`, retaining
+hoisted `var` bindings in flat bodies. It rejects writes to the global
+environment constant instead of printing an assignment to a string.
+An ESM entry no longer constructs its own namespace object unless the
+graph reads it.
+
+The development response fell to 45,845 bytes. The same ESM transform
+and gzip gave 15,132 bytes for Flyrail and 14,087 for Proscenium.
+Turning on tree shaking in that transform removed no uncompressed bytes
+from either output. Both still contained 294 `function` tokens.
+
+The Flyrail entry restores 110 function names. The probe measured the
+body without that preamble at 14,117 bytes after normalization and gzip.
+That accounts for 1,015 of the 1,045 extra bytes. It is a size experiment
+only. The browser runs the complete response because removing those calls
+changes what JavaScript sees in `Function.name`.
+
+Setting the trial environment to `production` removed all 12 comparisons
+in this layout. Its 42,437 byte response passed the same tooltip checks.
+This used local sources and a compiler setting, not a production Rails app.
+The development middleware medians were 10.401 ms for Proscenium and
+4.058 ms clean or 1.191 ms warm for Flyrail.

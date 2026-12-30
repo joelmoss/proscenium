@@ -22,6 +22,13 @@ impl<'a> Parser<'a> {
         let close = self.lex.mark().saturating_sub(1);
         let first = self.controlled()?;
         let alternative = self.lex.eat("else")?;
+        if list
+            && !alternative
+            && close == start + 9
+            && let Some(plan) = &mut self.lex.plan
+        {
+            plan.environment_guard(start);
+        }
         if !alternative && !(list && first.is_some() && self.lex.token == "return") {
             return Ok(());
         }

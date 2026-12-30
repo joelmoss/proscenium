@@ -112,7 +112,11 @@ const site = {
   'maps/async.js': `export const open = () => import('./root.js')
     export const label = 'async-marker'`,
   'order/main.js': `import './red.css'; import './view.jsx'
-    const local = process => process.env.NODE_ENV
+    const local = process => { process.env.NODE_ENV = 'local'; return process.env.NODE_ENV }
+    if (process.env.NODE_ENV !== 'production') { globalThis.deadGuardMarker = true }
+    if (process.env.NODE_ENV === 'production') { globalThis.liveGuard = true }
+    if (process.env.NODE_ENV === 'development') { var hoisted = deadGuardMarker(), another = 1 }
+    globalThis.hoisted = [hoisted, another]
     globalThis.modes = [process.env.NODE_ENV, local({env:{NODE_ENV:'local'}}), 'process.env.NODE_ENV']`,
   'order/view.jsx': `import './blue.css'; export const view = <aside/>`,
   'order/red.css': 'body {color:red}',
@@ -584,14 +588,30 @@ try {
   mapped()
   browser = await chromium.launch()
   await grouped(browser)
+  for (const [i, target] of ['process.env.NODE_ENV = "x"', '(process.env.NODE_ENV) ||= "x"',
+    '++process.env.NODE_ENV', 'process.env.NODE_ENV--', 'delete process.env.NODE_ENV',
+    '[process.env.NODE_ENV] = ["x"]'].entries()) {
+    writeFileSync(join(base, 'site/order/target.js'), target)
+    for (const mode of ['group', 'split']) {
+      const dir = directory(`target-${i}-${mode}`)
+      const args = mode === 'group' ? [dir, 'order/target.js'] : ['order/target.js', dir]
+      const result = spawnSync(bin, [mode, join(base, 'site/config.json'), ...args], {encoding: 'utf8'})
+      assert.notEqual(result.status, 0, target)
+      assert.match(result.stderr, /cannot write process\.env\.NODE_ENV/, target)
+    }
+  }
   const orderConfig = join(base, 'site/order.json')
   writeFileSync(orderConfig, JSON.stringify({root: '.', environment: 'production', aliases: {'react/jsx-runtime': '/order/runtime.js'}}))
   for (const mode of ['group', 'split']) {
     const dir = directory(`order-${mode}`)
     const args = mode === 'group' ? [dir, 'order/main.js'] : ['order/main.js', dir]
     execFileSync(bin, [mode, orderConfig, ...args])
+    for (const file of list(dir)) {
+      assert.doesNotMatch(readFileSync(join(dir, file), 'utf8'), /deadGuardMarker/)
+    }
     await visit(browser, splitLoader(dir), 'order/main.js', async page => {
       assert.deepEqual(await page.evaluate(() => globalThis.modes), ['production', 'local', 'process.env.NODE_ENV'])
+      assert.equal(await page.evaluate(() => globalThis.liveGuard && globalThis.hoisted.every(x => x === undefined)), true)
       assert.equal(await page.evaluate(() => globalThis.seen), 'rgb(255, 0, 0)')
       assert.equal(await color(page), 'rgb(0, 0, 255)')
     })

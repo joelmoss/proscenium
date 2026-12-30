@@ -142,7 +142,20 @@ pub(super) fn emit<'a>(
     if !esm {
         code.push_str("var FlyrailBundle=(function(){\"use strict\";");
     }
-    write!(code,"const {namespace}=e=>{{const n=Object.create(null);for(const k of Object.keys(e).sort())Object.defineProperty(n,k,{{get:e[k],enumerable:true}});Object.defineProperty(n,Symbol.toStringTag,{{value:'Module'}});return Object.preventExtensions(n)}};").unwrap();
+    // An ESM entry exports bindings directly. Only a live namespace edge back to
+    // the entry needs an object inside the bundle.
+    let entry_object = !esm
+        || reachable.iter().any(|usage| {
+            usage
+                .imports
+                .iter()
+                .any(|&(slot, target)| usage.live[slot] && matches!(target, Target::Namespace(0)))
+                || usage
+                    .exports
+                    .iter()
+                    .flatten()
+                    .any(|(_, target)| matches!(target, Target::Namespace(0)))
+        });
     // Namespace objects are observable only at the entry and at actual namespace
     // reads. Install getters before evaluation, including across star cycles.
     let mut namespaces = 0;
@@ -150,6 +163,12 @@ pub(super) fn emit<'a>(
         let Some(exports) = &uses.exports else {
             continue;
         };
+        if id == 0 && !entry_object {
+            continue;
+        }
+        if namespaces == 0 {
+            write!(code,"const {namespace}=e=>{{const n=Object.create(null);for(const k of Object.keys(e).sort())Object.defineProperty(n,k,{{get:e[k],enumerable:true}});Object.defineProperty(n,Symbol.toStringTag,{{value:'Module'}});return Object.preventExtensions(n)}};").unwrap();
+        }
         namespaces += 1;
         write!(
             code,

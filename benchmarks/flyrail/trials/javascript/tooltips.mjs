@@ -13,7 +13,7 @@ function measure(code) {
   }).code)
   return { served: size(code), whitespace: compact({ minifyWhitespace: true }),
     identifiers: compact({ minifyWhitespace: true, minifyIdentifiers: true }),
-    minified: compact({ minify: true }) }
+    minified: compact({ minify: true }), shaken: compact({ minify: true, treeShaking: true }) }
 }
 
 async function exercise(browser, code) {
@@ -66,6 +66,12 @@ try {
   const reference = await exercise(browser, proscenium)
   const candidate = await exercise(browser, warm)
   assert.deepEqual(candidate, reference)
+  // Diagnostic only: never execute the variant that discards observable function names.
+  const boundary = warm.indexOf('\n')
+  const preamble = warm.slice(0, boundary)
+  assert.match(preamble, /Object\.defineProperty\(.*'name'/)
+  const withoutPreamble = measure(warm.slice(boundary)).minified
   console.log(JSON.stringify({ chromium: browser.version(), observed: candidate,
-    proscenium: measure(proscenium), flyrail: measure(warm) }))
+    proscenium: measure(proscenium), flyrail: measure(warm),
+    preamble: size(preamble), withoutPreamble }))
 } finally { await browser.close() }

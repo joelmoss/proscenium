@@ -65,6 +65,93 @@ impl Token<'_> {
 }
 
 impl<'a> Plan<'a> {
+    // The parser knows which operand is written, but only resolution can tell whether
+    // process is global. Keep the marker on the property until both facts are known.
+    pub fn environment_target(&mut self, start: usize, pattern: bool) {
+        let tokens = &mut self.tokens[start..];
+        if pattern {
+            for i in 0..tokens.len() {
+                if matches!(tokens[i].text, Text::Source("NODE_ENV"))
+                    && tokens[i + 1..]
+                        .iter()
+                        .find(|t| !matches!(t.text, Text::Source(")")))
+                        .is_none_or(|t| matches!(t.text, Text::Source("," | "}" | "]" | "=")))
+                {
+                    tokens[i].flags |= super::ENV_TARGET;
+                }
+            }
+        } else if let Some(last) = tokens
+            .iter_mut()
+            .rev()
+            .find(|t| !matches!(t.text, Text::Source(")")))
+            && matches!(last.text, Text::Source("NODE_ENV"))
+        {
+            last.flags |= super::ENV_TARGET;
+        }
+    }
+
+    pub fn environment_guard(&mut self, start: usize) {
+        if (self.native || self.passes.fold)
+            && matches!(self.tokens[start + 2].text, Text::Source("process"))
+            && matches!(self.tokens[start + 7].text, Text::Source("===" | "!=="))
+            && matches!(self.tokens[start + 10].text, Text::Source("{"))
+        {
+            self.guards.push(start..self.tokens.len());
+        }
+    }
+
+    // Only a complete, braced if without an else in a statement list. Keep the scope
+    // (and avoid introducing a directive); a dead var still hoists outside its block.
+    pub(super) fn fold_environment_guards(&mut self, environment: &str) {
+        for range in &self.guards {
+            let tokens = &mut self.tokens[range.clone()];
+            if tokens[0].flags & OMIT != 0 || !matches!(tokens[2].text, Text::Quoted(_)) {
+                continue;
+            }
+            let Text::Source(literal) = tokens[8].text else {
+                continue;
+            };
+            let Some(value) = literal.get(1..literal.len().saturating_sub(1)) else {
+                continue;
+            };
+            if !literal.starts_with(['"', '\'']) || value.contains('\\') {
+                continue;
+            }
+            let equal = matches!(tokens[7].text, Text::Source("==="));
+            if (value == environment) == equal {
+                for token in &mut tokens[..10] {
+                    token.flags |= OMIT;
+                }
+                tokens[10].flags &= !OMIT;
+                tokens.last_mut().unwrap().flags &= !OMIT;
+            } else {
+                // In a flat body every var belongs to this function. Retain the original
+                // binding tokens (including their link slots) but not their initializers.
+                // Nested blocks can contain other functions or a catch binding.
+                let body = &tokens[11..tokens.len() - 1];
+                let hoist = body.iter().any(|t| t.role == Role::Var);
+                if hoist && body.iter().any(|t| matches!(t.text, Text::Source("{"))) {
+                    continue;
+                }
+                tokens[0].text = Text::Generated(";");
+                for token in &mut tokens[1..] {
+                    token.flags |= OMIT;
+                }
+                if hoist {
+                    for i in 11..tokens.len() - 1 {
+                        if tokens[i].role == Role::Var {
+                            let prefix = &mut tokens[i - 1];
+                            prefix.flags = 0;
+                            prefix.role = Role::Plain;
+                            prefix.text = Text::Generated("var ");
+                            tokens[i].flags = tokens[i].flags & super::MODULE | SEMICOLON;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn enable_optimizations(&mut self) {
         self.passes = *PASSES;
     }
@@ -143,6 +230,18 @@ impl<'a> Plan<'a> {
     // JSX moves the key behind the children. Each completed declaration in the rotated
     // suffix is wholly inside the key or wholly outside it. Enclosing declarations finish later.
     pub(super) fn move_locals(&mut self, key: &Range<usize>) {
+        for guard in self.guards.iter_mut().rev() {
+            if guard.start < key.start {
+                break;
+            }
+            let len = guard.len();
+            let start = if guard.start < key.end {
+                guard.start + (self.tokens.len() - key.end)
+            } else {
+                guard.start - key.len()
+            };
+            *guard = start..start + len;
+        }
         for local in self.locals.iter_mut().rev() {
             if local.range.start < key.start {
                 break;

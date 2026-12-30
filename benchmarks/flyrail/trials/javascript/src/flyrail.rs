@@ -65,7 +65,7 @@ pub(crate) fn link_with_env(
     phase!(module, PARSE);
     plan.resolve(&mut parser.lex.names)?;
     if let Some(env) = environment {
-        plan.define_environment(env);
+        plan.define_environment(env)?;
     }
     phase!(print);
     let unit = plan.linked();
@@ -84,7 +84,7 @@ pub(crate) fn native(
     let mut lex = program(source, jsx, Some(TokenBuffer::default()), Output::Native)?.lex;
     let mut plan = lex.plan.take().unwrap();
     plan.resolve(&mut lex.names)?;
-    plan.define_environment(environment);
+    plan.define_environment(environment)?;
     plan.native_module(resolve, locations)
 }
 
@@ -862,6 +862,9 @@ impl<'a> Parser<'a> {
     }
 
     fn write_target(&mut self, start: usize, shape: Shape<'_>) {
+        if let Some(plan) = &mut self.lex.plan {
+            plan.environment_target(start, matches!(shape, Destructure(_)));
+        }
         if matches!(shape, Name(_) | GroupedName(_) | Destructure(_))
             && let Some(plan) = &mut self.lex.plan
             && plan.link.is_some()
@@ -1011,6 +1014,11 @@ impl<'a> Parser<'a> {
                     && let Some(plan) = &mut self.lex.plan
                 {
                     plan.negated_literal(mark);
+                }
+                if op == "delete"
+                    && let Some(plan) = &mut self.lex.plan
+                {
+                    plan.environment_target(mark, false);
                 }
                 if matches!(op, "++" | "--") {
                     if !operand.simple() {
