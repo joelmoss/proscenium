@@ -22,6 +22,12 @@ module Proscenium
           end
           next unless details.key?('entryPoint')
 
+          if details['flyrailSheet'] || details['modulepreload']
+            base = File.dirname("/#{outpath}", 2)
+            sheet = details['flyrailSheet']
+            imports = Array(details['modulepreload']).map { File.join(base, it) }
+            entries[[:flyrail, "/#{outpath}"]] = [sheet && File.join(base, sheet), imports]
+          end
           ep = fs_path(details['entryPoint'])
           ep = BundledGems.virtual_path(ep) || ep.delete_prefix(Rails.root.to_s)
 

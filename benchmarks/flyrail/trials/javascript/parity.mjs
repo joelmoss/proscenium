@@ -12,6 +12,10 @@ async function observe(browser, origin) {
   page.on('pageerror', e => errors.push(e.message))
   page.on('response', r => { if (!r.ok()) errors.push(`${r.status()} ${r.url()}`) })
   try {
+    await page.route('**/catalog', async route => {
+      const response = await route.fetch()
+      await route.fulfill({ response, headers: { ...response.headers(), 'Content-Security-Policy': "style-src 'self'" } })
+    })
     await page.goto(`${origin}/catalog`)
     assert.deepEqual(errors, [])
     const snapshot = () => page.evaluate(() => ({
@@ -26,7 +30,7 @@ async function observe(browser, origin) {
     const before = await snapshot()
     assert.equal(before.rows.length, 12)
     assert.deepEqual(before.rows[3], ['Item 3', 'rgb(33, 66, 99)', '3px', '3'])
-    assert.deepEqual(before.effects, ['rgb(255, 0, 0)', 'start'])
+    assert.deepEqual(before.effects, ['rgb(0, 0, 255)', 'start'])
     assert.equal(before.color, 'rgb(0, 0, 255)')
     await page.getByRole('button', { name: 'Item 3', exact: true }).click()
     await page.waitForFunction(() => document.title === 'Details for 3')
@@ -38,7 +42,7 @@ async function observe(browser, origin) {
       const second = await globalThis.fail().catch(error => error)
       return [first.name, first.message, first === second, globalThis.effects]
     })
-    assert.deepEqual(failures, ['TypeError', 'bad panel', true, ['rgb(255, 0, 0)', 'start', 'detail', 'failed']])
+    assert.deepEqual(failures, ['TypeError', 'bad panel', true, ['rgb(0, 0, 255)', 'start', 'detail', 'failed']])
     assert.deepEqual(errors, [])
     return { before, after, failures }
   } finally { await page.close() }

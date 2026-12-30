@@ -59,12 +59,24 @@ module Proscenium
         return if !fragments && !included_comment
 
         out = []
+        hints = Set.new if Proscenium.config.flyrail_library
         Proscenium::Importer.each_javascript(delete: true) do |path, opts|
           next if opts.delete(:lazy)
 
           opts = opts[:js].is_a?(Hash) ? opts[:js] : {}
           if Proscenium.config.flyrail_library && path.start_with?('/') && !path.start_with?('//')
-            path = Flyrail.module_url(path) unless Rails.env.production?
+            if Rails.env.production?
+              sheet, imports = Manifest[[:flyrail, path]]
+              imports&.each do |href|
+                out << helpers.tag.link(rel: 'modulepreload', href:) if hints.add?(href)
+              end
+            else
+              path = Flyrail.module_url(path)
+              sheet = "#{path}.css"
+            end
+            if sheet && hints.add?(sheet)
+              out << helpers.stylesheet_link_tag(sheet, extname: false, preload_links_header: false)
+            end
             opts = opts.merge(type: 'module')
           end
           opts = opts.merge(preload_links_header: false) if fragments

@@ -401,6 +401,7 @@ pub(crate) fn compile(
             pending.push_back((source, None::<usize>));
         }
     }
+    let entry_count = ids.len();
     let mut roots: HashSet<_> = (0..ids.len()).collect();
     let mut queue: VecDeque<_> = (0..ids.len()).collect();
     let mut nodes: Vec<Node> = Vec::new();

@@ -2,6 +2,7 @@
 //! The two delivery modes differ only in which resolved modules the caller asks us to emit.
 pub(crate) mod check;
 pub(crate) mod group;
+mod sheets;
 mod versions;
 use super::{Project, Snapshot, flyrail};
 use crate::emit::Request;
@@ -211,6 +212,9 @@ impl Project<'_> {
             return cache.emit(self, source, input, css, inputs, enqueue);
         }
         if let Some(css) = css {
+            if self.config.signing_key.is_some() {
+                return Ok(input.source);
+            }
             // The browser evaluates this module once, before its importer, even if several lazy
             // chunks reach it. The class facade and the CSS cannot be requested independently.
             let sheet = serde_json::to_string(&css).unwrap();
@@ -296,6 +300,9 @@ pub(crate) fn module(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn
 pub(crate) fn stylesheet(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn Error>> {
     let project = snapshot.project()?;
     let source = project.entry(entry)?;
+    if project.config.signing_key.is_some() && project.logical(&source)? == entry {
+        return Ok(project.sheet(source)?);
+    }
     if project.logical(&source)? != entry || !entry.ends_with(".css") {
         return Err("expected a canonical stylesheet path".into());
     }

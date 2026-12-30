@@ -42,7 +42,7 @@ await withRails(async origin => {
     assert.equal(await page.locator('main').evaluate(el => getComputedStyle(el).color), 'rgb(22, 50, 79)')
     assert.equal(await button.evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(23, 73, 133)')
     assert.ok(!assets.some(r => r.url().includes('details.json')))
-    const sheets = assets.filter(r => r.request().resourceType() === 'stylesheet')
+    const sheets = assets.filter(r => r.request().resourceType() === 'stylesheet' && !r.url().endsWith('.mjs.css'))
     assert.equal(sheets.length, 1)
     sheetURL = new URL(sheets[0].url()).pathname
     sheetText = await sheets[0].text()
@@ -108,8 +108,9 @@ if (process.argv.includes('--compare')) {
             const sheets = assets.filter(r => r.request().resourceType() === 'stylesheet')
             console.log(backend, 'initial assets', assets.length, 'stylesheets', sheets.length)
             if (backend === 'published') {
-              assert.equal(sheets.length, 1)
-              assert.match(await sheets[0].text(), /\.panel_[\s\S]*body\s*\{[^}]*color:/)
+              const css = await Promise.all(sheets.map(sheet => sheet.text()))
+              assert.ok(css.some(body => /\.panel_[\s\S]*body\s*\{[^}]*color:/.test(body)))
+              assert.ok(css.some(body => body.includes('.action_')))
             }
           }
           await button.click()

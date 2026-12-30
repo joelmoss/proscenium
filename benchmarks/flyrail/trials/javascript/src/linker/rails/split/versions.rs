@@ -57,6 +57,7 @@ pub(super) fn publish(files: BTreeMap<String, String>) -> Result<BTreeMap<String
     // Read final static and dynamic operands, not the input graph: grouping, shaking and
     // template dispatch all change the edges. A matching string in application data is inert.
     let mut edges = vec![Vec::new(); names.len()];
+    let mut eager = vec![Vec::new(); names.len()];
     for (id, body) in bodies.iter().enumerate() {
         if !body.contains(".mjs") {
             continue;
@@ -73,6 +74,9 @@ pub(super) fn publish(files: BTreeMap<String, String>) -> Result<BTreeMap<String
                 .ok_or_else(|| format!("missing published module: {path}"))?;
             let offset = path.as_ptr() as usize - body.as_ptr() as usize;
             edges[id].push((offset, target));
+            if edge.kind == "static" {
+                eager[id].push(target);
+            }
         }
         edges[id].sort_unstable();
     }

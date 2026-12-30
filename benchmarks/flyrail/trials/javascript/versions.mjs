@@ -27,6 +27,8 @@ async function visit(origin, route, title) {
   const entry = await page.locator('script[src]').getAttribute('src')
   assert.equal(scripts.length, 2)
   const shared = scripts.find(path => path !== entry)
+  assert.deepEqual(await page.locator('link[rel=modulepreload]').evaluateAll(links =>
+    links.map(link => new URL(link.href).pathname)), [shared])
   assert.ok(shared && scripts.includes(entry))
   return { page, urls: { css, entry, shared } }
 }

@@ -21,6 +21,8 @@ module Proscenium
 
         styles, scripts = entries.partition { it.end_with?('.css') }
         files = scripts.empty? ? {} : compiler.group(*scripts)
+        companions = JSON.parse(files.delete('/companions.json') || '[]').to_h
+        imports = JSON.parse(files.delete('/imports.json') || '{}')
         chunks = files.keys.index_by { File.basename(it) }
         names = scripts.to_h do |path|
           suffix = path.end_with?('.jsx') ? '.jsx.mjs' : '.mjs'
@@ -59,7 +61,22 @@ module Proscenium
           [name, target.to_s]
         end
         outputs = names.to_h do |path, name|
-          [targets.fetch(name), { entryPoint: Rails.root.to_s + path }]
+          details = { entryPoint: Rails.root.to_s + path }
+          key = "./#{File.basename(name)}"
+          if (sheet = companions[key])
+            details[:flyrailSheet] = sheet.delete_prefix('../')
+          end
+          if imports.key?(key)
+            seen = Set[key]
+            queue = [key]
+            queue.each do |source|
+              imports[source]&.each { |dep| queue << dep if seen.add?(dep) }
+            end
+            details[:modulepreload] = queue.drop(1).map do |dep|
+              chunks.fetch(File.basename(dep)).delete_prefix('/')
+            end
+          end
+          [targets.fetch(name), details]
         end
         groups.each do |name, members|
           outputs[targets.fetch(name)] = { stylesheets: members }

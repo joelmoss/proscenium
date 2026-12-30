@@ -6,6 +6,12 @@ module Proscenium
       def self.serve(request, path, type)
         if path.start_with?(Proscenium::Flyrail::PREFIX)
           if path.end_with?('.css')
+            if path.end_with?('.mjs.css')
+              entry = Proscenium::Flyrail.verified_path(path.delete_suffix('.css'))
+              return new(request).serve(entry, stylesheet: true) if entry
+
+              return
+            end
             paths = Proscenium::Flyrail::Sheets.verify(path)
             return new(request).respond(Proscenium::Flyrail::Sheets.build(paths)) if paths
 
