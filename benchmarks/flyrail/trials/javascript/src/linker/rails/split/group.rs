@@ -13,6 +13,8 @@ pub(crate) struct Cache {
 }
 
 struct Cached {
+    unit: Option<crate::linker::Unit>,
+    native: Option<String>,
     inputs: crate::inputs::Inputs,
     locations: Vec<[usize; 2]>,
     raw: String,
@@ -67,7 +69,35 @@ impl Cache {
         let mut locations = Vec::new();
         let mut requests = Vec::new();
         let mut deps = Vec::new();
-        let code = if css.is_some() {
+        // Link authored JS directly. Only native boundaries need the browser printer.
+        let mut unit = flyrail::link(&input.source, input.path.ends_with(".jsx"))
+            .ok()
+            .filter(|unit| {
+                !unit.records.isolated
+                    && unit
+                        .records
+                        .requests
+                        .iter()
+                        .all(|s| s != "proscenium/i18n" && !project.external(s))
+            });
+        let eligible = unit.is_some();
+        let code = if let Some(unit) = &mut unit {
+            if let Source::File(file) = source {
+                for request in &mut unit.records.requests {
+                    let path = project
+                        .locate(file, request)
+                        .map_err(|e| format!("{}: {request}: {e}", input.path))?;
+                    requests.push(std::mem::replace(
+                        request,
+                        url(&project.identity(&path)?.1)?,
+                    ));
+                    let dep = Source::File(path);
+                    deps.push(dep.clone());
+                    enqueue(dep);
+                }
+            }
+            input.source.clone()
+        } else if css.is_some() {
             input.source.clone()
         } else {
             project.emit(
@@ -81,11 +111,11 @@ impl Cache {
                 project.config.source_maps.then_some(&mut locations),
             )?
         };
-        let eligible = flyrail::link(&code, false)
-            .is_ok_and(|u| !u.records.isolated && u.records.requests.len() == deps.len());
         self.modules.insert(
             source.clone(),
             Cached {
+                unit,
+                native: None,
                 inputs,
                 raw: if locations.is_empty() {
                     String::new()
@@ -157,7 +187,12 @@ fn region(nodes: &[Node], root: usize, entries: &HashSet<usize>) -> Option<Vec<u
     Some(order)
 }
 
-fn link(nodes: &mut [Node], order: &[usize], cache: &Cache, maps: bool) -> Result<String, String> {
+fn link(
+    nodes: &mut [Node],
+    order: &[usize],
+    cache: &mut Cache,
+    maps: bool,
+) -> Result<String, String> {
     // Combine only consecutive sheets. An intervening module may read computed styles.
     let mut sheets = HashMap::new();
     let mut first = None;
@@ -180,17 +215,20 @@ fn link(nodes: &mut [Node], order: &[usize], cache: &Cache, maps: bool) -> Resul
             path: node.input.path.clone(),
             source: std::mem::take(&mut node.input.source),
         };
-        if let Some(css) = sheets.remove(&id) {
+        let original = cache.modules.get_mut(&node.file).unwrap();
+        let unit = if let Some(css) = sheets.remove(&id) {
             input.source.insert_str(0, &style(&css));
-        }
-        let mut unit = flyrail::link(&input.source, false)?;
-        if maps {
-            let original = &cache.modules[&node.file];
-            if !original.locations.is_empty() {
-                crate::sourcemap::remap(&mut unit.locations, &original.locations);
-                input.source.clone_from(&original.raw);
+            flyrail::link(&input.source, false)?
+        } else if let Some(unit) = original.unit.take() {
+            unit
+        } else {
+            // A sibling changed after the previous link consumed this unit.
+            let mut unit = flyrail::link(&input.source, input.path.ends_with(".jsx.mjs"))?;
+            for (request, &dep) in unit.records.requests.iter_mut().zip(&nodes[id].deps) {
+                request.clone_from(&nodes[dep].input.path);
             }
-        }
+            unit
+        };
         inputs.push(input);
         units.push(Ok(unit));
     }
@@ -286,7 +324,7 @@ pub(crate) fn compile(
             {
                 code
             } else {
-                link(&mut nodes, &order, &cache, project.config.source_maps)?
+                link(&mut nodes, &order, &mut cache, project.config.source_maps)?
             };
             cache.groups.insert(path, (members, code.clone()));
             code
@@ -296,7 +334,33 @@ pub(crate) fn compile(
             if let Some(css) = &node.css {
                 node.input.source.insert_str(0, &style(css));
             }
-            let original = &cache.modules[&node.file];
+            let original = cache.modules.get_mut(&node.file).unwrap();
+            if node.eligible && node.css.is_none() {
+                if original.native.is_none() {
+                    let input = Input {
+                        path: project.logical(&node.file)?,
+                        source: std::mem::take(&mut node.input.source),
+                    };
+                    original.native = Some(
+                        project.emit(
+                            &node.file,
+                            &input,
+                            |_| {},
+                            None,
+                            project
+                                .config
+                                .source_maps
+                                .then_some(&mut original.locations),
+                        )?,
+                    );
+                    if project.config.source_maps {
+                        original.raw = input.source;
+                    }
+                }
+                node.input
+                    .source
+                    .clone_from(original.native.as_ref().unwrap());
+            }
             if !original.locations.is_empty() {
                 let mut map = crate::sourcemap::SourceMap::default();
                 map.queue(

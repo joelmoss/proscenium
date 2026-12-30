@@ -194,21 +194,6 @@ impl<'a> SourceMap<'a> {
     }
 }
 
-// The linker reads native output, so its originals are offsets into that text. Send each one
-// through the native token that covers it to reach the authored source. Text before the first
-// native token, such as the JSX runtime import, was never authored and stays unmapped.
-#[cfg(feature = "rails")]
-pub(crate) fn remap(locations: &mut Vec<[usize; 2]>, native: &[[usize; 2]]) {
-    locations.retain_mut(|point| {
-        let after = native.partition_point(|token| token[0] <= point[1]);
-        let Some(token) = after.checked_sub(1) else {
-            return false;
-        };
-        point[1] = native[token][1];
-        true
-    });
-}
-
 // Call this after `finish`: the comment is not part of the mapped code. Sources named by their
 // served URL, `/_flyrail<logical>.mjs`, appear under the logical filename.
 #[cfg(feature = "rails")]
