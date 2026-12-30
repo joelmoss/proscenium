@@ -12,9 +12,10 @@ async function withRails(run, backend = 'flyrail') {
   })
   const exited = once(child, 'exit')
   try {
-    const port = (await text(child.stdio[3])).trim()
-    assert.ok(port, 'Rails failed to boot')
-    await run(`http://127.0.0.1:${port}`)
+    const ready = await text(child.stdio[3])
+    assert.ok(ready, 'Rails failed to boot')
+    const { port, ...runtime } = JSON.parse(ready)
+    await run(`http://127.0.0.1:${port}`, runtime)
   } finally {
     child.stdin.end()
     const [code, signal] = await exited
@@ -83,18 +84,19 @@ console.log('Dummy Rails page, scoped styles, lazy JSON, signed URLs and cold wo
 
 if (process.argv.includes('--compare')) {
   const browser = await chromium.launch()
+  const warmups = 30
+  const samples = 9
+  console.log({ chromium: browser.version(), warmups, samples })
   try {
     for (const backend of ['esbuild', 'flyrail', 'published-separate', 'published']) {
-      await withRails(async origin => {
-        const times = []
-        const ttfb = [], after = []
-        for (let i = 0; i < 10; i++) {
-          const page = await browser.newPage()
-          page.setDefaultTimeout(5000)
+      await withRails(async (origin, runtime) => {
+        console.log(backend, runtime)
+        async function visit(page, phase) {
           const assets = []
-          page.on('response', r => {
+          const collect = r => {
             if (['script', 'stylesheet'].includes(r.request().resourceType())) assets.push(r)
-          })
+          }
+          page.on('response', collect)
           const response = await page.goto(`${origin}/flyrail`)
           assert.equal(response.status(), 200)
           const button = page.getByRole('button', { name: 'Load details' })
@@ -102,11 +104,7 @@ if (process.argv.includes('--compare')) {
           assert.equal(await page.locator('main').evaluate(el => getComputedStyle(el).color), 'rgb(22, 50, 79)')
           assert.equal(await button.evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(23, 73, 133)')
           const { responseStart, loadEventEnd } = await page.evaluate(() => performance.getEntriesByType('navigation')[0].toJSON())
-          if (i) {
-            times.push(loadEventEnd)
-            ttfb.push(responseStart)
-            after.push(loadEventEnd - responseStart)
-          } else {
+          if (phase === 'first') {
             const sheets = assets.filter(r => r.request().resourceType() === 'stylesheet')
             console.log(backend, 'initial assets', assets.length, 'stylesheets', sheets.length)
             if (backend === 'published') {
@@ -116,16 +114,38 @@ if (process.argv.includes('--compare')) {
           }
           await button.click()
           await page.getByText('The browser requested this module when you clicked.').waitFor()
-          if (backend === 'published') {
+          if (backend.startsWith('published')) {
+            const revalidate = phase === 'repeat' || phase === 'warmup'
             for (const asset of assets) {
-              assert.equal(asset.status(), 200)
+              assert.ok(asset.status() === 200 || (revalidate && asset.status() === 304), asset.url())
               assert.match(asset.url(), /\/[a-f0-9]{64}\/[a-f0-9]{64}\./)
             }
           }
+          page.off('response', collect)
+          return { load: loadEventEnd, firstByte: responseStart, afterFirstByte: loadEventEnd - responseStart }
+        }
+
+        // Rails is already listening. Measure first use, not process boot or precompilation.
+        const warm = await browser.newPage()
+        warm.setDefaultTimeout(5000)
+        console.log(backend, 'first navigation ms', await visit(warm, 'first'))
+        for (let i = 0; i < warmups; i++) await visit(warm, 'warmup')
+        await warm.close()
+
+        const fresh = [], repeat = []
+        for (let i = 0; i < samples; i++) {
+          const page = await browser.newPage()
+          page.setDefaultTimeout(5000)
+          fresh.push(await visit(page, 'fresh'))
+          repeat.push(await visit(page, 'repeat'))
           await page.close()
         }
-        const median = values => values.sort((a, b) => a - b)[4].toFixed(1)
-        console.log(backend, 'median ms', { load: median(times), firstByte: median(ttfb), afterFirstByte: median(after) })
+        for (const [label, rows] of [['fresh', fresh], ['repeat', repeat]]) {
+          const median = key => rows.map(row => row[key]).sort((a, b) => a - b)[samples >> 1].toFixed(1)
+          console.log(backend, label, 'median ms', {
+            load: median('load'), firstByte: median('firstByte'), afterFirstByte: median('afterFirstByte')
+          })
+        }
       }, backend)
     }
   } finally {

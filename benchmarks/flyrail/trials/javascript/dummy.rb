@@ -40,7 +40,9 @@ server = Puma::Server.new(Rails.application, nil, { min_threads: 1, max_threads:
 server.add_tcp_listener('127.0.0.1', 0)
 server.run
 begin
-  IO.new(3, 'w').tap { it.puts(server.connected_ports.fetch(0)) }.close
+  info = { port: server.connected_ports.fetch(0), ruby: RUBY_DESCRIPTION, rails: Rails.version,
+           environment: Rails.env, yjit: defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled? }
+  IO.new(3, 'w').tap { it.puts(JSON.generate(info)) }.close
   $stdin.read
 ensure
   server.stop(true)
