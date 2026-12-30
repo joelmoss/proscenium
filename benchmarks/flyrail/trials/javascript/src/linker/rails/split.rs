@@ -294,7 +294,15 @@ pub(crate) fn module(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn
     if project.config.signing_key.is_some() && project.logical(&file)? != entry {
         return Err("asset path changed during resolution".into());
     }
-    Ok(project.module(&file, |_| {}, None)?)
+    let mut code = project.module(&file, |_| {}, None)?;
+    if project.config.signing_key.is_some() {
+        sheets::gate(&mut code, |path| {
+            Ok(path
+                .starts_with("/_flyrail/")
+                .then(|| format!("{path}.css")))
+        })?;
+    }
+    Ok(code)
 }
 
 pub(crate) fn stylesheet(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn Error>> {

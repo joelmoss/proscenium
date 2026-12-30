@@ -118,5 +118,20 @@ pub(super) fn publish(files: BTreeMap<String, String>) -> Result<BTreeMap<String
         };
         output.insert(format!("/{}/{}", versions[id], &names[id][2..]), code);
     }
+    let mut imports = BTreeMap::new();
+    for (id, targets) in eager.iter().enumerate() {
+        if !targets.is_empty() {
+            imports.insert(
+                &names[id],
+                targets.iter().map(|&t| &names[t]).collect::<Vec<_>>(),
+            );
+        }
+    }
+    if !imports.is_empty() {
+        output.insert(
+            "/imports.json".into(),
+            serde_json::to_string(&imports).map_err(|e| e.to_string())?,
+        );
+    }
     Ok(output)
 }

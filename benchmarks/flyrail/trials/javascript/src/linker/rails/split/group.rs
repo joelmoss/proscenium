@@ -447,7 +447,11 @@ pub(crate) fn compile(
             runtime: cached.runtime,
             opaque: cached.opaque,
             unchanged: cached.unchanged,
-            css: cached.css.clone(),
+            css: if project.config.relative_modules {
+                None
+            } else {
+                cached.css.clone()
+            },
             deps,
             parents: Vec::new(),
             parent,
@@ -530,7 +534,46 @@ pub(crate) fn compile(
     cache.modules.retain(|key, _| ids.contains_key(key));
     *snapshot.cache.lock().unwrap() = cache;
     if project.config.relative_modules {
+        use sha2::{Digest, Sha256};
+        let lookup: HashMap<_, _> = nodes
+            .iter()
+            .map(|node| (node.input.path.as_str(), &node.file))
+            .collect();
+        let mut sheets = BTreeMap::new();
+        let mut urls = HashMap::new();
+        let mut extract = |path: &str| -> Result<Option<String>, String> {
+            let Some(source) = lookup.get(path) else {
+                return Ok(None);
+            };
+            if let Some(url) = urls.get(path) {
+                return Ok(Clone::clone(url));
+            }
+            let css = project.sheet((*source).clone())?;
+            let url = (!css.is_empty()).then(|| {
+                let digest = Sha256::digest(css.as_bytes());
+                sheets.insert(format!("/styles/{digest:x}.css"), css);
+                format!("../styles/{digest:x}.css")
+            });
+            urls.insert(path.to_owned(), url.clone());
+            Ok(url)
+        };
+        let mut companions = Vec::new();
+        for node in &nodes[..entry_count] {
+            if let Some(url) = extract(&node.input.path)? {
+                companions.push((node.input.path.clone(), url));
+            }
+        }
+        for code in files.values_mut() {
+            super::sheets::gate(code, &mut extract)?;
+        }
         files = super::versions::publish(files)?;
+        files.extend(sheets);
+        if !companions.is_empty() {
+            files.insert(
+                "/companions.json".into(),
+                serde_json::to_string(&companions)?,
+            );
+        }
     }
     Ok(files)
 }
