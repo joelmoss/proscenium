@@ -330,12 +330,12 @@ bytes. Each returned literal static imports and reexports, dynamic imports and d
 calls to an unbound `require`. The comparison preserves duplicate paths and import kinds,
 but not source order. It cannot establish evaluation order or the CSS cascade.
 
-- [Flyrail](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) uses a handwritten
-  [lexer](../../benchmarks/flyrail/trials/javascript/src/lexer.rs) and a recursive descent
+- [Flyrail](../../flyrail/src/flyrail.rs) uses a handwritten
+  [lexer](../../flyrail/src/lexer.rs) and a recursive descent
   parser in Rust. It parses expressions by precedence and switches between JavaScript,
   JSX text, regular expressions and templates. It keeps the facts needed for module
   strings and `require` shadowing, not a tree or a general symbol table.
-- [Oxc](../../benchmarks/flyrail/trials/javascript/src/oxc.rs) builds a tree and a module
+- [Oxc](../../flyrail/src/oxc.rs) builds a tree and a module
   record. It reuses an arena, visits nested expressions when necessary and resolves
   scopes when a local binding might hide a `require` call. This is not a full semantic
   check on every file.
@@ -375,7 +375,7 @@ Apple M5 Pro, Darwin 27.3.0 arm64, Rust 1.100.1, Oxc 0.165.1, Go 1.27.5 and
 `esbuild-internal v0.28.2-9b682755`. Each cell is median / p95 in microseconds for one
 pass over the entire row, not one file. Each of 24 samples starts a new process, warms it
 with three passes, then averages the timed passes. The driver rotates engine order.
-The [Rust timer](../../benchmarks/flyrail/trials/javascript/src/lib.rs) and Go timer
+The [Rust timer](../../flyrail/src/lib.rs) and Go timer
 exclude process startup, JSON and file reads. No parsed results are cached.
 
 | Input | Files | Bytes | Passes per sample | Flyrail | Oxc | esbuild |
@@ -400,7 +400,7 @@ bundle exec ruby bench.rb flyrail --javascript --samples 24 --json tmp/flyrail-j
 ```
 
 Use a new output filename for each run. The driver builds the native programs under
-`tmp/flyrail-js` with the [Cargo lock](../../benchmarks/flyrail/trials/javascript/Cargo.lock)
+`tmp/flyrail-js` with the [Cargo lock](../../flyrail/Cargo.lock)
 and [Go module](../../go.mod), without starting a browser or a Rails server.
 
 **Next question:** can a single parse retain enough information to lower JSX, preserve
@@ -580,16 +580,16 @@ esbuild, or shown that anyone would notice the difference on a Rails request.
 
 ### What the parser keeps
 
-The [Rust parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) can still
+The [Rust parser](../../flyrail/src/flyrail.rs) can still
 collect dependencies alone. When asked for output it records tokens with their source
 offsets, the scope they belong to and the role each name plays. The
-[JSX reader](../../benchmarks/flyrail/trials/javascript/src/flyrail/jsx.rs) replaces
+[JSX reader](../../flyrail/src/flyrail/jsx.rs) replaces
 elements with calls to the [automatic React runtime](https://react.dev/blog/2020/09/22/introducing-the-new-jsx-transform).
 It chooses `jsx` or `jsxs` once it knows how many children the element has. A component
 name is a reference. In `View.Header`, only `View` is a reference. In `styles[priority]`
 both names can change, but in `styles.priority` the property must not change.
 
-The [printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs) resolves names
+The [printer](../../flyrail/src/emit.rs) resolves names
 after parsing so that a closure can refer to a declaration that comes later. It counts
 121 bindings and 200 resolved references in JavaScript, 97 and 157 in JSX. Compact mode
 keeps module names, expands shorthand where needed and leaves names alone in files that
@@ -613,7 +613,7 @@ but no separate expression compressor. Brotli uses quality 9 on each module sepa
 | JSX | Oxc | 74.15 / 103.83 | 94.46 / 136.34 | 5937 | 2997 |
 | JSX | esbuild | 2723 / 3615 | 2780 / 3609 | 6003 | 3044 |
 
-The [Oxc adapter](../../benchmarks/flyrail/trials/javascript/src/oxc_emit.rs) checks
+The [Oxc adapter](../../flyrail/src/oxc_emit.rs) checks
 syntax and semantics and reuses its allocator. The
 [Go adapter](../../benchmarks/flyrail/trials/javascript/esbuild/emit.go) calls the pinned
 fork's public `api.Transform` once per file. That includes setup and linking work the
@@ -770,7 +770,7 @@ bundle exec ruby bench.rb flyrail --differential --samples 9 --json tmp/flyrail-
 
 ## Native classes in Flyrail
 
-The [class parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/members.rs)
+The [class parser](../../flyrail/src/flyrail/members.rs)
 keeps declarations, expressions, inheritance, fields, methods and static blocks in source
 order. The browser runs [class initialisation](https://tc39.es/ecma262/#sec-runtime-semantics-classdefinitionevaluation).
 Flyrail does not turn fields into constructor assignments or private names into helper calls.
@@ -846,7 +846,7 @@ Oxc and esbuild produced the same characters. Unknown names stay literal, `&amp;
 decodes only once and strings inside JavaScript expressions do not undergo JSX decoding.
 
 The other five files had lint comments inside start tags. The
-[JSX parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/jsx.rs) now skips
+[JSX parser](../../flyrail/src/flyrail/jsx.rs) now skips
 comments between tokens in a tag but keeps comment text in quoted attributes and children.
 It accepts elements and fragments as attribute values and checks tag and attribute names
 separately. Component names and JavaScript bindings share Unicode identifier rules.
@@ -891,7 +891,7 @@ and 11 invalid JSX targets in the existing corpus. The JSX cases now have their 
 group. No inputs were added or removed. Both forms still parsed for all 1,425 valid
 modules across the eight checkouts. We did not run those applications.
 
-The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/targets.rs) keeps
+The [parser](../../flyrail/src/flyrail/targets.rs) keeps
 enough information to tell a binding from a write without building an AST. For example,
 `[box.value] = source` writes a property, but `let [box.value] = source` cannot declare
 one. A shorthand default like `{ x = 1 }` needs a pattern context. A rest element must
@@ -947,7 +947,7 @@ Flyrail rejected all 101 invalid declarations and all 21 misplaced declarations.
 40 valid modules ran in both modes, including four previously rejected programs that
 export a binding under a quoted name before declaring it.
 
-The [module parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/modules.rs)
+The [module parser](../../flyrail/src/flyrail/modules.rs)
 checks the distinction between `export { item }` and `export { item } from './other.js'`.
 The first needs a binding somewhere in the current module. The second needs no local
 binding. Both introduce the public name `item`, which cannot be exported twice.
@@ -1004,9 +1004,9 @@ Planning includes parsing and name resolution. Compact output includes planning.
 | 10 JSX files | 20.82 | 24.43 | 38.54 | 42.41 | 49.71 | 53.69 |
 
 Discovery already took about 3.5 µs longer per group. It never calls
-[`Plan::resolve`](../../benchmarks/flyrail/trials/javascript/src/emit.rs).
-The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) builds
-[module tables](../../benchmarks/flyrail/trials/javascript/src/flyrail/modules.rs)
+[`Plan::resolve`](../../flyrail/src/emit.rs).
+The [parser](../../flyrail/src/flyrail.rs) builds
+[module tables](../../flyrail/src/flyrail/modules.rs)
 in both paths. Replaying just the declarations and exports in order, including table
 creation and disposal, took 1.29 µs for JavaScript and 1.42 µs for JSX. The replay
 excluded parsing. Neither group had pending local export checks. The table costs
@@ -1094,7 +1094,7 @@ during compact transformation by about a third on the Rails samples without addi
 allocation calls. The 24 byte token saved more bytes but made several transforms
 slower.
 
-The [print plan](../../benchmarks/flyrail/trials/javascript/src/emit.rs) still keeps
+The [print plan](../../flyrail/src/emit.rs) still keeps
 a direct reference to the token text. It now stores the original byte offset, the
 length of the preceding whitespace and comments, and the scope index as 32 bit
 values. The printer reads that gap from the source, even when it moves a JSX key.
@@ -1154,9 +1154,9 @@ Keep one empty token buffer of at most 128 KiB between files in the Flyrail tria
 Reusing storage reduced allocation traffic on every group of files measured. The
 time saving was smaller and depended on the input. A single file gets no benefit.
 
-The [runner](../../benchmarks/flyrail/trials/javascript/src/lib.rs) starts each
-pass with an empty [batch](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs).
-After printing, the [plan](../../benchmarks/flyrail/trials/javascript/src/emit.rs)
+The [runner](../../flyrail/src/lib.rs) starts each
+pass with an empty [batch](../../flyrail/src/flyrail.rs).
+After printing, the [plan](../../flyrail/src/emit.rs)
 drops the tokens and returns only the storage. Each module gets fresh scopes,
 bindings, helpers and diagnostics. A failed parse or failed name resolution drops
 the unfinished plan. Discovery never requests a token buffer. Nothing survives
@@ -1231,7 +1231,7 @@ generated literals, the old scanner already rejected four. Four more had invalid
 flags and the remaining 22 had invalid patterns. Finding the closing slash alone
 could not catch those errors.
 
-The [Flyrail lexer](../../benchmarks/flyrail/trials/javascript/src/lexer.rs) finds
+The [Flyrail lexer](../../flyrail/src/lexer.rs) finds
 the end of a literal and checks its flags. The expression parser still decides
 whether `/` starts a literal or means division. In a literal starting with `/=`,
 the `=` is part of the pattern. Escaped slashes and slashes in character classes
@@ -1286,13 +1286,13 @@ so a check that rejects them in every template would break valid programs.
 
 ## String and template escapes in Flyrail
 
-The [lexer](../../benchmarks/flyrail/trials/javascript/src/lexer.rs) now checks each
+The [lexer](../../flyrail/src/lexer.rs) now checks each
 escape in quoted strings and ordinary templates without allocating a decoded string.
 The same reader decodes module names and paths. It accepts a lone UTF-16 surrogate
 in a JavaScript string, but a path must still be representable as UTF-8. A backslash
 followed by CRLF consumes both line break bytes and adds nothing to the string.
 
-The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) keeps the
+The [parser](../../flyrail/src/flyrail.rs) keeps the
 original spelling of a tagged template. A malformed escape makes that segment's
 cooked value `undefined`. The tag still receives the raw text. Expressions inside
 `${…}` follow ordinary JavaScript rules, including when they contain another
@@ -1339,7 +1339,7 @@ suffixes and where the next token can start without changing how valid numbers p
 
 ## Numeric literals in Flyrail
 
-The [lexer](../../benchmarks/flyrail/trials/javascript/src/lexer.rs) checks digit
+The [lexer](../../flyrail/src/lexer.rs) checks digit
 runs without converting the source to a number. A separator needs a digit of the
 same radix on each side. In module code an initial zero completes the decimal
 integer part, so `0.5`, `0e2` and `0n` are legal but `01`, `0_1` and `01n` are not.
@@ -1385,7 +1385,7 @@ Preserve valid grouping and evaluation order in both output modes.
 
 ## Expression grouping and constructors in Flyrail
 
-The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) now rejects
+The [parser](../../flyrail/src/flyrail.rs) now rejects
 `a ?? b || c` and `a && b ?? c`. Parentheses must group one of the operations,
 not just the middle operand. `a ?? (b || c)` and `(a ?? b) || c` are both valid
 and can produce different results. See [binary logical operators](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-binary-logical-operators).
@@ -1439,7 +1439,7 @@ The first of those also accounts for the last invalid JSX input that still passe
 
 ## Switch clauses and throw statements in Flyrail
 
-The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) now reads
+The [parser](../../flyrail/src/flyrail.rs) now reads
 a `case` or `default` before the statements in each clause. An empty switch is
 valid. A switch can have one `default` anywhere in the list, and a nested switch
 can have its own. Clauses still share a scope and can fall through. `throw` needs
@@ -1487,7 +1487,7 @@ parentheses. Keep function returns and property deletion valid.
 
 ## Return and delete in Flyrail modules
 
-The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) rejects
+The [parser](../../flyrail/src/flyrail.rs) rejects
 `return` at module level, including inside blocks, loops and `switch` clauses.
 A class static block cannot return, even inside a function. An arrow or method
 inside the class can return. The trial parses modules, not a CommonJS function
@@ -1495,7 +1495,7 @@ wrapper. See the ECMAScript rules for [return statements](https://tc39.es/ecma26
 
 In strict code, `delete ((x))` is invalid because parentheses preserve the
 identifier reference. `delete ((x).key)` removes a property and `delete (0, x)`
-evaluates a value. Both are valid. The [grouping rules](../../benchmarks/flyrail/trials/javascript/src/flyrail/targets.rs)
+evaluates a value. Both are valid. The [grouping rules](../../flyrail/src/flyrail/targets.rs)
 also preserve calls through `((require))` without turning a grouped identifier
 into a legal arrow parameter. See [the delete operator](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-delete-operator).
 
@@ -1536,12 +1536,12 @@ from a computed key, a method, a shorthand property or a destructuring pattern.
 
 A second `__proto__: value` in the same object literal is a syntax error, even
 when one key is quoted or contains an escape. The same pair of keys is legal in
-a destructuring pattern. The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/targets.rs)
+a destructuring pattern. The [parser](../../flyrail/src/flyrail/targets.rs)
 waits until it knows whether the braces form a pattern or a value. Each nested
 object has its own check. Computed keys, methods, accessors and shorthand
 properties do not count as setters. See the ECMAScript [object initializer rules](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-object-initializer).
 
-The [compact printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs) also
+The [compact printer](../../flyrail/src/emit.rs) also
 needed a fix. When it shortened a local named `__proto__` to `a`, it expanded the
 shorthand `{ __proto__ }` to `{ __proto__: a }`. That sets the prototype instead
 of creating an own property. If the object already had a setter, the printed
@@ -1586,7 +1586,7 @@ account for four generated cases and 13 TC39 cases.
 
 ## Yield and await in Flyrail
 
-The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/targets.rs)
+The [parser](../../flyrail/src/flyrail/targets.rs)
 waits for `=>` before treating parentheses as arrow parameters. That lets
 `async(await x)` call a function named `async`, but rejects `async (a = await x) => a`.
 It tracks `yield` and `await` in the enclosing function. A nested function body
@@ -1600,7 +1600,7 @@ A generator can use `1 + (yield 2)` but not `1 + yield 2`. A line break between
 after `*` is legal. The parser also rejects `yield` as a label in modules. See
 [generator syntax](https://tc39.es/ecma262/multipage/ecmascript-language-functions-and-classes.html#sec-generator-function-definitions).
 
-The [compact printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs)
+The [compact printer](../../flyrail/src/emit.rs)
 now keeps a space before an escaped property name after `get`, `set`, `async`
 or `static`. Without it, `get \u0061()` would become a method named `geta`
 instead of a getter for `a`.
@@ -1641,7 +1641,7 @@ inputs and five TC39 cases.
 
 ## Block, switch and catch declarations in Flyrail
 
-The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/modules.rs)
+The [parser](../../flyrail/src/flyrail/modules.rs)
 now checks names in each block and in every block a `var` crosses on the way to
 its function. Declaration order does not matter. All clauses of a `switch` share
 a scope, but separate braces around the clauses allow each to declare the same
@@ -1651,7 +1651,7 @@ call or arrow expression is still legal. See the ECMAScript rules for
 and [switch statements](https://tc39.es/ecma262/multipage/ecmascript-language-statements-and-declarations.html#sec-switch-statement).
 
 `catch (e) { var e = 3 }` is valid. The initializer writes to the catch parameter,
-not the outer variable. The [printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs)
+not the outer variable. The [printer](../../flyrail/src/emit.rs)
 keeps both names intact. A destructured parameter cannot share a name with a
 `var` in the catch body, so the printer can shorten its name independently.
 Defaults in the parameter cannot see lexical declarations in the body. See
@@ -1735,9 +1735,9 @@ recognises the sequence even inside an expression and
 [JavaScriptCore](https://github.com/WebKit/WebKit/blob/0a5d08ebfbcba13603f1e234a7ca5a41bdbf4a60/Source/JavaScriptCore/parser/Lexer.cpp#L2211-L2220)
 only takes the comment branch for a classic script.
 
-The [printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs#L384-L402)
+The [printer](../../flyrail/src/emit.rs#L384-L402)
 preserves an existing gap between `<` and `!` in compact output. Its
-[separator check](../../benchmarks/flyrail/trials/javascript/src/emit.rs#L451-L464)
+[separator check](../../flyrail/src/emit.rs#L451-L464)
 does not cover a gap between `!` and `--`. By inspection, `a<! --b` risks
 becoming `a<!--b` only in production. Input with no gap needs a separator in
 both outputs for V8. The [comparison](../../benchmarks/flyrail/trials/javascript/differential.mjs#L137-L166)
@@ -1754,7 +1754,7 @@ and U+2B81E in [Unicode 18](https://www.unicode.org/Public/18.0.0/ucd/DerivedCor
 Unicode properties. The character first appeared in
 [18.0](https://www.unicode.org/Public/18.0.0/ucd/DerivedAge.txt).
 
-Flyrail and Oxc accepted the name. The [lockfile](../../benchmarks/flyrail/trials/javascript/Cargo.lock#L1022-L1025)
+Flyrail and Oxc accepted the name. The [lockfile](../../flyrail/Cargo.lock#L1022-L1025)
 pins `unicode-id-start` 1.5.0, which uses
 [Unicode 18](https://github.com/oxc-project/unicode-id-start/blob/40f21b9f931a59b49a72eff3ec263028ed831d76/README.md#changelog).
 [V8 asks ICU for `ID_Start`](https://github.com/nodejs/node/blob/v26.15.1/deps/v8/src/strings/char-predicates.cc#L16-L23).
@@ -1775,7 +1775,7 @@ We reproduced a production failure in the trial. V8 accepted `a<! --b` in
 readable output but rejected the compact `a<!--b`. With no space in the source,
 V8 rejected both outputs.
 
-The [printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs#L402-L409)
+The [printer](../../flyrail/src/emit.rs#L402-L409)
 now inserts a space before the `--` token whenever the output ends in `<!`.
 It does so before recording the generated byte offset. The rule works even if
 the input had no whitespace. It does not search or rewrite literal text.
@@ -1852,7 +1852,7 @@ compare the same Rails files before and after each change.
 
 ## Recovering identifier scanning time
 
-The [lexer](../../benchmarks/flyrail/trials/javascript/src/lexer.rs) now starts
+The [lexer](../../flyrail/src/lexer.rs) now starts
 scanning an ordinary ASCII name at the second byte. It checks each subsequent
 byte against a table and still validates Unicode and escapes separately. It
 creates the name index only when comparing an escaped spelling.
@@ -1890,7 +1890,7 @@ accepted inputs. The trial passed all 4,037 generated execution comparisons,
 
 ## Indexing bindings by scope
 
-The [resolver](../../benchmarks/flyrail/trials/javascript/src/emit.rs) used to
+The [resolver](../../flyrail/src/emit.rs) used to
 hash the name and scope together at every step from a read to its declaration.
 We first tried indexing by name, with a separate table for each name declared
 in multiple scopes. In seven paired rounds that cut planning time by 58% for
@@ -2004,8 +2004,8 @@ batch and three rounds for Three.js. Each process ran three warmup passes and
 one timed pass. Every timed result matched the expected edge or output byte
 count. Times exclude process startup, JSON, file I/O, compression and Rails.
 
-The [Rust harness](../../benchmarks/flyrail/trials/javascript/src/lib.rs)
-used Rust 1.100.1 and [Oxc 0.165.1](../../benchmarks/flyrail/trials/javascript/src/oxc_emit.rs).
+The [Rust harness](../../flyrail/src/lib.rs)
+used Rust 1.100.1 and [Oxc 0.165.1](../../flyrail/src/oxc_emit.rs).
 The Go 1.27.5 adapter used Proscenium's esbuild fork `v0.28.2-9b682755`.
 It calls the [parser](../../benchmarks/flyrail/trials/javascript/esbuild/main.go)
 directly for discovery but calls the public
@@ -2053,18 +2053,18 @@ esbuild. As above, each file was compressed separately at Brotli quality 9.
 | Shorten private module bindings and import aliases | 2,177,971 | 806,933 | 17,914 |
 | Reserve letters only for names eligible to change | 2,171,864 | 804,413 | 2,520 |
 
-The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs) marks
+The [parser](../../flyrail/src/flyrail.rs) marks
 where a line break actually ended a statement or class field. The compact
 printer writes a semicolon there. It leaves line breaks inside strings and
 templates alone.
 
-The [resolver](../../benchmarks/flyrail/trials/javascript/src/emit.rs) reserves
+The [resolver](../../flyrail/src/emit.rs) reserves
 letters for enclosing scopes before naming a closure's locals. This includes
 later declarations and hoisted variables. Sibling scopes can start at the
 same letter. Reserving a letter for every declaration, even one that had to
 keep its name, cost 2,719 Brotli bytes on one copy of Three.js alone.
 
-The [module parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/modules.rs)
+The [module parser](../../flyrail/src/flyrail/modules.rs)
 protects public names, including later exports of earlier variables. A default
 import, namespace import or explicit alias can change without changing the
 imported name. Named imports without an alias keep their spelling. We also
@@ -2121,11 +2121,11 @@ current printer.
 
 Removing parentheses saved 1,496 Brotli bytes on Rails JSX alone. Removing
 semicolons saved only 11 across Rails, but 1,032 on Three.js. The
-[parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/targets.rs)
+[parser](../../flyrail/src/flyrail/targets.rs)
 distinguishes a single arrow parameter from a call or a pattern. It also
 recognises complete grouped return and throw expressions and standalone JSX
 elements. A following operator or property access can make grouping necessary.
-The [statement parser](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs)
+The [statement parser](../../flyrail/src/flyrail.rs)
 can omit a terminator before a closing brace or the end of the module. It never
 drops the semicolon that forms an empty loop body.
 
@@ -2133,7 +2133,7 @@ In ten rotating rounds, ranking slots by use count and letters by source
 frequency in every file added 12% to the JS median and 15% to the JSX median
 over the literal rewrite alone. Instead, we counted ASCII letters once in the
 sources of the 11 public JS and 10 JSX fixtures. The
-[printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs) assigns common
+[printer](../../flyrail/src/emit.rs) assigns common
 letters first, giving them to the slots most scopes reuse. This saved 2,861 of
 the 3,346 Brotli bytes from per-file ranking. In nine rotating rounds the
 fixed order changed both Rails medians by less than 1% versus alphabetical order.
@@ -2168,7 +2168,7 @@ in 1.013 ms, down from 7.231 ms with one thread. The same pool took slightly
 longer than one thread for the 21 small public fixtures. Four workers did
 best there. One file always runs on the calling thread.
 
-The [native trial](../../benchmarks/flyrail/trials/javascript/src/lib.rs)
+The [native trial](../../flyrail/src/lib.rs)
 splits each batch into contiguous groups of files. Rayon lets idle workers
 take pending groups. Each job owns its parser scratch space. The caller
 collects results in input order, so a later file that fails quickly cannot
@@ -2269,7 +2269,7 @@ length 5 for `(3, 4, 0)` and determinant 1 for a new `Matrix4`.
 
 ### What runs at startup
 
-The first [linker](../../benchmarks/flyrail/trials/javascript/src/linker.rs)
+The first [linker](../../flyrail/src/linker.rs)
 wrapped each module in a generator. The first pass created all module
 namespaces and installed getters for exports. The second resumed the
 generators in dependency order. A function can be called through a cycle
@@ -2327,7 +2327,7 @@ We ran each of the six possible orders twice and took the median of 12
 measurements per tool. Compare times within this table. The first linker
 and esbuild both ran faster here than in the earlier experiment.
 
-The [scope emitter](../../benchmarks/flyrail/trials/javascript/src/linker/scope.rs)
+The [scope emitter](../../flyrail/src/linker/scope.rs)
 resolves each named import to its original declaration, including through
 reexports. Each module records where its top level names occur while it
 prints. The linker substitutes the final names and adjusts the source map
@@ -2401,7 +2401,7 @@ which accounts for part of a small build.
 
 ### What stays in the bundle
 
-The [linker](../../benchmarks/flyrail/trials/javascript/src/linker/scope/shake.rs)
+The [linker](../../flyrail/src/linker/scope/shake.rs)
 checks all imports first, even when no code reads them. It follows references
 from entry exports and statements that may have effects. Reexports point to
 the original binding. A reachable namespace keeps every unambiguous export.
@@ -2468,7 +2468,7 @@ typical application. The full and selective Three.js bundles saved just
 
 ### What Flyrail can remove
 
-The [passes](../../benchmarks/flyrail/trials/javascript/src/emit/optimize.rs)
+The [passes](../../flyrail/src/emit/optimize.rs)
 run only when linking a bundle.
 
 * Flyrail trusts a `/* @__PURE__ */` or `/* #__PURE__ */` comment on a
@@ -2561,7 +2561,7 @@ both sums before rounding.
 
 ### Keep a function's own name when safe
 
-The [linker](../../benchmarks/flyrail/trials/javascript/src/linker/scope/names.rs)
+The [linker](../../flyrail/src/linker/scope/names.rs)
 now keeps original function names when they cannot capture free reads or
 conflict with another binding. It counts uses through imports, aliases and
 namespace getters. If keeping the group would cost more raw bytes than
@@ -2621,9 +2621,9 @@ after gzip. React and its JSX runtime remain outside the bundles.
 
 ### What can disappear
 
-The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/members.rs)
+The [parser](../../flyrail/src/flyrail/members.rs)
 records named module classes whose bodies can be skipped. The
-[linker](../../benchmarks/flyrail/trials/javascript/src/linker/scope/shake.rs)
+[linker](../../flyrail/src/linker/scope/shake.rs)
 follows imports and reexports to the defining binding. It checks classes in
 module evaluation order and in statement order within each module.
 
@@ -2685,13 +2685,13 @@ probes and 12 Chromium checks passed.
 
 ## Short module names by frequency and scope
 
-The [linker](../../benchmarks/flyrail/trials/javascript/src/linker/scope/names.rs)
+The [linker](../../flyrail/src/linker/scope/names.rs)
 now assigns the shortest available names to the most frequently used
 bindings after tree shaking. The previous allocator (`869d9eedec`) added
 a dollar prefix to every generated module name. A dollar prefix in the
 input could force a longer prefix across the whole bundle.
 
-The [printer](../../benchmarks/flyrail/trials/javascript/src/emit.rs)
+The [printer](../../flyrail/src/emit.rs)
 records the single character bindings visible at each use. The linker
 combines those exclusions and use counts across import aliases, reexports
 and namespace getters. A local can block a spelling in one closure without
@@ -2749,9 +2749,9 @@ differential inputs matched the previous run. All 48 dependency probes,
 
 ## Short names for parameters and local variables
 
-The [local allocator](../../benchmarks/flyrail/trials/javascript/src/emit/names.rs)
+The [local allocator](../../flyrail/src/emit/names.rs)
 ranks parameters and body variables together by how often they appear
-in the output. The [pruning pass](../../benchmarks/flyrail/trials/javascript/src/emit/optimize.rs)
+in the output. The [pruning pass](../../flyrail/src/emit/optimize.rs)
 subtracts uses when it removes a declaration. Both passes use the same
 binding IDs, so pruning no longer needs a second lookup by scope and name.
 
@@ -2813,11 +2813,11 @@ Differential counts stayed the same across 10,387 inputs, including
 
 ## Syntax minification
 
-The [parser](../../benchmarks/flyrail/trials/javascript/src/flyrail/syntax.rs)
-identifies statement boundaries. The [printer](../../benchmarks/flyrail/trials/javascript/src/emit/syntax.rs)
+The [parser](../../flyrail/src/flyrail/syntax.rs)
+identifies statement boundaries. The [printer](../../flyrail/src/emit/syntax.rs)
 combines adjacent declarations of the same kind. It also removes redundant
 braces and parentheses, simplifies boolean tests and shortens returns.
-The [linker](../../benchmarks/flyrail/trials/javascript/src/linker/scope/shake.rs)
+The [linker](../../flyrail/src/linker/scope/shake.rs)
 joins module declarations only after it knows which ones survive tree shaking.
 
 ### Each pass in isolation
@@ -2919,7 +2919,7 @@ This run does not explain that variation.
 
 ### Native wall time
 
-A [separate release binary](../../benchmarks/flyrail/trials/javascript/src/profile.rs)
+A [separate release binary](../../flyrail/src/profile.rs)
 recorded the phases of the same file builds. These are mean milliseconds
 per build across 14 runs, excluding process startup and the profile report.
 The rows partition wall time. The parallel row counts each batch once,
@@ -2962,7 +2962,7 @@ over 93% of parallel wall time. Waiting for narrow batches was not the
 main cost on this graph.
 
 The next experiment should move per-module position encoding off the
-serial path. The [map writer](../../benchmarks/flyrail/trials/javascript/src/sourcemap.rs)
+serial path. The [map writer](../../flyrail/src/sourcemap.rs)
 carries deltas between modules, so the join must account for each module's
 first segment and any generated lines between modules. Retain identical
 map bytes, including for Unicode and reordered JSX, and measure JSON
@@ -2982,7 +2982,7 @@ Unicode matched `2a07780fe8` with one and four workers.
 
 ## Parallel source maps
 
-The [map writer](../../benchmarks/flyrail/trials/javascript/src/sourcemap.rs)
+The [map writer](../../flyrail/src/sourcemap.rs)
 encodes each module after the linker patches its identifiers. A module starts
 on a fresh generated line. Only its first segment needs the preceding
 module's source position. The join writes those segments in order and
@@ -3025,14 +3025,14 @@ workers. The linker passed 73 graphs, 16 rejections and four map positions.
 
 ## File lookup and parallel source content
 
-On macOS the [file loader](../../benchmarks/flyrail/trials/javascript/src/linker.rs)
+On macOS the [file loader](../../flyrail/src/linker.rs)
 opens ordinary relative paths with Darwin's `O_NOFOLLOW_ANY`. The kernel
 checks every component for symlinks during the open. A failed open, an
 absolute path or a parent component still goes through canonicalization
 and the entry directory check. Other platforms keep the previous loader.
 
 For maps with at least two sources and 256 KiB of source text, the
-[writer](../../benchmarks/flyrail/trials/javascript/src/sourcemap.rs)
+[writer](../../flyrail/src/sourcemap.rs)
 escapes batches of source strings while another worker writes the map
 prefix. It joins the array interiors in source order. This trades temporary
 buffers for less serial work. Small maps keep the direct writer.
@@ -3164,16 +3164,16 @@ other three with candidate entries used Bundler without booting Rails.
 The snapshot is local, contains absolute paths and must be regenerated
 after a dependency or configuration change.
 
-The [loader](../../benchmarks/flyrail/trials/javascript/src/linker/rails.rs)
+The [loader](../../flyrail/src/linker/rails.rs)
 resolves root paths, exact aliases, `@rubygems` paths, scoped npm
 subpaths and conditional exports with `oxc_resolver`. Resolution uses
 `browser`, `import`, `proscenium` and the configured environment, with
 `module`, `browser`, `main` as the entry field order. A mapped gem uses
-its [dependency context](../../benchmarks/flyrail/trials/javascript/src/contexts.rs).
+its [dependency context](../../flyrail/src/contexts.rs).
 This is a single static graph trial: `unbundle:` targets are included
 in that graph, not published at separate URLs.
 
-The [CSS adapter](../../benchmarks/flyrail/trials/javascript/src/styles.rs)
+The [CSS adapter](../../flyrail/src/styles.rs)
 uses Lightning CSS to compile stylesheets. A JS import of a CSS module
 gets a default class proxy and named exports. The linker emits one CSS
 file in module evaluation order, once per directly imported stylesheet.
@@ -3189,7 +3189,7 @@ From the repository root, with the trial's Node dependencies installed:
 
 ```sh
 trial=benchmarks/flyrail/trials/javascript
-cargo build --release --locked --features rails --manifest-path "$trial/Cargo.toml" --target-dir tmp/flyrail-js
+cargo build --release --locked --features rails --manifest-path flyrail/Cargo.toml --target-dir tmp/flyrail-js
 node "$trial/rails.mjs"
 ```
 
@@ -3306,7 +3306,7 @@ Its browser entry still uses `exports`. No package was replaced.
 
 ## Native modules on demand and ahead of time
 
-The [native module trial](../../benchmarks/flyrail/trials/javascript/src/linker/rails/split.rs)
+The [native module trial](../../flyrail/src/linker/rails/split.rs)
 built six of the same 21 unchanged Rails entries. The earlier static
 linker built three. The six graphs contained 1, 1, 6, 16, 24 and 60
 modules. All 108 outputs matched the bytes returned by the
@@ -3335,7 +3335,7 @@ per entry after warmup. Each call returned the same bytes. The times
 include FFI and file reads, not Rails boot, HTTP or the rest of the graph.
 They do not measure a speedup over esbuild.
 
-A [snapshot](../../benchmarks/flyrail/trials/javascript/src/linker/rails.rs)
+A [snapshot](../../flyrail/src/linker/rails.rs)
 holds the app and gem roots, aliases, conditions and dependency contexts.
 Reopen it when configuration or installed packages change. Each request
 checks the installation marker and gets its own resolver. Neither file
@@ -3387,7 +3387,7 @@ not arbitrary request paths.
 
 ## Automatic grouping trial
 
-Across the six complete Rails entries, the [grouping trial](../../benchmarks/flyrail/trials/javascript/src/linker/rails/split/group.rs)
+Across the six complete Rails entries, the [grouping trial](../../flyrail/src/linker/rails/split/group.rs)
 reduced 93 distinct module files to 25. The earlier count of 108 counted
 a shared file once per entry. Here each app supplied its successful entries
 together. The four projects went from 1, 7, 60 and 25 files to 1, 5, 1
@@ -3416,7 +3416,7 @@ warm call took 1.379 ms. These are medians of nine alternating pairs on
 the M5 Pro. Both compilers were open before timing. All outputs matched.
 
 The first cache read each source again. The current Ruby compiler retains
-the previous graph and checks [file metadata](../../benchmarks/flyrail/trials/javascript/src/inputs.rs)
+the previous graph and checks [file metadata](../../flyrail/src/inputs.rs)
 before reading a source. It still resolves literal imports and scans
 template directories. The CSS cache tracks imported sheets and paths
 where the resolver looked for a sheet. The locale cache tracks both the
@@ -3612,7 +3612,7 @@ understate the potential cost of invalidating a large real section.
 
 ### Automatic groups with shared imports
 
-The [group linker](../../benchmarks/flyrail/trials/javascript/src/linker/rails/split/group.rs)
+The [group linker](../../flyrail/src/linker/rails/split/group.rs)
 now leaves shared dependencies as native imports when they evaluate before
 the group's own code. That keeps one JSX runtime across pages and preserves
 live bindings. It declines a cut that would move a shared dependency ahead

@@ -1034,12 +1034,16 @@ bundle exec rake compile:local
 
 ### Trying Flyrail in development
 
-Flyrail is an experimental alternative to esbuild. Build its shared
-library once from this checkout. This builds the compiler, not your application's assets.
+Flyrail is an experimental alternative to esbuild. To build a native gem for the current
+platform, run `ruby flyrail/package.rb` from this checkout. Install the resulting gem from
+`pkg/` in the app's bundle, require `flyrail`, and set
+`config.proscenium.flyrail_library = Flyrail::LIBRARY`. The app needs no Rust toolchain.
+
+To develop the compiler, build the shared library directly:
 
 ```sh
 cargo build --locked --release --features rails --target-dir tmp/flyrail-js \
-  --manifest-path benchmarks/flyrail/trials/javascript/Cargo.toml
+  --manifest-path flyrail/Cargo.toml
 ```
 
 Set `config.proscenium.flyrail_library` to the absolute path of the library in
@@ -1057,12 +1061,15 @@ bin/rails server
 Visit `/flyrail` and click "Load details". Rails serves the page and compiles each requested
 module in the same process. You don't need a watcher, an asset server or a precompile step.
 The trial serves native ES modules and CSS, including CSS Modules. It groups consecutive
-local stylesheets without custom link options in registration order. JavaScript imports
-still load their styles when the module runs. The trial does not support
+local stylesheets without custom link options in registration order. Static imports apply
+their CSS in dependency order before the entry runs. Lazy imports wait for their styles.
+Development and test include inline JavaScript source maps. Production omits them unless
+`config.proscenium.flyrail_source_maps = true`. That writes private maps containing source
+under `tmp/flyrail/maps`, outside the public assets. The trial does not support
 TypeScript or CommonJS conversion. For production, set `config.proscenium.precompile` as
 described above and run `RAILS_ENV=production bin/rails assets:precompile`. Flyrail groups
-the scripts together where their imports allow it. It writes relative imports under one
-versioned directory per build. It also publishes groups of up to 16 stylesheets in path
+the scripts together where their imports allow it. Each chunk's URL depends on its content
+and imports. Rails preloads static dependencies. Flyrail also publishes groups of up to 16 stylesheets in path
 order. Rails uses a group only when the page requests all its members consecutively in
 that order without custom link options. Otherwise it uses individual files. Serve the output as static
 files. Production does not compile missing files on demand. Unsupported modules fail rather than

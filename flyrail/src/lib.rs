@@ -1,4 +1,4 @@
-// Throwaway native timing harness. Neither parser is loaded by the Rails engine.
+// The Rails feature exports the native compiler. The CLI also drives parser comparisons.
 // Compile out the clock and every counter in the ordinary benchmark binary.
 macro_rules! phase {
     ($clock:ident) => {

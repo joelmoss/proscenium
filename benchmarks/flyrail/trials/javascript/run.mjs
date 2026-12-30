@@ -16,14 +16,15 @@ export async function build(profiler) {
   await mkdir(join(target, 'release'), { recursive: true })
   const go = { cwd: root, env: { ...process.env, GOWORK: 'off' } }
   execFileSync('go', ['build', '-o', binary('esbuild'), './benchmarks/flyrail/trials/javascript/esbuild'], { ...go, stdio: 'inherit' })
-  const cargo = ['build', '--locked', '--release', '--target-dir', target]
+  const compiler = join(root, 'flyrail')
+  const cargo = ['build', '--locked', '--release', '--target-dir', target, '--manifest-path', join(compiler, 'Cargo.toml')]
   if (profiler) {
     execFileSync('cargo', [...cargo, '--features', 'profile'], { cwd: dir, stdio: 'inherit' })
     await copyFile(binary('flyrail-js'), profiler)
   }
   // Always leave the regular binary in place, including for the timed profile comparisons.
   execFileSync('cargo', cargo, { cwd: dir, stdio: 'inherit' })
-  const lock = await readFile(join(dir, 'Cargo.lock'), 'utf8')
+  const lock = await readFile(join(compiler, 'Cargo.lock'), 'utf8')
   return {
     cpu: cpus()[0].model, system: `${platform()} ${release()} ${arch()}`,
     go: execFileSync('go', ['version'], go).toString().trim(),
