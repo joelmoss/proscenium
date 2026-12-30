@@ -1,4 +1,5 @@
 //! Opt-in file trial. Resolve each edge once, before the ordinary static linker sees it.
+pub(crate) mod split;
 use super::{Input, Unit, assemble_ordered, flyrail};
 use crate::{contexts::Contexts, styles};
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -13,6 +14,10 @@ use std::{error::Error, fs};
 struct Config {
     root: PathBuf,
     #[serde(default)]
+    project_root: PathBuf,
+    #[serde(default)]
+    external: Vec<String>,
+    #[serde(default)]
     aliases: BTreeMap<String, String>,
     #[serde(default)]
     gems: BTreeMap<String, PathBuf>,
@@ -22,9 +27,14 @@ struct Config {
     contexts: BTreeMap<String, PathBuf>,
 }
 
-struct Project {
+pub(crate) struct Snapshot {
     config: Config,
     contexts: Contexts,
+}
+
+struct Project<'a> {
+    config: &'a Config,
+    contexts: &'a Contexts,
     resolver: Resolver,
 }
 
@@ -35,40 +45,55 @@ struct Asset {
     css: Option<String>,
 }
 
-impl Project {
-    fn load(file: &Path) -> Result<Self, Box<dyn Error>> {
+impl Snapshot {
+    pub(crate) fn load(file: &Path) -> Result<Self, Box<dyn Error>> {
         let mut config: Config = serde_json::from_slice(&fs::read(file)?)?;
         config.root = file.parent().unwrap().join(&config.root).canonicalize()?;
+        config.project_root = config.root.join(&config.project_root).canonicalize()?;
         for root in config.gems.values_mut() {
             *root = config.root.join(&*root).canonicalize()?;
         }
         let contexts = Contexts::load(
             &config.root,
+            &config.project_root,
             &config.gems,
             std::mem::take(&mut config.contexts),
         )?;
-        let mut condition_names = std::mem::take(&mut config.conditions);
-        condition_names.extend(["browser", "import", "proscenium"].map(String::from));
+        config
+            .conditions
+            .extend(["browser", "import", "proscenium"].map(String::from));
+        Ok(Self { config, contexts })
+    }
+
+    // The config belongs to the app. The resolver caches files and missing lookups, so it
+    // belongs to a single request. Clearing a shared resolver races other requests.
+    fn project(&self) -> Result<Project<'_>, String> {
+        self.contexts.check_install()?;
         let resolver = Resolver::new(ResolveOptions {
-            condition_names,
+            condition_names: self.config.conditions.clone(),
             main_fields: ["module", "browser", "main"].map(String::from).into(),
             alias_fields: vec![vec!["browser".into()]],
             extensions: [".js", ".jsx", ".mjs", ".css"].map(String::from).into(),
             node_path: false,
             ..Default::default()
         });
-        Ok(Self {
-            config,
-            contexts,
+        Ok(Project {
+            config: &self.config,
+            contexts: &self.contexts,
             resolver,
         })
     }
+}
 
+impl Project<'_> {
     // Canonical paths deduplicate pnpm symlinks. Only logical names reach the map.
     fn identity<'a>(&'a self, file: &Path) -> Result<(&'a Path, String), String> {
-        let (root, prefix) = match self.contexts.owner(file) {
-            Some((root, name)) => (root, format!("/node_modules/@rubygems/{name}")),
-            None => (self.config.root.as_path(), String::new()),
+        let (root, prefix) = if let Some(root) = self.contexts.project_modules(file) {
+            (root, "/@project".to_string())
+        } else if let Some((root, name)) = self.contexts.owner(file) {
+            (root, format!("/node_modules/@rubygems/{name}"))
+        } else {
+            (self.config.root.as_path(), String::new())
         };
         let suffix = file
             .strip_prefix(root)
@@ -111,6 +136,15 @@ impl Project {
                 return Err(format!("outside gem {name}"));
             }
             found
+        } else if let Some(path) = target.strip_prefix("/@project/") {
+            let found = self
+                .resolver
+                .resolve(&config.project_root, &format!("./{path}"))
+                .map_err(|e| e.to_string())?;
+            self.contexts
+                .project_modules(found.path())
+                .ok_or("outside project packages")?;
+            found
         } else if target.starts_with('/') {
             self.resolver
                 .resolve(&config.root, &format!("./{stripped}"))
@@ -152,7 +186,7 @@ impl Project {
         Ok(path.to_owned())
     }
 
-    fn load_asset(&self, file: PathBuf) -> Result<Asset, String> {
+    fn read(&self, file: &Path) -> Result<(Input, Option<String>), String> {
         let (root, path) = self.identity(&file)?;
         if file.extension().is_some_and(|ext| ext == "cjs") {
             return Err(format!("{path}: {}", super::COMMONJS));
@@ -163,9 +197,18 @@ impl Project {
                 let (js, css) = styles::compile(&file, &path, &source, root, &self.config.root)?;
                 (js, Some(css))
             }
+            Some("svg") => (
+                crate::svg::component(&source).map_err(|e| format!("{path}: {e}"))?,
+                None,
+            ),
             Some("js" | "jsx" | "mjs") => (source, None),
             _ => return Err(format!("unsupported asset: {path}")),
         };
+        Ok((Input { path, source }, css))
+    }
+
+    fn load_asset(&self, file: PathBuf) -> Result<Asset, String> {
+        let (Input { path, source }, css) = self.read(&file)?;
         let mut unit =
             flyrail::link(&source, path.ends_with(".jsx")).map_err(|e| format!("{path}: {e}"))?;
         let mut deps = Vec::with_capacity(unit.records.requests.len());
@@ -189,7 +232,8 @@ pub(crate) fn build(config: &Path, entry: &str, output: &Path) -> Result<(), Box
     if output.extension().is_none_or(|ext| ext != "js") {
         return Err("expected a .js output path".into());
     }
-    let project = Project::load(config)?;
+    let snapshot = Snapshot::load(config)?;
+    let project = snapshot.project()?;
     let entry = project.locate(
         &project.config.root,
         &format!("/{}", entry.trim_start_matches('/')),

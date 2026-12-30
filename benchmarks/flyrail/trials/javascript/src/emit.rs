@@ -29,14 +29,25 @@ pub enum Helper {
     Fragment,
 }
 
+#[cfg(feature = "rails")]
+pub(crate) enum Request<'a> {
+    Literal(&'a str),
+    Pattern(&'a str, &'a str),
+}
+
 pub enum Text<'a> {
     Source(&'a str),
     Boolean(bool),
     Integer(u32),
     Default,
-    NamedInitializer { name: &'a str, compact: bool },
+    NamedInitializer {
+        name: &'a str,
+        compact: bool,
+    },
     Generated(&'a str),
     Quoted(Cow<'a, str>),
+    #[cfg(feature = "rails")]
+    Dispatch(String),
     Runtime(Helper),
     Layout(&'a str),
 }
@@ -64,6 +75,10 @@ const INFERRED: u16 = 128;
 const DECLARATION: u16 = 256;
 const JOIN: u16 = 512;
 const RETURN_UNDEFINED: u16 = 1024;
+const SPECIFIER: u16 = 2048;
+const TEMPLATE_CONST: u16 = 4096;
+const TEMPLATE_IMPORT: u16 = 8192;
+const COMPUTED: &str = "computed dynamic import needs a known module URL";
 const RUNTIME: [&str; 3] = ["*jsx*", "*jsxs*", "*Fragment*"];
 
 struct Scope {
@@ -105,6 +120,8 @@ pub struct TokenBuffer<'a>(Vec<Token<'a>>);
 
 pub struct Plan<'a> {
     pub link: Option<Box<Records>>,
+    pub native: bool,
+    runtime: Option<String>,
     passes: optimize::Passes,
     locals: Vec<optimize::Local>,
     replacements: Vec<u8>,
@@ -131,6 +148,8 @@ impl<'a> Plan<'a> {
         tokens.reserve_exact(source.len() / 4);
         Ok(Self {
             link: None,
+            native: false,
+            runtime: None,
             passes: Default::default(),
             locals: Vec::new(),
             replacements: Vec::new(),
@@ -239,6 +258,99 @@ impl<'a> Plan<'a> {
             body,
             locations,
         })
+    }
+
+    // Mark the literal, not its position in the input: lowering a JSX key can move it.
+    pub(crate) fn specifier(&mut self, raw: &'a str) {
+        let token = self
+            .tokens
+            .iter_mut()
+            .rev()
+            .find(|t| {
+                matches!(t.text, Text::Source(s) if s.len() == raw.len() + 2 &&
+                s.as_ptr().wrapping_add(1) == raw.as_ptr())
+            })
+            .expect("module source literal");
+        token.flags |= SPECIFIER;
+    }
+
+    // Only a whole, single-interpolation template is bounded. A concatenation or a second
+    // substitution would require another matching rule. Keep the expression itself untouched.
+    fn template(&self, start: usize) -> Option<(&'a str, &'a str, usize)> {
+        let Text::Source(head) = self.tokens.get(start)?.text else {
+            return None;
+        };
+        let prefix = head.strip_prefix('`')?.strip_suffix("${")?;
+        for (index, t) in self.tokens.iter().enumerate().skip(start + 1) {
+            if let Text::Source(s) = t.text {
+                if let Some(tail) = s.strip_prefix('}').and_then(|s| s.strip_suffix('`')) {
+                    return Some((prefix, tail, index + 1));
+                }
+                if s.starts_with('`') || s.ends_with("${") {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn constant_template(&mut self, start: usize) {
+        if self
+            .template(start)
+            .is_some_and(|(_, _, end)| end == self.len())
+        {
+            self.tokens[start - 2].flags |= TEMPLATE_CONST;
+        }
+    }
+
+    pub(crate) fn dynamic_template(&mut self, start: usize, end: usize) -> Result<(), String> {
+        if (end == start + 1 && self.tokens[start].role == Role::Reference)
+            || self.template(start).is_some_and(|(_, _, stop)| stop == end)
+        {
+            self.tokens[start - 2].flags |= TEMPLATE_IMPORT;
+            return Ok(());
+        }
+        Err(COMPUTED.into())
+    }
+
+    #[cfg(feature = "rails")]
+    pub(crate) fn native_module(
+        mut self,
+        mut resolve: impl FnMut(Request<'_>) -> Result<String, String>,
+    ) -> Result<String, String> {
+        if self.used.contains(&true) {
+            self.runtime = Some(
+                serde_json::to_string(&resolve(Request::Literal("react/jsx-runtime"))?).unwrap(),
+            );
+        }
+        for i in 0..self.tokens.len() {
+            let t = &self.tokens[i];
+            if t.flags & SPECIFIER != 0
+                && let Text::Source(s) = t.text
+            {
+                let path = crate::lexer::cook(&s[1..s.len() - 1])?;
+                self.tokens[i].text = Text::Quoted(Cow::Owned(resolve(Request::Literal(&path))?));
+            } else if t.flags & TEMPLATE_IMPORT != 0 {
+                let argument = &self.tokens[i + 2];
+                let start = if argument.role == Role::Reference {
+                    let binding = self
+                        .tokens
+                        .iter()
+                        .position(|t| {
+                            t.flags & TEMPLATE_CONST != 0
+                                && t.slot() == argument.slot()
+                                && t.slot() != 0
+                        })
+                        .ok_or(COMPUTED)?;
+                    binding + 2
+                } else {
+                    i + 2
+                };
+                let (prefix, suffix, _) = self.template(start).ok_or(COMPUTED)?;
+                self.tokens[i].text = Text::Dispatch(resolve(Request::Pattern(prefix, suffix))?);
+            }
+        }
+        Ok(self.print(true, None))
     }
 
     pub fn into_buffer(mut self) -> TokenBuffer<'a> {
@@ -648,7 +760,9 @@ impl<'a> Plan<'a> {
                 scope = self.scopes[scope].parent;
             }
             if scope == 0 {
-                if self.link.is_some() && matches!(name, "require" | "module" | "exports") {
+                if (self.native || self.link.is_some())
+                    && matches!(name, "require" | "module" | "exports")
+                {
                     return Err(format!(
                         "{}: free {name} at byte {}",
                         crate::linker::COMMONJS,
@@ -706,11 +820,9 @@ impl<'a> Plan<'a> {
                 out.push_str(" as ");
                 self.helper(&mut out, i, compact);
             }
-            out.push_str(if compact {
-                "}from\"react/jsx-runtime\";"
-            } else {
-                "} from \"react/jsx-runtime\";\n"
-            });
+            out.push_str(if compact { "}from" } else { "} from " });
+            out.push_str(self.runtime.as_deref().unwrap_or("\"react/jsx-runtime\""));
+            out.push_str(if compact { ";" } else { ";\n" });
         }
         let mut boundaries = self
             .link
@@ -784,6 +896,8 @@ impl<'a> Plan<'a> {
                         s.as_bytes().first().copied().unwrap_or(b' ')
                     }
                     Text::Quoted(_) => b'"',
+                    #[cfg(feature = "rails")]
+                    Text::Dispatch(_) => b'(',
                     Text::Layout(_) => unreachable!(),
                 };
                 let mut last = *out.as_bytes().last().unwrap();
@@ -889,6 +1003,8 @@ impl<'a> Plan<'a> {
                         out.push_str(s);
                     }
                 }
+                #[cfg(feature = "rails")]
+                Text::Dispatch(s) => out.push_str(s),
                 Text::Quoted(s) => {
                     if s.contains(['"', '\\', '\n', '\r', '\t']) || s.chars().any(char::is_control)
                     {

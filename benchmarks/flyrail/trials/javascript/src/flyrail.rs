@@ -11,8 +11,15 @@ use members::{Context, Kind, Owner, PrivateScope};
 use modules::{Blocks, Declaration, Module};
 use targets::{Shape, Shape::*};
 
+enum Output {
+    Transform,
+    Bundle,
+    #[cfg(feature = "rails")]
+    Native,
+}
+
 pub fn parse(source: &str, jsx: bool) -> Result<Vec<Edge<'_>>> {
-    Ok(program(source, jsx, None, false)?.edges)
+    Ok(program(source, jsx, None, Output::Transform)?.edges)
 }
 
 // Only the empty allocation crosses files. Each module gets fresh scopes and bindings.
@@ -30,7 +37,7 @@ impl<'a> Batch<'a> {
         emit: impl FnOnce(&Plan<'a>) -> T,
     ) -> Result<T> {
         let tokens = std::mem::take(&mut self.tokens);
-        let mut lex = program(source, jsx, Some(tokens), false)?.lex;
+        let mut lex = program(source, jsx, Some(tokens), Output::Transform)?.lex;
         let mut plan = lex.plan.take().unwrap();
         plan.resolve(&mut lex.names)?;
         let output = emit(&plan);
@@ -41,7 +48,7 @@ impl<'a> Batch<'a> {
 
 pub fn link(source: &str, jsx: bool) -> Result<crate::linker::Unit> {
     phase!(module);
-    let mut parser = program(source, jsx, Some(TokenBuffer::default()), true)?;
+    let mut parser = program(source, jsx, Some(TokenBuffer::default()), Output::Bundle)?;
     // Resolve require as an identifier first: a local function can have that name.
     if parser.edges.iter().any(|e| e.kind == "dynamic") {
         return Err("only static ES module dependencies can be bundled".into());
@@ -55,11 +62,23 @@ pub fn link(source: &str, jsx: bool) -> Result<crate::linker::Unit> {
     unit
 }
 
+#[cfg(feature = "rails")]
+pub(crate) fn native(
+    source: &str,
+    jsx: bool,
+    resolve: impl FnMut(crate::emit::Request<'_>) -> Result<String>,
+) -> Result<String> {
+    let mut lex = program(source, jsx, Some(TokenBuffer::default()), Output::Native)?.lex;
+    let mut plan = lex.plan.take().unwrap();
+    plan.resolve(&mut lex.names)?;
+    plan.native_module(resolve)
+}
+
 fn program<'a>(
     source: &'a str,
     jsx: bool,
     tokens: Option<TokenBuffer<'a>>,
-    link: bool,
+    output: Output,
 ) -> Result<Parser<'a>> {
     let mut parser = Parser {
         lex: Lexer::new(source)?,
@@ -76,9 +95,14 @@ fn program<'a>(
     };
     if let Some(tokens) = tokens {
         let mut plan = Box::new(Plan::new(source, tokens)?);
-        if link {
-            plan.link = Some(Box::default());
-            plan.enable_optimizations();
+        match output {
+            Output::Bundle => {
+                plan.link = Some(Box::default());
+                plan.enable_optimizations();
+            }
+            #[cfg(feature = "rails")]
+            Output::Native => plan.native = true,
+            Output::Transform => {}
         }
         parser.lex.plan = Some(plan);
     }
@@ -619,6 +643,13 @@ impl<'a> Parser<'a> {
             if initialized {
                 let start = self.lex.mark();
                 pure = self.value(1, !in_loop)?.pure();
+                if keyword == "const"
+                    && !pattern
+                    && let Some(plan) = &mut self.lex.plan
+                    && plan.native
+                {
+                    plan.constant_template(start);
+                }
                 if !pattern
                     && let Some(plan) = &mut self.lex.plan
                     && plan.link.is_some()
@@ -738,7 +769,9 @@ impl<'a> Parser<'a> {
         if kind == "require" && self.lex.eat(")")? {
             return Ok(());
         }
+        let start = self.lex.mark();
         let argument = self.expression(1)?;
+        let end = self.lex.mark();
         let mut extra = false;
         while self.lex.eat(",")? && self.lex.token != ")" {
             if extra && kind == "dynamic" {
@@ -748,6 +781,20 @@ impl<'a> Parser<'a> {
             self.expression(1)?;
         }
         self.lex.expect(")")?;
+        if kind == "dynamic"
+            && let Some(plan) = &mut self.lex.plan
+            && plan.native
+        {
+            if extra {
+                return Err("dynamic import options need a loader".into());
+            }
+            if let Literal(raw) = argument {
+                plan.specifier(raw);
+            } else {
+                plan.dynamic_template(start, end)?;
+            }
+            return Ok(());
+        }
         if let Literal(raw) = argument
             && (!extra || kind == "dynamic")
         {

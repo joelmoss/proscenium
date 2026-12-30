@@ -1,0 +1,229 @@
+//! Preserve the browser's module graph, including live bindings, async cycles and import().
+//! The two delivery modes differ only in which resolved modules the caller asks us to emit.
+use super::{Project, Snapshot, flyrail};
+use crate::emit::Request;
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::{error::Error, fs};
+
+fn url(logical: &str) -> Result<String, String> {
+    if logical.contains(['#', '?', '%', '\\']) || logical.chars().any(char::is_control) {
+        return Err(format!("unsupported URL path: {logical}"));
+    }
+    Ok(format!("/_flyrail{logical}.mjs"))
+}
+
+const LOCALES: &str = "/@proscenium/i18n";
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum Source {
+    File(PathBuf),
+    Locales,
+}
+
+impl Project<'_> {
+    fn logical(&self, source: &Source) -> Result<String, String> {
+        match source {
+            Source::File(path) => Ok(self.identity(path)?.1),
+            Source::Locales => Ok(LOCALES.into()),
+        }
+    }
+
+    fn entry(&self, entry: &str) -> Result<Source, String> {
+        if entry.trim_start_matches('/') == &LOCALES[1..] {
+            return Ok(Source::Locales);
+        }
+        self.locate(
+            &self.config.root,
+            &format!("/{}", entry.trim_start_matches('/')),
+        )
+        .map(Source::File)
+    }
+
+    fn external(&self, request: &str) -> bool {
+        if request.starts_with("https://")
+            || request.starts_with("http://")
+            || request.starts_with("//")
+        {
+            return true;
+        }
+        if request.starts_with('/') && request.split(['?', '#']).next().unwrap().ends_with(".rjs") {
+            return true;
+        }
+        self.config.external.iter().any(|pattern| {
+            if let Some((prefix, suffix)) = pattern.split_once('*') {
+                return request
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.ends_with(suffix));
+            }
+            request == pattern
+                || (!self.config.aliases.contains_key(request)
+                    && !pattern.starts_with(['.', '/'])
+                    && request
+                        .strip_prefix(pattern)
+                        .is_some_and(|rest| rest.starts_with('/')))
+        })
+    }
+
+    // Discover candidate names, not their contents. A module request never compiles its
+    // children. Only the ahead-of-time graph walk enqueues them for compilation.
+    fn dispatch(
+        &self,
+        file: &Path,
+        prefix: &str,
+        suffix: &str,
+        mut enqueue: impl FnMut(Source),
+    ) -> Result<String, String> {
+        if !prefix.ends_with('/')
+            || prefix == "/"
+            || (matches!(prefix, "./" | "../") && !suffix.starts_with('/'))
+            || prefix.contains(['\\', '#', '?'])
+            || suffix.contains(['\\', '#', '?'])
+            || ![".js", ".mjs", ".jsx", ".css"]
+                .iter()
+                .any(|ext| suffix.ends_with(ext))
+        {
+            return Err("computed dynamic import needs a fixed directory and suffix".into());
+        }
+        let dir = if prefix.starts_with("./") || prefix.starts_with("../") {
+            file.parent().unwrap().join(prefix)
+        } else if let Some(relative) = prefix.strip_prefix('/') {
+            self.config.root.join(relative)
+        } else {
+            return Err("computed dynamic import needs a relative or app-root directory".into());
+        };
+        let root = dir.canonicalize().map_err(|e| format!("{prefix}: {e}"))?;
+        self.identity(&root)?;
+        let mut pending = vec![root.clone()];
+        let mut keys = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let name = entry.file_name();
+                if name == "node_modules" || name.as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                let kind = entry.file_type().map_err(|e| e.to_string())?;
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                } else if kind.is_file() {
+                    let path = entry.path();
+                    let rel = path
+                        .strip_prefix(&root)
+                        .unwrap()
+                        .to_str()
+                        .ok_or("non-UTF8 asset path")?
+                        .replace(std::path::MAIN_SEPARATOR, "/");
+                    if rel.ends_with(suffix) {
+                        keys.push(format!("{prefix}{rel}"));
+                    }
+                }
+            }
+        }
+        if keys.is_empty() {
+            return Err(format!("no matches for {prefix}*{suffix}"));
+        }
+        keys.sort_unstable();
+        let mut dispatch = String::from("(k=>{switch(k){");
+        for key in keys {
+            let path = self.locate(file, &key)?;
+            let target = url(&self.identity(&path)?.1)?;
+            enqueue(Source::File(path));
+            write!(
+                dispatch,
+                "case {}:return import({});",
+                serde_json::to_string(&key).unwrap(),
+                serde_json::to_string(&target).unwrap()
+            )
+            .unwrap();
+        }
+        dispatch.push_str("}return Promise.reject(new TypeError('Unknown dynamic import: '+k))})");
+        Ok(dispatch)
+    }
+
+    fn module(&self, source: &Source, mut enqueue: impl FnMut(Source)) -> Result<String, String> {
+        let Source::File(file) = source else {
+            return crate::locales::compile(&self.config.root);
+        };
+        let (input, css) = self.read(file)?;
+        if let Some(css) = css {
+            // The browser evaluates this module once, before its importer, even if several lazy
+            // chunks reach it. The class facade and the CSS cannot be requested independently.
+            let sheet = serde_json::to_string(&css).unwrap();
+            return Ok(format!(
+                "{{const s=document.createElement('style');s.textContent={sheet};document.head.append(s)}}\n{}",
+                input.source
+            ));
+        }
+        flyrail::native(&input.source, input.path.ends_with(".jsx"), |request| {
+            let request = match request {
+                Request::Literal(request) => request,
+                Request::Pattern(prefix, suffix) => {
+                    return self.dispatch(file, prefix, suffix, &mut enqueue);
+                }
+            };
+            if request == "proscenium/i18n" && !self.config.aliases.contains_key(request) {
+                enqueue(Source::Locales);
+                return url(LOCALES);
+            }
+            if self.external(request) {
+                if request.starts_with("./") || request.starts_with("../") {
+                    return Err(format!("external must use a root URL: {request}"));
+                }
+                return Ok(request.to_owned());
+            }
+            let path = self
+                .locate(file, request)
+                .map_err(|e| format!("{request}: {e}"))?;
+            let specifier = url(&self.identity(&path)?.1)?;
+            enqueue(Source::File(path));
+            Ok(specifier)
+        })
+        .map_err(|e| format!("{}: {e}", input.path))
+    }
+}
+
+pub(crate) fn module(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn Error>> {
+    let project = snapshot.project()?;
+    let file = project.entry(entry)?;
+    Ok(project.module(&file, |_| {})?)
+}
+
+pub(crate) fn build(
+    config: &Path,
+    entry: &str,
+    dir: &Path,
+    walk: bool,
+) -> Result<(), Box<dyn Error>> {
+    let snapshot = Snapshot::load(config)?;
+    let project = snapshot.project()?;
+    let root = project.entry(entry)?;
+    let start = url(&project.logical(&root)?)?;
+    let mut parents = HashMap::from([(root.clone(), None::<Source>)]);
+    let mut queue = VecDeque::from([root]);
+    while let Some(file) = queue.pop_front() {
+        let code = project
+            .module(&file, |dep| {
+                if walk && !parents.contains_key(&dep) {
+                    parents.insert(dep.clone(), Some(file.clone()));
+                    queue.push_back(dep);
+                }
+            })
+            .map_err(|error| {
+                let mut chain = vec![error];
+                let mut current = &file;
+                while let Some(parent) = &parents[current] {
+                    chain.push(project.logical(parent).unwrap());
+                    current = parent;
+                }
+                chain.reverse();
+                chain.join(" -> ")
+            })?;
+        let target = dir.join(&url(&project.logical(&file)?)?[1..]);
+        fs::create_dir_all(target.parent().unwrap())?;
+        fs::write(target, code)?;
+    }
+    println!("{start}");
+    Ok(())
+}

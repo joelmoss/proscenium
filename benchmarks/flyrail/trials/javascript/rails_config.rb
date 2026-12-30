@@ -12,7 +12,11 @@ abort map::INSTALLING_MESSAGE if map.installing?(root)
 problems = Proscenium::Contexts::Stale.problems(root)
 abort problems.join("\n") unless problems.empty?
 
-aliases = defined?(Rails.application) ? Rails.configuration.proscenium.aliases : {}
+config = Rails.configuration.proscenium if defined?(Rails.application)
+external = Array(config&.external)
+external |= config.import_map.keys if config.respond_to?(:import_map) && config.import_map
 puts JSON.generate(root: defined?(Rails.root) ? Rails.root.to_s : root,
+                   project_root: root,
                    gems: Proscenium::BundledGems.paths, contexts: map.contexts(root),
-                   aliases:, conditions: [ENV.fetch('RAILS_ENV', 'development')])
+                   aliases: config&.aliases || {}, external:,
+                   conditions: [ENV.fetch('RAILS_ENV', 'development')])

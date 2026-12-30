@@ -5,14 +5,19 @@ edition = "2024"
 rust-version = "1.100.1"
 publish = false
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [features]
 profile = []
-rails = ["dep:oxc_resolver", "dep:lightningcss", "dep:sha1"]
+rails = ["dep:oxc_resolver", "dep:lightningcss", "dep:sha1", "dep:roxmltree", "dep:serde_yaml_ng"]
 
 [dependencies]
 memchr = "2"
 lightningcss = { version = "=1.0.0-alpha.72", optional = true, default-features = false, features = ["bundler"] }
 oxc_resolver = { version = "=11.25.1", optional = true }
+roxmltree = { version = "=0.21.3", optional = true }
+serde_yaml_ng = { version = "=0.10.0", optional = true }
 oxc_allocator = "=0.165.1"
 oxc_ast = "=0.165.1"
 oxc_ast_visit = "=0.165.1"

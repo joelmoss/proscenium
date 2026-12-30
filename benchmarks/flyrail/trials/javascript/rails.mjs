@@ -115,9 +115,88 @@ function probes() {
   const modern = compile(explicit, 'start.js')
   assert.equal(modern.status, 0, modern.stderr)
   assert.equal(runInNewContext(`${read('js')};FlyrailBundle.value(x=>x,{exports:4},3)`), 7)
+  belowGemfile(put)
   put('app/.proscenium/installing', '')
   assert.match(compile(config, 'view.js').stderr, /installation in progress/)
   console.log('Rails aliases, scoped conditions, context isolation, CSS ordering, Ruby class names and boundaries passed')
+}
+
+// The Gemfile, the install and the contexts are in `project`; the Rails app is in project/apps/web.
+function belowGemfile(put) {
+  const app = 'project/apps/web'
+  const context = 'project/.proscenium/packages/kit'
+  const settings = { root: app, project_root: join(base, 'project'),
+    gems: { kit: join(base, 'kit'), plain: join(base, 'plain') }, contexts: { kit: join(base, context) } }
+  const config = put('project.json', settings)
+  const build = (entry, file = config) => {
+    const result = compile(file, entry)
+    assert.equal(result.status, 0, result.stderr)
+    return Array.from(runInNewContext(`${read('js')};FlyrailBundle.result`))
+  }
+  const rejects = (entry, message, file = config) => {
+    const result = compile(file, entry)
+    assert.equal(result.status, 1, entry)
+    assert.ok(result.stderr.includes(message), result.stderr)
+  }
+
+  put(`${context}/package.json`, { name: '@rubygems/kit' })
+  put(`${context}/node_modules/own/index.js`, `export {default} from 'dep'`)
+  put(`${context}/node_modules/dep/index.js`, `export default 'context dep'`)
+  put('project/node_modules/dep/index.js', `export default 'project dep'`)
+  put('project/node_modules/hoisted/index.js', `export {default} from 'dep'`)
+  put('project/node_modules/shared/index.js', `export default 'project shared'`)
+  put(`${app}/node_modules/shared/index.js`, `export default 'app shared'`)
+  put('project/node_modules/peer/index.js', `export default 'project peer'`)
+  put('plain/node_modules/peer/index.js', `export default 'gem peer'`)
+  put('plain/package.json', { peerDependencies: { peer: '*' } })
+  put('plain/index.js', `export {default} from 'peer'`)
+  put('kit/index.js', `import own from 'own'; import hoisted from 'hoisted'; import shared from 'shared'
+    export const kit = [own, hoisted, shared]`)
+  put(`${app}/lib/local.js`, `export default 'app file'`)
+  put(`${app}/view.js`, `import local from '/lib/local.js'; import hoisted from 'hoisted'; import shared from 'shared'
+    import {kit} from '@rubygems/kit/index'; import peer from '@rubygems/plain/index'
+    export const result = [local, hoisted, shared, ...kit, peer]`)
+  assert.deepEqual(build('view.js'),
+    ['app file', 'project dep', 'app shared', 'context dep', 'project dep', 'project shared', 'project peer'])
+
+  // Rejected CommonJS names the file, so these also pin the identity of project packages.
+  put('project/node_modules/legacy/index.js', 'module.exports = 1')
+  put(`${context}/node_modules/old/index.js`, 'module.exports = 1')
+  put(`${app}/legacy.js`, `import 'legacy'`)
+  put('kit/old.js', `import 'old'`)
+  rejects('legacy.js', '/legacy.js -> /@project/node_modules/legacy/index.js: FLYRAIL001')
+  rejects('@rubygems/kit/old', '/@project/.proscenium/packages/kit/node_modules/old/index.js: FLYRAIL001')
+
+  // Only installed packages are reachable outside the Rails root, not the rest of the project.
+  for (const file of ['project/lib/sibling.js', 'project/apps/api/node_modules/pkg/index.js',
+    'project/node_modules-old/pkg/index.js', `${context}/index.js`,
+    'project/.proscenium/other/kit/node_modules/pkg/index.js', 'project-old/node_modules/pkg/index.js']) {
+    put(file, 'export default 1')
+    put(`${app}/sibling.js`, `import '../../../${file}'`)
+    rejects('sibling.js', 'outside application')
+  }
+  put('node_modules/above/index.js', 'export default 1')
+  put(`${app}/above.js`, `import 'above'`)
+  put('kit/above.js', `import 'above'`)
+  rejects('above.js', 'outside application')
+  rejects('@rubygems/kit/above', 'package missing from dependency context')
+  put('project-old/.proscenium/packages/kit/package.json', {})
+  rejects('view.js', 'invalid context', put('sibling.json',
+    { ...settings, contexts: { kit: join(base, 'project-old/.proscenium/packages/kit') } }))
+
+  // The project can itself be a mapped gem. It owns neither the app's files nor installed packages.
+  put('project/.proscenium/packages/host/package.json', { name: '@rubygems/host' })
+  put(`${app}/shared.js`, `import shared from 'shared'; export const result = [shared]`)
+  const host = put('host.json', { ...settings, gems: { host: join(base, 'project') },
+    contexts: { host: join(base, 'project/.proscenium/packages/host') } })
+  assert.deepEqual(build('shared.js', host), ['app shared'])
+  rejects('legacy.js', '/legacy.js -> /@project/node_modules/legacy/index.js: FLYRAIL001', host)
+
+  // The install marker belongs to the project, not the app.
+  put(`${app}/.proscenium/installing`, '')
+  build('view.js')
+  put('project/.proscenium/installing', '')
+  rejects('view.js', 'installation in progress')
 }
 
 function classify(message) {

@@ -1,0 +1,69 @@
+//! In-process trial. The caller supplies a trusted config and logical asset name, never a raw URL.
+use crate::linker::rails::{Snapshot, split};
+use std::ffi::{CStr, c_char};
+use std::path::Path;
+
+#[repr(C)]
+pub struct Output {
+    data: *mut u8,
+    length: usize,
+    failed: bool,
+}
+
+fn guard<T>(
+    call: impl FnOnce() -> Result<T, Box<dyn std::error::Error>> + std::panic::UnwindSafe,
+) -> Result<T, String> {
+    match std::panic::catch_unwind(call) {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(_) => Err("Flyrail compiler panicked".to_string()),
+    }
+}
+
+// The caller owns the snapshot. Only a failed open writes to the error slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_open(config: *const c_char, error: *mut Output) -> *mut Snapshot {
+    match guard(|| {
+        let path = unsafe { CStr::from_ptr(config) }.to_str()?;
+        Snapshot::load(Path::new(path))
+    }) {
+        Ok(snapshot) => Box::into_raw(Box::new(snapshot)),
+        Err(message) => {
+            unsafe { error.write(output(message, true)) };
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_close(snapshot: *mut Snapshot) {
+    unsafe { drop(Box::from_raw(snapshot)) }
+}
+
+// Ruby keeps the snapshot and NUL-terminated UTF-8 input alive for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_module(snapshot: &Snapshot, entry: *const c_char) -> Output {
+    match guard(|| {
+        let entry = unsafe { CStr::from_ptr(entry) }.to_str()?;
+        split::module(snapshot, entry)
+    }) {
+        Ok(code) => output(code, false),
+        Err(message) => output(message, true),
+    }
+}
+
+fn output(message: String, failed: bool) -> Output {
+    let bytes = message.into_bytes().into_boxed_slice();
+    let length = bytes.len();
+    Output {
+        data: Box::into_raw(bytes).cast(),
+        length,
+        failed,
+    }
+}
+
+// Exactly one call per Output, including diagnostics and zero-length buffers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_free(output: Output) {
+    let data = std::ptr::slice_from_raw_parts_mut(output.data, output.length);
+    unsafe { drop(Box::from_raw(data)) }
+}

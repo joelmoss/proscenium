@@ -393,16 +393,28 @@ impl<'a> Parser<'a> {
         if !quoted(self.lex.token) {
             return Err(self.lex.error("module string"));
         }
-        let path = spelling(self.lex.advance()?)?;
-        if let Some(records) = self.records() {
-            records.requests.push(path.to_string());
+        let token = self.lex.advance()?;
+        if let Some(plan) = &mut self.lex.plan
+            && plan.native
+        {
+            plan.specifier(&token[1..token.len() - 1]);
+        } else {
+            let path = spelling(token)?;
+            if let Some(records) = self.records() {
+                records.requests.push(path.to_string());
+            }
+            self.edges.push(Edge {
+                kind: "static",
+                path,
+            });
         }
-        self.edges.push(Edge {
-            kind: "static",
-            path,
-        });
         if self.lex.eat("with")? {
-            if self.records().is_some() {
+            if self
+                .lex
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.native || p.link.is_some())
+            {
                 return Err("import attributes need a loader".into());
             }
             self.lex.expect("{")?;

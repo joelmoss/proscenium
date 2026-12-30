@@ -157,11 +157,9 @@ when linking and naming files. Never wait recursively on an unfinished copy of t
 Start with conservative automatic grouping. Fold local declarations and remove unused, effect free
 code within a module. Inline a helper across modules only when its use is proven equivalent, such as
 a primitive constant with no observable initialisation. Preserve the import for side effects when
-needed. Retain public exports, computed namespace reads and unknown effects. Bundle statically known
-CommonJS dependencies as factories with one record per resolved identity. Register before executing,
-evaluate on first `require` and expose partial exports during cycles. Preserve conditional requires.
-A dynamic require that cannot be bounded or externalised is a diagnostic. A browser import map
-external stays external, including its JSX runtime subpaths.
+needed. Retain public exports, computed namespace reads and unknown effects. Reject CommonJS
+with the importer chain. Leave dependency changes and aliases to the application. Keep browser
+import map entries external, including any configured JSX runtime subpaths.
 
 For instance, if two entries import the same stateful store, both refer to the same output even
 when built separately. If the first also imports a pure constant, it may contain the value directly.
@@ -377,7 +375,7 @@ Apple M5 Pro, Darwin 27.3.0 arm64, Rust 1.100.1, Oxc 0.165.1, Go 1.27.5 and
 `esbuild-internal v0.28.2-9b682755`. Each cell is median / p95 in microseconds for one
 pass over the entire row, not one file. Each of 24 samples starts a new process, warms it
 with three passes, then averages the timed passes. The driver rotates engine order.
-The [Rust timer](../../benchmarks/flyrail/trials/javascript/src/main.rs) and Go timer
+The [Rust timer](../../benchmarks/flyrail/trials/javascript/src/lib.rs) and Go timer
 exclude process startup, JSON and file reads. No parsed results are cached.
 
 | Input | Files | Bytes | Passes per sample | Flyrail | Oxc | esbuild |
@@ -1156,7 +1154,7 @@ Keep one empty token buffer of at most 128 KiB between files in the Flyrail tria
 Reusing storage reduced allocation traffic on every group of files measured. The
 time saving was smaller and depended on the input. A single file gets no benefit.
 
-The [runner](../../benchmarks/flyrail/trials/javascript/src/main.rs) starts each
+The [runner](../../benchmarks/flyrail/trials/javascript/src/lib.rs) starts each
 pass with an empty [batch](../../benchmarks/flyrail/trials/javascript/src/flyrail.rs).
 After printing, the [plan](../../benchmarks/flyrail/trials/javascript/src/emit.rs)
 drops the tokens and returns only the storage. Each module gets fresh scopes,
@@ -2006,7 +2004,7 @@ batch and three rounds for Three.js. Each process ran three warmup passes and
 one timed pass. Every timed result matched the expected edge or output byte
 count. Times exclude process startup, JSON, file I/O, compression and Rails.
 
-The [Rust harness](../../benchmarks/flyrail/trials/javascript/src/main.rs)
+The [Rust harness](../../benchmarks/flyrail/trials/javascript/src/lib.rs)
 used Rust 1.100.1 and [Oxc 0.165.1](../../benchmarks/flyrail/trials/javascript/src/oxc_emit.rs).
 The Go 1.27.5 adapter used Proscenium's esbuild fork `v0.28.2-9b682755`.
 It calls the [parser](../../benchmarks/flyrail/trials/javascript/esbuild/main.go)
@@ -2170,7 +2168,7 @@ in 1.013 ms, down from 7.231 ms with one thread. The same pool took slightly
 longer than one thread for the 21 small public fixtures. Four workers did
 best there. One file always runs on the calling thread.
 
-The [native trial](../../benchmarks/flyrail/trials/javascript/src/main.rs)
+The [native trial](../../benchmarks/flyrail/trials/javascript/src/lib.rs)
 splits each batch into contiguous groups of files. Rayon lets idle workers
 take pending groups. Each job owns its parser scratch space. The caller
 collects results in input order, so a later file that fails quickly cannot
@@ -3206,8 +3204,7 @@ and `OUTPUT.css`. The trial does not change the installed Rails engine.
 
 ## Does Flyrail need CommonJS?
 
-Keep application code and browser output ESM. Defer the general CommonJS
-runtime proposed above. Strict ESM alone would not build the current
+Keep application code and browser output ESM. Strict ESM alone would not build the current
 dependency graphs unchanged, but a small number of packages account for
 most of the exposure. Test those boundaries before implementing Node's
 loader semantics.
@@ -3286,3 +3283,104 @@ The Flyrail trial rejects CommonJS with `FLYRAIL001`. The Rails loader
 reports the importer chain. The application chooses an ESM dependency
 or an explicit alias. Flyrail does not substitute packages, change
 versions or provide a `require` runtime.
+
+### Remaining CommonJS packages
+
+The 16 remaining roots in the production estimate cross seven package
+boundaries. I checked the installed versions. An ESM entry on a parent
+package does not guarantee ESM throughout its dependency graph.
+
+| Package | What the application would need to address |
+| --- | --- |
+| [prop-types 15.8.1](https://unpkg.com/prop-types@15.8.1/index.js) | Both branches assign `module.exports`. Changing the environment does not remove CommonJS. |
+| [prop-types-exact 1.2.7](https://unpkg.com/prop-types-exact@1.2.7/src/index.js) | The entry uses `require` for its helpers. Check the package that uses the validators. |
+| [copy-to-clipboard 3.3.3](https://unpkg.com/copy-to-clipboard@3.3.3/index.js) | [react-use-clipboard](https://unpkg.com/react-use-clipboard@1.0.9/dist/react-use-clipboard.module.js) imports it even from its ESM build. A change to the browser clipboard API would need to handle asynchronous failure. |
+| [react-fast-compare 3.2.4](https://unpkg.com/react-fast-compare@3.2.4/index.js) | [react-popper](https://unpkg.com/react-popper@2.3.0/lib/esm/usePopper.js) imports the CommonJS comparator from its ESM hook. |
+| [extend 3.0.2](https://unpkg.com/extend@3.0.2/index.js) | [unified](https://unpkg.com/unified@11.0.5/lib/index.js) imports it for merging configuration. Object spread would change deep merges. |
+| [loadjs 4.3.0](https://unpkg.com/loadjs@4.3.0/dist/loadjs.umd.js) | The package entry is UMD. Check whether the callers load modules, classic scripts or styles before moving to `import()`. |
+| [fbjs 3.0.5](https://unpkg.com/fbjs@3.0.5/lib/invariant.js) | The helpers are CommonJS. Check individual subpaths rather than the package entry alone. |
+
+In development, [micromark](https://unpkg.com/micromark@4.0.3/dev/lib/create-tokenizer.js)
+also imports [debug](https://unpkg.com/debug@4.4.3/src/browser.js).
+Its browser entry still uses `exports`. No package was replaced.
+
+## Native modules on demand and ahead of time
+
+The [native module trial](../../benchmarks/flyrail/trials/javascript/src/linker/rails/split.rs)
+built six of the same 21 unchanged Rails entries. The earlier static
+linker built three. The six graphs contained 1, 1, 6, 16, 24 and 60
+modules. All 108 outputs matched the bytes returned by the
+[Ruby binding](../../benchmarks/flyrail/trials/javascript/module.rb).
+The comparison read private sources without running their JavaScript.
+
+The other 15 graphs stopped at the following first errors. Ten reached
+`map-obj` and three reached React's CommonJS entry. Two could not find
+the Hotwire packages in a checkout without installed npm dependencies.
+The trial used the actual development aliases and externals in two
+checkouts and Bundler snapshots in three. It did not change an app,
+introduce an alias or assume that React was external.
+
+Ruby could compile 19 of the 21 entry files individually. A successful
+entry request does not prove that a lazy dependency will build. For
+example, a CommonJS error can surface when the browser asks for a later
+module. The complete graph check is necessary before release.
+
+### Cost of a request
+
+On the M5 Pro, the median time for a warm Ruby call fell from 3.585 ms
+to 0.051 ms when Ruby reused the project configuration. Each pair built
+the same entry with a fresh or reused compiler in alternating order.
+The figures are the medians of the 19 entry medians, with nine pairs
+per entry after warmup. Each call returned the same bytes. The times
+include FFI and file reads, not Rails boot, HTTP or the rest of the graph.
+They do not measure a speedup over esbuild.
+
+A [snapshot](../../benchmarks/flyrail/trials/javascript/src/linker/rails.rs)
+holds the app and gem roots, aliases, conditions and dependency contexts.
+Reopen it when configuration or installed packages change. Each request
+checks the installation marker and gets its own resolver. Neither file
+contents nor missing lookups persist across requests. The trial does
+not start a compiler process or need a prior asset build.
+
+### Browser behaviour and limits
+
+The [Chromium probe](../../benchmarks/flyrail/trials/javascript/split.mjs)
+compares the prebuilt files with modules compiled as the browser requests
+them. Ruby also compiled the same 19 modules concurrently. The probe
+checks lazy evaluation, namespace identity, live bindings, async errors
+and top level `await`. It covers JSX, local SVG components and merged
+`proscenium/i18n` translations. Rails still serves root `.rjs` URLs.
+
+A dynamic import can use a literal or a template with one substitution
+between a fixed directory and a filename suffix. The template can be
+assigned to a local `const`. Both modes list the matching files and
+emit the same list of allowed URLs. An unknown key rejects the import
+without making a request. Only the complete build compiles all candidates.
+
+The trial emits one ES module per source. An imported stylesheet adds
+a style element when its module runs. The browser evaluates a shared
+stylesheet once, in import order, before its importer. Each stylesheet
+still costs a module request. Concurrent lazy imports can apply unrelated
+styles in different orders. Inline styles also need permission under
+the application's content security policy. The trial does not yet group
+modules, shake unused exports across files, emit versioned URLs or serve
+requests from Rails middleware. The earlier single bundle timings do
+not measure this delivery strategy.
+
+Build the `rails` feature as above, then run the following from the
+repository root with Playwright Chromium installed:
+
+```sh
+trial=benchmarks/flyrail/trials/javascript
+node "$trial/rails.mjs"
+node "$trial/split.mjs"
+tmp/flyrail-js/release/flyrail-js split CONFIG ENTRY DIR
+tmp/flyrail-js/release/flyrail-js module CONFIG ENTRY DIR
+```
+
+Use an empty output directory and discard it on failure. The `split`
+command writes all reachable modules. The `module` command writes only
+the requested one. For in-process use, require `module.rb` and call
+`Flyrail::Compiler.new(config_path).compile(logical_path)`. Keep the
+compiler instance for subsequent requests. Pass only trusted asset names,
+not arbitrary request paths.

@@ -7,6 +7,9 @@ use std::sync::OnceLock;
 
 pub(crate) struct Contexts {
     root: PathBuf,
+    // The Gemfile's directory, which holds the contexts and the install. The
+    // Rails root may be below it.
+    project: PathBuf,
     gems: HashMap<PathBuf, Gem>,
 }
 
@@ -26,12 +29,10 @@ struct Manifest {
 impl Contexts {
     pub(crate) fn load(
         root: &Path,
+        project_root: &Path,
         gems: &BTreeMap<String, PathBuf>,
         mapped: BTreeMap<String, PathBuf>,
     ) -> Result<Self, String> {
-        if root.join(".proscenium/installing").exists() {
-            return Err("dependency installation in progress".into());
-        }
         let mut owners = HashMap::<PathBuf, Gem>::new();
         for (name, path) in gems {
             owners.entry(path.clone()).or_insert_with(|| Gem {
@@ -43,19 +44,32 @@ impl Contexts {
             let gem = gems
                 .get(&name)
                 .ok_or_else(|| format!("unknown mapped gem {name}"))?;
-            let dir = root
+            let dir = project_root
                 .join(context)
                 .canonicalize()
                 .map_err(|e| format!("context for {name}: {e}"))?;
-            if !dir.starts_with(root) || !dir.join("package.json").is_file() {
+            if !dir.starts_with(project_root) || !dir.join("package.json").is_file() {
                 return Err(format!("invalid context for {name}"));
             }
             owners.get_mut(gem).unwrap().context = Some(dir);
         }
         Ok(Self {
             root: root.to_owned(),
+            project: project_root.to_owned(),
             gems: owners,
         })
+    }
+
+    pub(crate) fn check_install(&self) -> Result<(), String> {
+        if self
+            .project
+            .join(".proscenium/installing")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Err("dependency installation in progress".into());
+        }
+        Ok(())
     }
 
     // Walking parents finds the most specific owner without scanning the
@@ -70,6 +84,26 @@ impl Contexts {
             })
     }
 
+    /// The project root, for a file of a package installed there or in one of
+    /// its contexts but outside the Rails root. Check this before `owner`: the
+    /// project can itself be a bundled gem, which does not own these packages.
+    pub(crate) fn project_modules(&self, file: &Path) -> Option<&Path> {
+        if file.starts_with(&self.root) {
+            return None;
+        }
+        let path = file.strip_prefix(&self.project).ok()?;
+        let packages = match path.strip_prefix(".proscenium/packages") {
+            Ok(path) => {
+                let mut parts = path.components();
+                parts.next()?;
+                parts.as_path()
+            }
+            Err(_) => path,
+        };
+        let inside = packages.strip_prefix("node_modules").ok()?;
+        (!inside.as_os_str().is_empty()).then_some(self.project.as_path())
+    }
+
     pub(crate) fn package_base<'a>(
         &'a self,
         importer: &'a Path,
@@ -79,11 +113,15 @@ impl Contexts {
         if dir
             .strip_prefix(&self.root)
             .is_ok_and(|p| p.iter().any(|s| s == "node_modules"))
+            || self.project_modules(importer).is_some()
         {
             return Ok((dir, None));
         }
+        // A gem above the Rails root does not own the app's files.
+        let in_app = dir.starts_with(&self.root);
         let Some((root, gem)) = dir
             .ancestors()
+            .take_while(|p| !in_app || p.starts_with(&self.root))
             .find_map(|p| self.gems.get(p).map(|g| (p, g)))
         else {
             return Ok((dir, None));
@@ -105,7 +143,7 @@ impl Contexts {
             // another copy higher up when this context has its own package.
             let package_root = context
                 .ancestors()
-                .take_while(|p| p.starts_with(&self.root))
+                .take_while(|p| p.starts_with(&self.project))
                 .map(installed)
                 .find(|p| p.is_dir())
                 .ok_or("package missing from dependency context")?;
@@ -121,7 +159,12 @@ impl Contexts {
                 .map(|m| m.peers.into_keys().collect())
                 .unwrap_or_default()
         });
-        if peers.contains(package) && installed(&self.root).is_dir() {
+        // The app's packages may be hoisted to the project root.
+        let mut app_dirs = self
+            .root
+            .ancestors()
+            .take_while(|p| *p == self.root || p.starts_with(&self.project));
+        if peers.contains(package) && app_dirs.any(|p| installed(p).is_dir()) {
             return Ok((&self.root, None));
         }
         for base in dir.ancestors().take_while(|p| p.starts_with(root)) {
