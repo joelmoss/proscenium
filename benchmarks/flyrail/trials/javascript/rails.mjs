@@ -60,18 +60,18 @@ async function probes() {
   put('app/lib/old.js', 'export default 0')
   put('app/lib/new.js', 'export default 7')
   put('ui/index.js', `import token from '@scope/color/token'; import s from './gem.module.css'; export const value = [token, s.head]`)
-  const gem = put('ui/gem.module.css', '.head { color: blue }')
+  put('ui/gem.module.css', '.head { color: blue }')
   put('app/styles/reset.css', '@import "./parts/base.css"; .reset{color:black}')
   put('app/styles/parts/base.css', '.base{background:url(../icon.svg)}')
-  const main = put('app/styles/main.module.css', '.title { color: red } .active { composes: title; display: flex }')
+  put('app/styles/main.module.css', '.title { color: red } .active { composes: title; display: flex }')
   put('app/view.js', `import '/styles/reset.css'; import {value} from 'components'; import '/styles/reset.css';
     import styles, {title} from 'theme'; import app from '@scope/color/token';import old from './lib/old';
     import choice from 'choice'; export const result = [app, ...value, old, choice, title, styles.title, styles.active]`)
   const result = compile(config, '/view.js')
   assert.equal(result.status, 0, result.stderr)
-  const [head, title] = JSON.parse(execFileSync('ruby', ['-rjson', '-rpathname', '-rdigest', '-r' + resolve(import.meta.dirname, '../../../../lib/proscenium/utils.rb'), '-e', `
-    root = Pathname(ARGV.shift)
-    puts JSON.generate(ARGV.map { |file| Proscenium::Utils.css_module_digest(file) + '_' + Proscenium::Utils.css_module_suffix(Pathname(file).relative_path_from(root)) })`, join(base, 'app'), gem, main]))
+  const [head, title] = JSON.parse(execFileSync('ruby', ['-rjson', '-rdigest', '-r' + resolve(import.meta.dirname, '../../../../lib/proscenium/utils.rb'), '-e', `
+    puts JSON.generate(ARGV.map { |url| Proscenium::Utils.css_module_digest(url) + '_' + Proscenium::Utils.css_module_suffix(url.delete_prefix('/')) })`,
+    '/node_modules/@rubygems/ui/gem.module.css', '/styles/main.module.css']))
   const values = Array.from(runInNewContext(`${read('js')};FlyrailBundle.result`))
   assert.deepEqual(values.slice(0, 7), ['app', 'gem', `head_${head}`, 7, 42, `title_${title}`, `title_${title}`])
   assert.equal(values[7], `active_${title} title_${title}`)

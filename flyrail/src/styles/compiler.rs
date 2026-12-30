@@ -1,6 +1,6 @@
 //! Walk component values in cascade order. Only imports and mixin calls switch input buffers.
 use super::{
-    Files, Origins, Style, Trace, facade, is_external, is_module,
+    Files, Origins, Style, Trace, class_suffix, facade, is_external, is_module,
     mixins::Mixins,
     print::{Scratch, unquote},
     scope::Scope,
@@ -289,13 +289,8 @@ impl Compiler<'_> {
             id: self.register(file, text),
             offset: 0,
         };
-        let suffix = if is_module(file) {
-            Some(self.files.suffix(file)?)
-        } else {
-            None
-        };
         let mut module = Module {
-            scope: Scope::new(suffix),
+            scope: Scope::new(is_module(file).then(|| class_suffix(file))),
             refs: HashMap::new(),
         };
         if text.contains("@define-mixin") {

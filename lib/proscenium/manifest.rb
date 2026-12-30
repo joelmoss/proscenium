@@ -2,6 +2,10 @@
 
 module Proscenium
   module Manifest
+    # Change this with the shape of the manifest that Flyrail writes. One in another format is
+    # reported as an older build when a page needs it.
+    FLYRAIL_FORMAT = 2
+
     mattr_accessor :manifest, default: {}
 
     module_function
@@ -9,41 +13,67 @@ module Proscenium
     # Built aside and assigned once, so a resolve during a load never sees a half-built manifest,
     # and a manifest that fails to parse leaves the previous one in place.
     def load!
-      public_path = Rails.configuration.paths['public'].first
       entries = {}
 
       if Proscenium.config.manifest_path.exist?
         data = JSON.parse(Proscenium.config.manifest_path.read)
-        # Kept with the entries, so both are replaced at once. A manifest the current backend cannot
-        # use must not raise here: assets:precompile boots the app in order to replace it.
-        entries[:flyrail] = true if data['flyrail']
-        data['outputs'].each do |outpath, details|
-          outpath = fs_path(outpath).delete_prefix "#{public_path}/"
-          if (members = details['stylesheets'])
-            paths = members.map { File.join('/', File.dirname(outpath), it) }
-            entries[[:stylesheets, paths.first]] = [paths, "/#{outpath}"]
-            next
-          end
-          next unless details.key?('entryPoint')
-
-          if details['flyrailSheet'] || details['modulepreload']
-            base = File.dirname("/#{outpath}", 2)
-            sheet = details['flyrailSheet']
-            imports = Array(details['modulepreload']).map { File.join(base, it) }
-            entries[[:flyrail, "/#{outpath}"]] = [sheet && File.join(base, sheet), imports]
-          end
-          ep = fs_path(details['entryPoint'])
-          ep = BundledGems.virtual_path(ep) || ep.delete_prefix(Rails.root.to_s)
-
-          entries[ep] = [
-            "/#{outpath}",
-            details['cssBundle'] && fs_path(details['cssBundle']).delete_prefix(public_path)
-          ].compact
-        end
+        # A manifest the current backend cannot use must not raise here: assets:precompile boots the
+        # app in order to replace it.
+        entries = if data['flyrail'] == FLYRAIL_FORMAT
+                    flyrail_entries(data['outputs'])
+                  else
+                    esbuild_entries(data['outputs'])
+                  end
       end
 
       self.manifest = entries
     end
+
+    # Flyrail records output paths relative to the public directory, and logical entry paths, so
+    # nothing here depends on where the app or its gems are.
+    def flyrail_entries(outputs)
+      # Kept with the entries, so both are replaced at once.
+      entries = { flyrail: true }
+      outputs.each do |outpath, details|
+        url = "/#{outpath}"
+        if (members = details['stylesheets'])
+          paths = members.map { File.join(File.dirname(url), it) }
+          entries[[:stylesheets, paths.first]] = [paths, url]
+          next
+        end
+
+        if details['flyrailSheet'] || details['modulepreload']
+          base = File.dirname(url, 2)
+          sheet = details['flyrailSheet']
+          imports = Array(details['modulepreload']).map { File.join(base, it) }
+          entries[[:flyrail, url]] = [sheet && File.join(base, sheet), imports]
+        end
+
+        # Rails looks a gem file up by its `@rubygems/` path, and any other file by its URL.
+        ep = details['entryPoint']
+        ep = ep.delete_prefix('/node_modules/') if ep.start_with?('/node_modules/@rubygems/')
+        entries[ep] = [url]
+      end
+      entries
+    end
+    private_class_method :flyrail_entries
+
+    def esbuild_entries(outputs)
+      public_path = Rails.configuration.paths['public'].first
+      entries = {}
+      outputs.each do |outpath, details|
+        next unless details.key?('entryPoint')
+
+        ep = fs_path(details['entryPoint'])
+        ep = BundledGems.virtual_path(ep) || ep.delete_prefix(Rails.root.to_s)
+        entries[ep] = [
+          "/#{fs_path(outpath).delete_prefix("#{public_path}/")}",
+          details['cssBundle'] && fs_path(details['cssBundle']).delete_prefix(public_path)
+        ].compact
+      end
+      entries
+    end
+    private_class_method :esbuild_entries
 
     # esbuild records absolute paths in the metafile in the form the platform produced. Left in
     # Windows form, every delete_prefix above failed, the manifest was keyed by full Windows

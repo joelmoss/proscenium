@@ -1115,6 +1115,11 @@ order. Rails uses a group only when the page requests all its members consecutiv
 that order without custom link options. Otherwise it uses individual files. Serve the output as static
 files. Rebuild the manifest when switching compilers. If a page requests a local entry missing
 from the Flyrail manifest, Rails reports which file to add to `config.proscenium.precompile`.
+
+Flyrail uses logical asset paths for CSS Module classes and manifest entries. You can move
+a precompiled app to another directory without changing its class names or rebuilding its
+assets. Recompile once when upgrading from a build that used absolute paths.
+
 Production does not compile missing files on demand. Unsupported modules fail rather than
 falling back to esbuild. Remove the setting to use esbuild again.
 

@@ -29,9 +29,7 @@ pub fn transform(path: &str, text: &str, maps: bool) -> impl Fn() -> (String, St
     let logical = format!("/{path}");
     let trace = if maps { Trace::Origins } else { Trace::Skip };
     move || {
-        let app = Path::new(ROOT);
-        let (js, style) =
-            compile_resolved(&Standalone, &logical, text, app, &inputs, trace).unwrap();
+        let (js, style) = compile_resolved(&Standalone, &logical, text, &inputs, trace).unwrap();
         let map = if maps {
             origins::json(&style.css, &[&style])
         } else {

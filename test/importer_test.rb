@@ -110,8 +110,13 @@ class Proscenium::ImporterTest < ActiveSupport::TestCase
         [nil, '/node_modules/@rubygems/widgets/x.module.css', elsewhere]
       end
 
-      assert_equal "#{Proscenium::Utils.css_module_digest(elsewhere)}_gems-widgets-x-module",
-                   subject.import('@rubygems/widgets/x.module.css')
+      if Proscenium.flyrail?
+        digest = Proscenium::Utils.css_module_digest('/node_modules/@rubygems/widgets/x.module.css')
+        expected = "#{digest}_node_modules-_rubygems-widgets-x-module"
+      else
+        expected = "#{Proscenium::Utils.css_module_digest(elsewhere)}_gems-widgets-x-module"
+      end
+      assert_equal expected, subject.import('@rubygems/widgets/x.module.css')
     ensure
       Proscenium::Resolver.define_singleton_method(:resolve, original)
     end

@@ -16,7 +16,7 @@ use origins::Origins;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// What to record about the source of a stylesheet, beyond its CSS.
 #[derive(Clone, Copy, PartialEq)]
@@ -110,27 +110,21 @@ pub(crate) trait Resolver {
 
 /// Compiles the stylesheet with the ID `logical` to a JS facade and the CSS to serve with it.
 ///
-/// `app` is the canonical path of the Rails root. The caller tracks the stylesheet in `inputs` before
-/// it reads `source`. Everything else is tracked here or by `resolver`.
+/// The caller tracks the stylesheet in `inputs` before it reads `source`. Everything else is tracked
+/// here or by `resolver`.
 pub(crate) fn compile_resolved(
     resolver: &dyn Resolver,
     logical: &str,
     source: &str,
-    app: &Path,
     inputs: &Inputs,
     trace: Trace,
 ) -> Result<(String, Style), String> {
-    let files = Files {
-        resolver,
-        app,
-        inputs,
-    };
+    let files = Files { resolver, inputs };
     compiler::compile(&files, logical, source, trace).map_err(|e| format!("{logical}: {e}"))
 }
 
 struct Files<'s> {
     resolver: &'s dyn Resolver,
-    app: &'s Path,
     inputs: &'s Inputs,
 }
 
@@ -149,43 +143,28 @@ impl Files<'_> {
             .resolve(importer, request, self.inputs)
             .map_err(|error| format!("could not resolve {request:?} from {importer}: {error}"))
     }
+}
 
-    /// Mirrors esbuild's `CssLocalHash` and `CssLocalAppendice`, which Proscenium joins with `_`.
-    fn suffix(&self, file: &str) -> Result<String, String> {
-        let absolute = self.resolver.path(file)?;
-        let slash = absolute
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        let digest = Sha1::digest(slash.as_bytes());
-        let mut suffix = String::new();
-        for byte in digest.iter().take(4) {
-            let _ = write!(suffix, "{byte:02x}");
-        }
-        suffix.push('_');
-
-        // Match Pathname#relative_path_from, including gems outside Rails.root.
-        let path = self
-            .app
-            .ancestors()
-            .enumerate()
-            .find_map(|(up, base)| {
-                absolute
-                    .strip_prefix(base)
-                    .ok()
-                    .map(|rest| format!("{}{}", "../".repeat(up), rest.display()))
-            })
-            .unwrap_or(slash);
-        let path = path.strip_suffix(".css").unwrap_or(&path);
-        if path.starts_with(|first: char| first.is_ascii_digit()) {
-            suffix.push('_');
-        }
-        suffix.extend(path.chars().map(|char| match char {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => char,
-            '/' | '\\' | '.' => '-',
-            _ => '_',
-        }));
-        Ok(suffix)
+/// The end of every class name in the CSS module with the ID `logical`. It does not depend on where
+/// the app or its gems are installed. `Proscenium::Importer.import` must build the same text.
+fn class_suffix(logical: &str) -> String {
+    let mut suffix = String::with_capacity(logical.len() + 9);
+    for byte in Sha1::digest(logical.as_bytes()).iter().take(4) {
+        let _ = write!(suffix, "{byte:02x}");
     }
+    suffix.push('_');
+
+    let path = logical.strip_prefix('/').unwrap_or(logical);
+    let path = path.strip_suffix(".css").unwrap_or(path);
+    if path.starts_with(|first: char| first.is_ascii_digit()) {
+        suffix.push('_');
+    }
+    suffix.extend(path.chars().map(|char| match char {
+        'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => char,
+        '/' | '\\' | '.' => '-',
+        _ => '_',
+    }));
+    suffix
 }
 
 /// Makes a URL relative to `file` absolute, as the CSS is served from another path.

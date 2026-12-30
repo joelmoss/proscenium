@@ -32,7 +32,7 @@ impl Dir {
         let source = fs::read_to_string(self.0.join(file)).unwrap();
         let logical = format!("/{file}");
         let inputs = Default::default();
-        compile_resolved(self, &logical, &source, &self.0, &inputs, trace).map(|(_, style)| style)
+        compile_resolved(self, &logical, &source, &inputs, trace).map(|(_, style)| style)
     }
 
     fn sheet(&self, file: &str) -> Sheet {
@@ -59,6 +59,31 @@ impl Resolver for Dir {
 impl Drop for Dir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// test/css_module/suffix_test.rb checks the same rows against Ruby, which names classes in views.
+#[test]
+fn class_names_depend_only_on_the_logical_url() {
+    let rows: Value = serde_json::from_str(include_str!(
+        "../../../test/css_module/flyrail_suffixes.json"
+    ))
+    .unwrap();
+    let dir = Dir::new("class-names", &[]);
+    for row in rows.as_array().unwrap() {
+        let url = row["url"].as_str().unwrap();
+        dir.write(&url[1..], ".title{color:red}");
+        let inputs = Default::default();
+        let (js, style) =
+            compile_resolved(&dir, url, ".title{color:red}", &inputs, Trace::Skip).unwrap();
+        let suffix = row["suffix"].as_str().unwrap();
+        assert!(
+            style.css.contains(&format!(".title_{suffix}{{")),
+            "{url}: {}",
+            style.css
+        );
+        assert!(js.contains(&format!("\"title_{suffix}\"")), "{url}: {js}");
+        assert!(js.contains(&format!("p+\"_{suffix}\"")), "{url}: {js}");
     }
 }
 

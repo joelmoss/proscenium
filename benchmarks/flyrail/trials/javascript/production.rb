@@ -48,7 +48,7 @@ app.initialize!
 app.routes.draw { get '/:page', to: 'flyrail/pages#index', constraints: { page: /catalog|board/ } }
 before = ResidentMemory.peak_bytes
 elapsed = 0
-if Rails.env.production?
+if Rails.env.production? && !ARGV.include?('--serve-only')
   app.load_tasks
   Rake::Task['environment'].invoke
   before = ResidentMemory.peak_bytes

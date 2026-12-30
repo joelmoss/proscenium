@@ -114,9 +114,38 @@ class Proscenium::ManifestTest < ActiveSupport::TestCase
       end
     end
 
-    it 'returns the outputs of one written by Flyrail' do
-      load_manifest({ flyrail: true, outputs: }) do
-        assert_equal ['/assets/x-1.js'], Proscenium::Manifest.page_outputs('/app/x.js', nil)
+    # Earlier Flyrail builds recorded absolute paths, which may name another directory.
+    it 'loads one written by an older Flyrail, and refuses its outputs when a page needs them' do
+      group = { "#{Rails.root}/public/assets/styles/g.css" => { stylesheets: %w[a.css b.css] } }
+      load_manifest({ flyrail: true, outputs: outputs.merge(group) }) do
+        error = assert_raises(Proscenium::Error) do
+          Proscenium::Manifest.page_outputs('/app/x.js', nil)
+        end
+        assert_match(/older Flyrail build.*assets:precompile/, error.message)
+      end
+    end
+
+    it 'reads the logical paths of one written by Flyrail' do
+      outputs = {
+        'assets/modules/x-1.js' => { entryPoint: '/app/x.js',
+                                     flyrailSheet: 'styles/x.css',
+                                     modulepreload: ['modules/dep.js'] },
+        'assets/modules/g-1.js' => { entryPoint: '/node_modules/@rubygems/gem1/index.js' },
+        'assets/modules/p-1.js' => { entryPoint: '/node_modules/pkg/index.js' },
+        'assets/styles/g.css' => { stylesheets: %w[a.css b.css] }
+      }
+      load_manifest({ flyrail: Proscenium::Manifest::FLYRAIL_FORMAT, outputs: }) do
+        manifest = Proscenium::Manifest
+
+        assert_equal ['/assets/modules/x-1.js'], manifest.page_outputs('/app/x.js', nil)
+        assert_equal ['/assets/styles/x.css', ['/assets/modules/dep.js']],
+                     manifest[[:flyrail, '/assets/modules/x-1.js']]
+        assert_equal ['/assets/modules/g-1.js'], manifest['@rubygems/gem1/index.js']
+        assert_equal ['/assets/modules/g-1.js'],
+                     manifest.page_outputs('/node_modules/@rubygems/gem1/index.js', nil)
+        assert_equal ['/assets/modules/p-1.js'], manifest['/node_modules/pkg/index.js']
+        assert_equal [%w[/assets/styles/a.css /assets/styles/b.css], '/assets/styles/g.css'],
+                     manifest[[:stylesheets, '/assets/styles/a.css']]
       end
     end
   end

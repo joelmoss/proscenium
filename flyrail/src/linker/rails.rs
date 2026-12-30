@@ -285,8 +285,7 @@ impl Project<'_> {
         let (_, path) = self.identity(file)?;
         inputs.resolved(file);
         let source = fs::read_to_string(file).map_err(|e| format!("{path}: {e}"))?;
-        let app = &self.config.root;
-        let (js, style) = styles::compile_resolved(self, &path, &source, app, inputs, trace)?;
+        let (js, style) = styles::compile_resolved(self, &path, &source, inputs, trace)?;
         Ok((path, js, style))
     }
 

@@ -64,14 +64,15 @@ module Proscenium
 
         index = save_maps(maps) if config.flyrail_source_maps
 
+        # The manifest names outputs by their path in the public directory and entries by their
+        # logical path, so an app built in one directory can be served from another.
+        public_path = Rails.configuration.paths['public'].first
+        public_base = config.output_path.relative_path_from(public_path)
+
         # Publish dependency versions first. An open page can still request its old lazy chunks.
-        targets = files.to_h do |name, code|
-          target = config.output_path.join(name.delete_prefix('/'))
-          save(target, code)
-          [name, target.to_s]
-        end
+        files.each { |name, code| save(config.output_path.join(name.delete_prefix('/')), code) }
         outputs = names.to_h do |path, name|
-          details = { entryPoint: Rails.root.to_s + path }
+          details = { entryPoint: path }
           key = "./#{File.basename(name)}"
           if (sheet = companions[key])
             details[:flyrailSheet] = sheet.delete_prefix('../')
@@ -86,10 +87,10 @@ module Proscenium
               chunks.fetch(File.basename(dep)).delete_prefix('/')
             end
           end
-          [targets.fetch(name), details]
+          [public_base.join(name.delete_prefix('/')).to_s, details]
         end
         groups.each do |name, members|
-          outputs[targets.fetch(name)] = { stylesheets: members }
+          outputs[public_base.join(name.delete_prefix('/')).to_s] = { stylesheets: members }
         end
 
         # Move the private index with the manifest. Without maps, an old index would describe
@@ -97,7 +98,7 @@ module Proscenium
         latest = maps_root.join('latest.json')
         FileUtils.rm_f(latest) unless index
         File.atomic_write(config.manifest_path) do |file|
-          file.write(JSON.generate(flyrail: true, outputs:))
+          file.write(JSON.generate(flyrail: Manifest::FLYRAIL_FORMAT, outputs:))
         end
         File.atomic_write(latest) { it.write(index) } if index
       end

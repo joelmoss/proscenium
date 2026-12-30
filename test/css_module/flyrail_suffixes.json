@@ -1,0 +1,22 @@
+[
+  {
+    "url": "/lib/styles.module.css",
+    "suffix": "330940eb_lib-styles-module"
+  },
+  {
+    "url": "/2024/x.module.css",
+    "suffix": "4e829af9__2024-x-module"
+  },
+  {
+    "url": "/lib/café/sp ace+x.module.css",
+    "suffix": "86816c18_lib-caf_-sp_ace_x-module"
+  },
+  {
+    "url": "/node_modules/@rubygems/gem1/lib/gem1/x.module.css",
+    "suffix": "8d143351_node_modules-_rubygems-gem1-lib-gem1-x-module"
+  },
+  {
+    "url": "/node_modules/@scope/pkg/x.module.css",
+    "suffix": "7e16a63c_node_modules-_scope-pkg-x-module"
+  }
+]

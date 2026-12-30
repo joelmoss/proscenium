@@ -28,6 +28,32 @@ class Proscenium::CssModule::SuffixTest < ActiveSupport::TestCase
     end
   end
 
+  # The Rust tests in flyrail/src/styles/tests.rs check the same rows against the names Flyrail puts
+  # in stylesheets. The digests were computed with shasum.
+  describe 'a class name suffix with Flyrail' do
+    rows = JSON.parse(File.read(File.expand_path('flyrail_suffixes.json', __dir__)))
+
+    rows.each do |row|
+      url = row['url']
+
+      it "is built from the logical URL #{url}, wherever the file is installed" do
+        compiler = Proscenium.config.compiler
+        original = Proscenium::Resolver.method(:resolve)
+        Proscenium.config.compiler = :flyrail
+        Proscenium::Resolver.define_singleton_method(:resolve) do |*, **|
+          [nil, url, "/elsewhere#{url}"]
+        end
+        Proscenium::Importer::SUFFIXES.clear
+
+        assert_equal row['suffix'], Proscenium::Importer.import(url)
+      ensure
+        Proscenium.config.compiler = compiler
+        Proscenium::Resolver.define_singleton_method(:resolve, original)
+        Proscenium::Importer::SUFFIXES.clear
+      end
+    end
+  end
+
   describe 'a class name emitted for a CSS module that Go builds' do
     before { @tmp = Pathname.new(Dir.mktmpdir('css_names', Rails.root.join('tmp').to_s)) }
     after { FileUtils.rm_rf(@tmp) if @tmp }

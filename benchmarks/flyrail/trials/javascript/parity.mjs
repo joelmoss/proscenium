@@ -1,7 +1,7 @@
 // node benchmarks/flyrail/trials/javascript/production.mjs --parity
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { SourceMap } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -121,6 +121,14 @@ export async function compare(browser, generate) {
       return result
     })
     assert.deepEqual(production, development)
+    // Boot a fresh worker without the build directory or another precompile.
+    const moved = `${root}-relocated`
+    renameSync(root, moved)
+    try {
+      const served = await publish(moved, 'flyrail', run, 'production', ['--serve-only'])
+      assert.deepEqual(served, development)
+      assert.deepEqual(await publish(moved, 'flyrail', run, 'development'), development)
+    } finally { renameSync(moved, root) }
     const files = readdirSync(assets, { recursive: true })
     assert.equal(existsSync(maps), enabled)
     assert.ok(!files.some(name => name.endsWith('.map')))

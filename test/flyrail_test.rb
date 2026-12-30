@@ -96,6 +96,43 @@ class Proscenium::FlyrailTest < ActiveSupport::TestCase
       Proscenium::Manifest.reset!
     end
 
+    # Deploys often build in one directory and serve from another, such as in a Docker image.
+    it 'publishes a manifest that reads the same from another root directory' do
+      config = Proscenium.config
+      saved = config.slice(:precompile, :output_path, :manifest_path)
+      root = Rails.root
+      Dir.mktmpdir('flyrail-moved', root.join('public')) do |dir|
+        config.precompile = %w[lib/foo.js vendor/gem1/lib/gem1/console.js
+                               vendor/gem1/styles.module.css node_modules/pkg/one.module.css]
+        config.output_path = Pathname(dir)
+        config.manifest_path = config.output_path.join('.manifest.json')
+        with_rails_env('production') do
+          Proscenium::Flyrail::Publication.write
+          Proscenium::Manifest.load!
+          built = Proscenium::Manifest.manifest
+
+          %w[/lib/foo.js @rubygems/gem1/lib/gem1/console.js
+             @rubygems/gem1/styles.module.css].each do |key|
+            assert_path_exists root.join('public', built.fetch(key).first.delete_prefix('/'))
+          end
+          members, group = built.find { |key, _| key.is_a?(Array) && key[0] == :stylesheets }.last
+          assert_equal 2, members.size
+          [*members, group].each do |url|
+            assert_path_exists root.join('public', url.delete_prefix('/'))
+          end
+
+          refute_includes config.manifest_path.read, root.to_s
+          Rails.configuration.root = '/srv/moved'
+          Proscenium::Manifest.load!
+          assert_equal built, Proscenium::Manifest.manifest
+        end
+      end
+    ensure
+      Rails.configuration.root = root
+      config.update(saved)
+      Proscenium::Manifest.reset!
+    end
+
     describe 'compiled constants' do
       it 'defines the built-in ones from Rails, whatever NODE_ENV says' do
         ENV['NODE_ENV'] = 'other'
