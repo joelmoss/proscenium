@@ -117,6 +117,9 @@ const site = {
     if (process.env.NODE_ENV === 'production') { globalThis.liveGuard = true }
     if (process.env.NODE_ENV === 'development') { var hoisted = deadGuardMarker(), another = 1 }
     globalThis.hoisted = [hoisted, another]
+    function numeric() { if (process.env.NODE_ENV === 'production') { return 1 } return 2 }
+    function flag() { if (process.env.NODE_ENV !== 'production') { return true } return false }
+    globalThis.guards = [numeric(), flag()]
     globalThis.modes = [process.env.NODE_ENV, local({env:{NODE_ENV:'local'}}), 'process.env.NODE_ENV']`,
   'order/view.jsx': `import './blue.css'; export const view = <aside/>`,
   'order/red.css': 'body {color:red}',
@@ -611,6 +614,7 @@ try {
     }
     await visit(browser, splitLoader(dir), 'order/main.js', async page => {
       assert.deepEqual(await page.evaluate(() => globalThis.modes), ['production', 'local', 'process.env.NODE_ENV'])
+      assert.deepEqual(await page.evaluate(() => globalThis.guards), [1, false])
       assert.equal(await page.evaluate(() => globalThis.liveGuard && globalThis.hoisted.every(x => x === undefined)), true)
       assert.equal(await page.evaluate(() => globalThis.seen), 'rgb(255, 0, 0)')
       assert.equal(await color(page), 'rgb(0, 0, 255)')

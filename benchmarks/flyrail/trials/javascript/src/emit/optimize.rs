@@ -105,7 +105,11 @@ impl<'a> Plan<'a> {
     pub(super) fn fold_environment_guards(&mut self, environment: &str) {
         for range in &self.guards {
             let tokens = &mut self.tokens[range.clone()];
-            if tokens[0].flags & OMIT != 0 || !matches!(tokens[2].text, Text::Quoted(_)) {
+            // A pair of returns may already have replaced the entire if with one expression.
+            if tokens[0].flags & OMIT != 0
+                || !matches!(tokens[0].text, Text::Source("if"))
+                || !matches!(tokens[2].text, Text::Quoted(_))
+            {
                 continue;
             }
             let Text::Source(literal) = tokens[8].text else {
