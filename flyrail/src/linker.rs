@@ -124,6 +124,8 @@ pub struct Unit {
     pub records: Records,
     pub sites: Sites,
     pub body: String,
+    // Generated and original byte offsets, the latter flagged with sourcemap::RENAMED. Empty
+    // when maps are off.
     pub locations: Vec<[usize; 2]>,
 }
 

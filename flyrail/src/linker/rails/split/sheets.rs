@@ -1,5 +1,9 @@
+#[cfg(test)]
+mod tests;
+
 use super::{Project, Source, flyrail};
 use crate::inputs::Inputs;
+use crate::styles::{Sheet, Style, Trace};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -9,24 +13,37 @@ pub(crate) struct Cache(Mutex<HashMap<PathBuf, Arc<Node>>>);
 
 struct Node {
     inputs: Inputs,
-    css: Option<String>,
+    css: Option<Style>,
     imports: Vec<String>,
+}
+
+fn is_css(file: &Path) -> bool {
+    file.extension().is_some_and(|ext| ext == "css")
 }
 
 impl Cache {
     // Cache parsed requests, not their resolution. A newly added file can shadow the old
     // target without changing the importer. Never hold the graph lock over filesystem I/O.
-    fn node(&self, project: &Project<'_>, file: &Path) -> Result<Arc<Node>, String> {
+    // A stylesheet is compiled again the first time that its origins are wanted.
+    fn node(&self, project: &Project<'_>, file: &Path, maps: bool) -> Result<Arc<Node>, String> {
         let cached = self.0.lock().unwrap().get(file).cloned();
         if let Some(node) = cached
+            && (!maps || node.css.as_ref().is_none_or(Style::is_traced))
             && node.inputs.fresh()
         {
             return Ok(node);
         }
         let inputs = Inputs::recording();
-        let (input, css) = project.read(file, &inputs)?;
         let mut imports = Vec::new();
-        if css.is_none() {
+        let css = if is_css(file) {
+            let trace = if maps {
+                Trace::Origins
+            } else {
+                Trace::Revision
+            };
+            Some(project.style(file, &inputs, trace)?.2)
+        } else {
+            let (input, _) = project.read(file, &inputs)?;
             let jsx = input.path.ends_with(".jsx");
             for edge in flyrail::parse(&input.source, jsx)? {
                 if edge.kind == "static"
@@ -36,7 +53,8 @@ impl Cache {
                     imports.push(edge.path.into_owned());
                 }
             }
-        }
+            None
+        };
         let node = Arc::new(Node {
             inputs,
             css,
@@ -48,26 +66,51 @@ impl Cache {
 }
 
 impl Project<'_> {
-    // Follow only static edges. A lazy root gets its own walk when requested.
     pub(super) fn sheet(&self, root: Source, cache: &Cache) -> Result<String, String> {
+        let nodes = self.style_nodes(root, cache, false)?;
+        let styles = nodes.iter().filter_map(|node| node.css.as_ref());
+        Ok(crate::styles::concat(styles, true))
+    }
+
+    // The production file of a single stylesheet has no newline at its end.
+    pub(super) fn mapped_sheet(
+        &self,
+        root: Source,
+        cache: &Cache,
+        maps: bool,
+    ) -> Result<Sheet, String> {
+        let standalone =
+            self.config.relative_modules && matches!(&root, Source::File(file) if is_css(file));
+        let nodes = self.style_nodes(root, cache, maps)?;
+        let styles: Vec<_> = nodes.iter().filter_map(|node| node.css.as_ref()).collect();
+        Ok(Sheet::new(&styles, !standalone, maps))
+    }
+
+    // The stylesheets that `root` loads, in order. Follow only static edges. A lazy root gets its
+    // own walk when requested.
+    fn style_nodes(
+        &self,
+        root: Source,
+        cache: &Cache,
+        maps: bool,
+    ) -> Result<Vec<Arc<Node>>, String> {
         let mut stack = vec![root];
         let mut seen = HashSet::new();
-        let mut sheet = String::new();
+        let mut nodes = Vec::new();
         while let Some(source) = stack.pop() {
             if !seen.insert(source.clone()) {
                 continue;
             }
             let Source::File(file) = source else { continue };
-            let node = cache.node(self, &file)?;
-            if let Some(css) = &node.css {
-                sheet.push_str(css);
-                sheet.push('\n');
-            }
+            let node = cache.node(self, &file, maps)?;
             for request in node.imports.iter().rev() {
                 stack.push(Source::File(self.locate(&file, request)?));
             }
+            if node.css.is_some() {
+                nodes.push(node);
+            }
         }
-        Ok(sheet)
+        Ok(nodes)
     }
 }
 
@@ -75,7 +118,7 @@ impl Project<'_> {
 // template dispatch cases. Keep the literal inside import() for dependency versioning.
 pub(super) fn gate(
     code: &mut String,
-    map: Option<&mut serde_json::Value>,
+    map: Option<&mut crate::sourcemap::OwnedMap>,
     mut sheet: impl FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<(), String> {
     if !code.contains("import(") {

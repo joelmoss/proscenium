@@ -45,6 +45,7 @@ func (e Environment) String() string {
 // - Debug?
 // - Write - Override whether esbuild writes output files to disk. Nil means write, as before.
 // - SourcemapInline - Embed the source map in the output rather than emitting a second file.
+// - CompileSourcemap - What `Compile` does with source maps: "linked" (the default), "external" or "none".
 type ConfigT struct {
 	RootPath      string
 	OutputDir     string
@@ -64,8 +65,12 @@ type ConfigT struct {
 	// separately means building the whole module a second time.
 	//
 	// Read by `build` (and so by BuildToString) only. `Compile` writes its output for a browser to
-	// fetch, so it always emits a linked map and ignores this.
+	// fetch, so it ignores this and reads CompileSourcemap.
 	SourcemapInline bool
+
+	// Read by `Compile` only. "linked", or empty, writes a `.map` beside each output and a comment
+	// naming it. "external" writes the `.map` without the comment. "none" generates no maps.
+	CompileSourcemap string
 
 	// A pointer so that an absent JSON key keeps the default (write), and an explicit `false` is
 	// distinguishable from "not set".

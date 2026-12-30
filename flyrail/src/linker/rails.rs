@@ -221,42 +221,55 @@ impl Project<'_> {
         file: &Path,
         inputs: &crate::inputs::Inputs,
     ) -> Result<(Input, Option<String>), String> {
-        let (root, path) = self.identity(&file)?;
+        if file.extension().is_some_and(|ext| ext == "css") {
+            let (path, source, style) = self.style(file, inputs, styles::Trace::Skip)?;
+            return Ok((Input { path, source }, Some(style.css)));
+        }
+        let (_, path) = self.identity(&file)?;
         if file.extension().is_some_and(|ext| ext == "cjs") {
             return Err(format!("{path}: {}", super::COMMONJS));
         }
         inputs.resolved(file);
         let source = fs::read_to_string(&file).map_err(|e| format!("{path}: {e}"))?;
-        let (source, css) = match file.extension().and_then(|ext| ext.to_str()) {
-            Some("css") => {
-                let (js, css) =
-                    styles::compile(file, &path, &source, root, &self.config.root, inputs)?;
-                (js, Some(css))
-            }
-            Some("svg") => (
-                crate::svg::component(&source).map_err(|e| format!("{path}: {e}"))?,
-                None,
-            ),
+        let source = match file.extension().and_then(|ext| ext.to_str()) {
+            Some("svg") => crate::svg::component(&source).map_err(|e| format!("{path}: {e}"))?,
             Some("json") => {
                 // Validate without converting numbers or reordering keys. A JS object literal
                 // would give "__proto__" special semantics that JSON does not have.
                 serde_json::from_str::<serde::de::IgnoredAny>(&source)
                     .map_err(|e| format!("{path}: {e}"))?;
                 let text = serde_json::to_string(&source).unwrap();
-                (format!("export default JSON.parse({text});"), None)
+                format!("export default JSON.parse({text});")
             }
-            Some("js" | "jsx" | "mjs") => (source, None),
+            Some("js" | "jsx" | "mjs") => source,
             _ => return Err(format!("unsupported asset: {path}")),
         };
-        Ok((Input { path, source }, css))
+        Ok((Input { path, source }, None))
+    }
+
+    // The logical path, the JS facade and the CSS of a stylesheet.
+    fn style(
+        &self,
+        file: &Path,
+        inputs: &crate::inputs::Inputs,
+        trace: styles::Trace,
+    ) -> Result<(String, String, styles::Style), String> {
+        let (root, path) = self.identity(file)?;
+        inputs.resolved(file);
+        let source = fs::read_to_string(file).map_err(|e| format!("{path}: {e}"))?;
+        let app = &self.config.root;
+        let (js, style) = styles::compile(file, &path, &source, root, app, inputs, trace)?;
+        Ok((path, js, style))
     }
 
     fn load_asset(&self, file: PathBuf) -> Result<Asset, String> {
         let (Input { path, source }, css) = self.read(&file, &Default::default())?;
-        let mut unit = flyrail::link_with_env(
+        let mut unit = flyrail::link_group(
             &source,
             path.ends_with(".jsx"),
             Some(&self.config.environment),
+            path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".jsx"),
+            |_| Err("only static ES module dependencies can be bundled".into()),
         )
         .map_err(|e| format!("{path}: {e}"))?;
         let mut deps = Vec::with_capacity(unit.records.requests.len());

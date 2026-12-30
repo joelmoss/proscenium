@@ -412,6 +412,7 @@ dependencies = [
  "oxc_str",
  "oxc_syntax",
  "oxc_transformer",
+ "parcel_sourcemap",
  "rayon",
  "roxmltree",
  "rustix",

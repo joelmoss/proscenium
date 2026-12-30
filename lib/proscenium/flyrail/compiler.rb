@@ -21,6 +21,8 @@ module Proscenium
         attach_function :flyrail_open, [:string, Output.by_ref], :pointer, blocking: true
         attach_function :flyrail_close, [:pointer], :void
         attach_function :flyrail_module, %i[pointer string], Output.by_value, blocking: true
+        attach_function :flyrail_asset, %i[pointer string bool pointer pointer], Output.by_value,
+                        blocking: true
         attach_function :flyrail_stylesheet, %i[pointer string], Output.by_value, blocking: true
         attach_function :flyrail_resolve, %i[pointer string], Output.by_value, blocking: true
         attach_function :flyrail_group, %i[pointer string], Output.by_value, blocking: true
@@ -37,6 +39,14 @@ module Proscenium
       def compile(entry) = consume(flyrail_module(@snapshot, entry))
       def stylesheet(entry) = consume(flyrail_stylesheet(@snapshot, entry))
       def resolve(entry) = JSON.parse(consume(flyrail_resolve(@snapshot, entry)))
+
+      def asset(entry, stylesheet:, map:)
+        revision = FFI::MemoryPointer.new(:char, 65)
+        slot = Output.new if map
+        code = consume(flyrail_asset(@snapshot, entry, stylesheet, revision, slot&.pointer))
+        json = consume(slot) if slot
+        [code, revision.read_string, json == '' ? nil : json]
+      end
 
       def group(*entries)
         JSON.parse(consume(flyrail_group(@snapshot, JSON.generate(entries))))

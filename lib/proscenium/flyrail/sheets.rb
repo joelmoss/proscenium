@@ -67,13 +67,28 @@ module Proscenium
         Base64.urlsafe_decode64(match[2]).force_encoding(Encoding::UTF_8).split("\0")
       end
 
-      def build(paths)
-        sheets = paths.map { Flyrail.build(it, stylesheet: true) }
+      def build(paths, map:)
+        sheets, revisions, maps = paths.map { Flyrail.build(it, stylesheet: true, map:) }.transpose
         # An external import after a style rule is ignored. Namespaces are scoped to a sheet.
         # Preserve those boundaries by asking the browser to load the originals in order.
-        return sheets.join("\n") if combinable?(sheets)
+        unless combinable?(sheets)
+          return [paths.map { "@import #{JSON.generate(it)};" }.join("\n"), '', nil]
+        end
 
-        paths.map { "@import #{JSON.generate(it)};" }.join("\n")
+        revision = Digest::SHA256.hexdigest(revisions.join("\0")) unless revisions.all?(&:empty?)
+        [sheets.join("\n"), revision.to_s, map ? combine_maps(sheets, maps) : nil]
+      end
+
+      # An indexed v3 map keeps the individual sheets intact. Each starts on a fresh line,
+      # including when its predecessor already ends with a newline.
+      def combine_maps(sheets, maps)
+        line = 0
+        sections = []
+        sheets.zip(maps) do |sheet, json|
+          sections << { offset: { line:, column: 0 }, map: JSON.parse(json) } if json
+          line += sheet.count("\n") + 1
+        end
+        JSON.generate(version: 3, sections:) unless sections.empty?
       end
 
       def combinable?(sheets)

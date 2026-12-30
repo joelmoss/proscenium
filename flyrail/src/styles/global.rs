@@ -3,9 +3,34 @@
 use cssparser::{ParseError, Parser, ParserInput, Token};
 use std::borrow::Cow;
 
+/// Leads from byte offsets in rewritten CSS back to the CSS as written.
+#[derive(Default)]
+pub(super) struct Moves {
+    // Where each unchanged stretch starts, in the output and in the input.
+    stretches: Vec<(usize, usize)>,
+    // A removed `:global` can be the start of a rule. Pairs the token after it with its own place.
+    removed: Vec<(usize, usize)>,
+}
+
+impl Moves {
+    /// `at` is the start of a rule or a declaration.
+    pub(super) fn original(&self, at: usize) -> usize {
+        let after = self.stretches.partition_point(|&(output, _)| output <= at);
+        let mut at = match after.checked_sub(1) {
+            Some(last) => self.stretches[last].1 + at - self.stretches[last].0,
+            None => at,
+        };
+        while let Ok(found) = self.removed.binary_search_by_key(&at, |&(next, _)| next) {
+            at = self.removed[found].1;
+        }
+        at
+    }
+}
+
 /// Wraps each class and ID that a bare `:global` applies to. Newlines are kept, so that errors
 /// are reported on the right line. Keyframes and other names in declarations are not changed.
-pub(super) fn rewrite(css: &str) -> Cow<'_, str> {
+/// `moves` must be empty, and is only filled in when the CSS changes.
+pub(super) fn rewrite<'a>(css: &'a str, moves: Option<&mut Moves>) -> Cow<'a, str> {
     if !css.contains(":global") {
         return css.into();
     }
@@ -13,6 +38,7 @@ pub(super) fn rewrite(css: &str) -> Cow<'_, str> {
         css,
         output: String::new(),
         copied: 0,
+        moves,
     };
     let mut input = ParserInput::new(css);
     rewriter.rules(&mut Parser::new(&mut input), false, false);
@@ -23,10 +49,11 @@ pub(super) fn rewrite(css: &str) -> Cow<'_, str> {
     rewriter.output.into()
 }
 
-struct Rewriter<'a> {
+struct Rewriter<'a, 'm> {
     css: &'a str,
     output: String,
     copied: usize,
+    moves: Option<&'m mut Moves>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -37,7 +64,7 @@ enum Last {
     Other,
 }
 
-impl Rewriter<'_> {
+impl Rewriter<'_, '_> {
     /// `nested` is whether these rules are inside a style rule, where `&` stands for its selector.
     fn rules(&mut self, parser: &mut Parser, global: bool, nested: bool) {
         loop {
@@ -101,6 +128,8 @@ impl Rewriter<'_> {
                     colons = 0;
                     let end = parser.position().byte_index();
                     let state = parser.state();
+                    parser.skip_whitespace();
+                    let following = parser.position().byte_index();
                     let (ends, comma) = match parser.next() {
                         Err(_) | Ok(Token::CurlyBracketBlock) => (true, false),
                         Ok(Token::Comma) => (true, true),
@@ -117,6 +146,12 @@ impl Rewriter<'_> {
                         Last::Other => "",
                     };
                     *global = true;
+                    if last == Last::Start
+                        && replacement.is_empty()
+                        && let Some(moves) = &mut self.moves
+                    {
+                        moves.removed.push((following, colon));
+                    }
                     self.replace(colon, end, replacement);
                     continue;
                 }
@@ -159,13 +194,20 @@ impl Rewriter<'_> {
 
     fn replace(&mut self, start: usize, end: usize, text: &str) {
         self.output.push_str(&self.css[self.copied..start]);
+        if let Some(moves) = &mut self.moves {
+            // Inserted text has no place of its own, so its start stands for what it replaced.
+            if !text.is_empty() {
+                moves.stretches.push((self.output.len(), start));
+            }
+            moves.stretches.push((self.output.len() + text.len(), end));
+        }
         self.output.push_str(text);
         self.copied = end;
     }
 }
 
 /// Reads the block that the last token opened.
-fn inside<'i>(parser: &mut Parser<'i, '_>, read: impl FnOnce(&mut Parser<'i, '_>)) {
+pub(super) fn inside<'i>(parser: &mut Parser<'i, '_>, read: impl FnOnce(&mut Parser<'i, '_>)) {
     let _ = parser.parse_nested_block(|parser| {
         read(parser);
         Ok::<_, ParseError<'i, ()>>(())

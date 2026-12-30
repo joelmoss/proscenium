@@ -3,40 +3,67 @@
 module Proscenium
   class Middleware
     class Flyrail < Base
+      Engine = Proscenium::Flyrail
+      MAPS = "#{Engine::PREFIX}maps/".freeze
+
       def self.serve(request, path, type)
-        if path.start_with?(Proscenium::Flyrail::PREFIX)
-          if path.end_with?('.css')
-            if path.end_with?('.mjs.css')
-              entry = Proscenium::Flyrail.verified_path(path.delete_suffix('.css'))
-              return new(request).serve(entry, stylesheet: true) if entry
-
-              return
-            end
-            paths = Proscenium::Flyrail::Sheets.verify(path)
-            return new(request).respond(Proscenium::Flyrail::Sheets.build(paths)) if paths
-
-            return
+        if path.start_with?(MAPS)
+          new(request).source_map(path)
+        elsif path.start_with?(Engine::PREFIX)
+          if path.end_with?('.mjs.css')
+            entry = Engine.verified_path(path.delete_suffix('.css'))
+            new(request).asset(entry, 'css') if entry
+          elsif path.end_with?('.css')
+            paths = Engine::Sheets.verify(path)
+            new(request).asset(path, 'group', paths:) if paths
+          elsif (entry = Engine.verified_path(path))
+            new(request).asset(entry, 'js')
           end
-
-          entry = Proscenium::Flyrail.verified_path(path)
-          return unless entry
-
-          new(request).serve(entry, stylesheet: false)
         elsif type && !path.end_with?('.map') && type.new(request).renderable!
-          # A public package path can be a pnpm symlink. Only direct requests may resolve
-          # to another identity. Signed imports above must still match their original target.
-          path = Proscenium::Flyrail.resolve(path).first if path.start_with?('/node_modules/')
-          new(request).serve(path, stylesheet: path.end_with?('.css'))
+          # Only direct package requests may resolve a pnpm symlink to another identity.
+          path = Engine.resolve(path).first if path.start_with?('/node_modules/')
+          new(request).asset(path, path.end_with?('.css') ? 'css' : 'js')
         end
       end
 
-      def serve(entry, stylesheet:)
-        respond(Proscenium::Flyrail.build(entry, stylesheet:))
+      def asset(entry, kind, paths: nil)
+        body, revision = build(entry, kind, map: false, paths:)
+        etag = revision.empty? ? Digest::SHA256.hexdigest(body) : revision
+        result = render_response({ response: body, content_hash: %("#{etag}") }, source_map: false)
+        unless revision.empty?
+          target = "#{revision}/#{kind}#{entry}"
+          signature = Engine.signature("map\0#{target}")
+          result[1]['sourcemap'] = "#{MAPS}#{signature}/#{Rack::Utils.escape_path(target)}.map"
+        end
+        result
       end
 
-      def respond(body)
-        etag = %("#{Digest::SHA256.hexdigest(body)}")
-        render_response({ response: body, content_hash: etag }, source_map: false)
+      def source_map(path)
+        match = %r{\A([a-f0-9]{64})/(([a-f0-9]{64})/(js|css|group)(/.+))\.map\z}
+                .match(path.delete_prefix(MAPS))
+        return unless match
+        return unless Rack::Utils.secure_compare(match[1], Engine.signature("map\0#{match[2]}"))
+
+        _, revision, json = build(match[5], match[4], map: true)
+        return gone unless revision == match[3] && json
+
+        etag = %("#{Digest::SHA256.hexdigest(json)}")
+        render_response({ response: json, content_hash: etag }, source_map: false)
+      rescue Builder::BuildError
+        # The signed request names an earlier revision that no longer builds.
+        gone
+      end
+
+      private
+
+      def gone = [410, { 'cache-control' => 'no-store' }, []]
+
+      def build(entry, kind, map:, paths: nil)
+        if kind == 'group'
+          Engine::Sheets.build(paths || Engine::Sheets.verify(entry), map:)
+        else
+          Engine.build(entry, stylesheet: kind == 'css', map:)
+        end
       end
     end
   end

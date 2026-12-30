@@ -1,24 +1,8 @@
 //! Publication only inserts single-line text. Original positions stay unchanged; only
 //! the generated column delta of the first segment after each insertion needs editing.
-use super::{Index, push_vlq};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::Value;
+use super::{Index, OwnedMap, push_vlq};
 
-pub(crate) const PREFIX: &str = "//# sourceMappingURL=data:application/json;charset=utf-8;base64,";
-
-pub(crate) fn detach(code: &mut String) -> Result<Option<Value>, String> {
-    let Some((body, encoded)) = code.rsplit_once(PREFIX) else {
-        return Ok(None);
-    };
-    let bytes = STANDARD
-        .decode(encoded.trim_end())
-        .map_err(|e| e.to_string())?;
-    let map = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    code.truncate(body.len() - 1);
-    Ok(Some(map))
-}
-
-pub(crate) fn shift(map: &mut Value, code: &str, changes: impl Iterator<Item = (usize, usize)>) {
+pub(crate) fn shift(map: &mut OwnedMap, code: &str, changes: impl Iterator<Item = (usize, usize)>) {
     let mut changes = changes.peekable();
     if changes.peek().is_none() {
         return;
@@ -31,7 +15,7 @@ pub(crate) fn shift(map: &mut Value, code: &str, changes: impl Iterator<Item = (
             (line, index.column(code, offset, line), width)
         })
         .peekable();
-    let original = map["mappings"].as_str().unwrap();
+    let original = &map.mappings;
     let mut updated = String::with_capacity(original.len());
     for (line, row) in original.split(';').enumerate() {
         if line > 0 {
@@ -66,5 +50,5 @@ pub(crate) fn shift(map: &mut Value, code: &str, changes: impl Iterator<Item = (
             updated.push_str(&segment[end..]);
         }
     }
-    map["mappings"] = Value::String(updated);
+    map.mappings = updated;
 }

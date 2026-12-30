@@ -255,9 +255,13 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
     if flyrail?
       get '/lib/foo.js'
 
-      encoded = response.body.match(%r{//# sourceMappingURL=data:application/json;.*?base64,(\S+)})
-      assert encoded
-      map = JSON.parse(Base64.strict_decode64(encoded[1]))
+      refute_includes response.body, 'sourceMappingURL'
+      get response.headers.fetch('SourceMap')
+
+      assert_equal 200, response.status
+      assert_equal 'application/json', response.headers['Content-Type']
+      assert_nil response.headers['SourceMap']
+      map = JSON.parse(response.body)
       assert_equal ['/lib/foo.js'], map.fetch('sources')
       assert_equal [Rails.root.join('lib/foo.js').read], map.fetch('sourcesContent')
       refute_empty map.fetch('mappings')
@@ -286,13 +290,53 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
     if flyrail?
       get '/lib/foo.css'
 
-      assert_nil response.headers['SourceMap']
       refute_includes response.body, 'sourceMappingURL'
+      get response.headers.fetch('SourceMap')
+
+      assert_equal 200, response.status
+      map = JSON.parse(response.body)
+      assert_equal ['/lib/foo.css'], map.fetch('sources')
+      assert_equal [Rails.root.join('lib/foo.css').read], map.fetch('sourcesContent')
+      refute_empty map.fetch('mappings')
     else
       get '/lib/foo.css.map'
 
       assert_equal 'application/json', response.headers['Content-Type']
       assert_includes response.body, %("sources": ["../../../lib/foo.css"])
+    end
+  end
+
+  if Proscenium.config.flyrail_library
+    %w[js css].each do |extension|
+      it "rejects forged and outdated .#{extension} maps even when only lines move" do
+        path = "/lib/flyrail-map-#{Process.pid}.#{extension}"
+        source = Rails.root.join(path.delete_prefix('/'))
+        body = extension == 'js' ? 'console.log(42)' : '.field { color: red; }'
+        source.write(body)
+        get path
+        old = response.headers.fetch('SourceMap')
+        etag = response.headers.fetch('ETag')
+        code = response.body
+
+        get old.sub('flyrail-map-', 'other-')
+        assert_equal 404, response.status
+        source.write("/* comment */\n#{body}")
+        get path
+        assert_equal code, response.body
+        refute_equal etag, response.headers.fetch('ETag')
+        current = response.headers.fetch('SourceMap')
+        refute_equal old, current
+
+        get old
+        assert_equal 410, response.status
+        get current
+        assert_equal [source.read], JSON.parse(response.body).fetch('sourcesContent')
+        source.delete
+        get current
+        assert_equal 410, response.status
+      ensure
+        source&.delete if source&.exist?
+      end
     end
   end
 

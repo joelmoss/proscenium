@@ -55,6 +55,33 @@ pub unsafe extern "C" fn flyrail_module(snapshot: &Snapshot, entry: *const c_cha
     }
 }
 
+// The caller supplies 65 zeroed bytes for the revision and, only on a debug request, a map
+// output slot. A module with no authored source leaves its revision empty.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_asset(
+    snapshot: &Snapshot,
+    entry: *const c_char,
+    stylesheet: bool,
+    revision: *mut u8,
+    map: *mut Output,
+) -> Output {
+    match guard(|| {
+        let entry = unsafe { CStr::from_ptr(entry) }.to_str()?;
+        split::asset(snapshot, entry, stylesheet, !map.is_null())
+    }) {
+        Ok((code, digest, json)) => {
+            if !map.is_null() {
+                unsafe { map.write(output(json.unwrap_or_default(), false)) };
+            }
+            if digest.len() == 64 {
+                unsafe { std::ptr::copy_nonoverlapping(digest.as_ptr(), revision, 64) };
+            }
+            output(code, false)
+        }
+        Err(message) => output(message, true),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flyrail_stylesheet(snapshot: &Snapshot, entry: *const c_char) -> Output {
     match guard(|| split::stylesheet(snapshot, unsafe { CStr::from_ptr(entry) }.to_str()?)) {

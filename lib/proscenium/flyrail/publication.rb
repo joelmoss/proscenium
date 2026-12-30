@@ -23,13 +23,9 @@ module Proscenium
         files = scripts.empty? ? {} : compiler.group(*scripts)
         companions = JSON.parse(files.delete('/companions.json') || '[]').to_h
         imports = JSON.parse(files.delete('/imports.json') || '{}')
+        maps = {}
         files.delete_if do |name, body|
-          next false unless name.end_with?('.map')
-
-          target = Rails.root.join('tmp/flyrail/maps', name.delete_prefix('/'))
-          target.dirname.mkpath
-          File.atomic_write(target) { it.binmode.write(body) }
-          true
+          maps[name.delete_suffix('.map')] = body if name.end_with?('.map')
         end
         chunks = files.keys.index_by { File.basename(it) }
         names = scripts.to_h do |path|
@@ -37,10 +33,15 @@ module Proscenium
           [path, chunks.fetch("#{Digest::SHA256.hexdigest(path)}#{suffix}")]
         end
         styles.each do |path|
-          sheet = compiler.stylesheet(path)
+          if config.flyrail_source_maps
+            sheet, _revision, map = compiler.asset(path, stylesheet: true, map: true)
+          else
+            sheet = compiler.stylesheet(path)
+          end
           digest = Digest::SHA256.new.update(path).update("\0").update(sheet)
           name = "/styles/#{digest.hexdigest}.css"
           files[name] = sheet
+          maps[name] = map if map
           names[path] = name
         end
 
@@ -56,16 +57,18 @@ module Proscenium
 
           name = "/styles/#{Digest::SHA256.hexdigest(members.join)}.css"
           files[name] = sheets.join("\n")
+          parts = maps.values_at(*members)
+          map = Sheets.combine_maps(sheets, parts) if parts.all?
+          maps[name] = map if map
           groups[name] = members.map { File.basename(it) }
         end
+
+        index = save_maps(maps) if config.flyrail_source_maps
 
         # Publish dependency versions first. An open page can still request its old lazy chunks.
         targets = files.to_h do |name, code|
           target = config.output_path.join(name.delete_prefix('/'))
-          unless target.exist?
-            target.dirname.mkpath
-            File.atomic_write(target) { it.binmode.write(code) }
-          end
+          save(target, code)
           [name, target.to_s]
         end
         outputs = names.to_h do |path, name|
@@ -89,7 +92,37 @@ module Proscenium
         groups.each do |name, members|
           outputs[targets.fetch(name)] = { stylesheets: members }
         end
+
+        # Move the private index with the manifest. Without maps, an old index would describe
+        # a build that is no longer live.
+        latest = maps_root.join('latest.json')
+        FileUtils.rm_f(latest) unless index
         File.atomic_write(config.manifest_path) { it.write(JSON.generate(outputs:)) }
+        File.atomic_write(latest) { it.write(index) } if index
+      end
+
+      # Maps can change while the code and its URL stay the same, such as after editing a comment.
+      # Name each map by its content and keep an index for every build. Returns the new index.
+      def save_maps(maps)
+        assets = maps.sort.to_h do |name, body|
+          file = "#{Digest::SHA256.hexdigest(body)}.map"
+          save(maps_root.join(file), body)
+          [name, file]
+        end
+        build = Digest::SHA256.hexdigest(JSON.generate(assets))
+        index = JSON.generate(build:, assets:)
+        save(maps_root.join("builds/#{build}.json"), index)
+        index
+      end
+
+      def maps_root = Rails.root.join('tmp/flyrail/maps')
+
+      # The path identifies the content, so an existing file is already correct.
+      def save(target, body)
+        return if target.exist?
+
+        target.dirname.mkpath
+        File.atomic_write(target) { it.binmode.write(body) }
       end
     end
   end

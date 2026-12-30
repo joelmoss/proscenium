@@ -40,10 +40,10 @@ module Proscenium
       raise Builder::ResolveError.new(path, e.message)
     end
 
-    def build(path, stylesheet:)
+    def build(path, stylesheet:, map: false)
       identifier = path.delete_prefix('/')
       ActiveSupport::Notifications.instrument('build.proscenium', identifier:) do
-        stylesheet ? compiler.stylesheet(path) : compiler.compile(path)
+        compiler.asset(path, stylesheet:, map:)
       end
     rescue Compiler::Failure => e
       raise Builder::BuildError.new(path, e.message)
@@ -71,7 +71,7 @@ module Proscenium
                     contexts: Contexts::Map.config(project, generation).fetch(:DependencyContexts),
                     environment:, conditions: [environment],
                     relative_modules: Rails.env.production?,
-                    source_maps: !Rails.env.production? || Proscenium.config.flyrail_source_maps,
+                    source_maps: Rails.env.production? && Proscenium.config.flyrail_source_maps,
                     signing_key: Rails.env.production? ? nil : key,
                     aliases: Proscenium.config.aliases, external: Proscenium.config.external.to_a)
     end

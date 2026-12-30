@@ -967,6 +967,11 @@ Rails.configuration.proscenium.precompile = Set[
 
 This will bundle, code split, tree shake, and compile all your JS, TS, JSX, TSX and CSS files and place them in the `public/assets` directory, ready to be served in production.
 
+By default, esbuild writes source maps beside the files and links to them from the compiled
+code. Set `config.proscenium.esbuild_source_maps = 'none'` to omit the maps or use `'external'`
+to omit only the links. External maps still contain source code and remain publicly accessible
+if you serve that directory.
+
 ## Extending Proscenium
 
 Gems that bring side loading and CSS modules to other component libraries, such as
@@ -1063,10 +1068,18 @@ module in the same process. You don't need a watcher, an asset server or a preco
 The trial serves native ES modules and CSS, including CSS Modules. It groups consecutive
 local stylesheets without custom link options in registration order. Static imports apply
 their CSS in dependency order before the entry runs. Lazy imports wait for their styles.
-Development and test include inline JavaScript source maps. Production omits them unless
-`config.proscenium.flyrail_source_maps = true`. That writes private maps containing source
-under `tmp/flyrail/maps`, outside the public assets. The trial does not support
-TypeScript or CommonJS conversion. For production, set `config.proscenium.precompile` as
+
+In development and test, Rails sends a `SourceMap` header for JavaScript and CSS. Flyrail
+builds the map only when a debugger requests it. If you edit the source before the request,
+Rails returns `410 Gone` for the old map. Reload the page to get the new one.
+
+Production omits maps unless you set `config.proscenium.flyrail_source_maps = true`.
+The maps contain source code. Keep `tmp/flyrail/maps` private. Its `latest.json` lists
+each asset path and its map file. Keep `builds/<build>.json` and the files it names to
+debug an older build, even if only comments changed between builds.
+
+The trial does not support TypeScript or CommonJS conversion.
+For production, set `config.proscenium.precompile` as
 described above and run `RAILS_ENV=production bin/rails assets:precompile`. Flyrail groups
 the scripts together where their imports allow it. Each chunk's URL depends on its content
 and imports. Rails preloads static dependencies. Flyrail also publishes groups of up to 16 stylesheets in path

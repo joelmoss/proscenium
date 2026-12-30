@@ -6,6 +6,8 @@ pub(super) mod sheets;
 mod versions;
 use super::{Project, Snapshot, flyrail};
 use crate::emit::Request;
+use crate::sourcemap::{OwnedMap, SourceMap};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -34,6 +36,32 @@ fn implicit_test(open: &str, suffix: &str) -> bool {
 enum Source {
     File(PathBuf),
     Locales,
+}
+
+impl Source {
+    fn authored(&self) -> bool {
+        matches!(self, Source::File(file) if matches!(file.extension().and_then(|e| e.to_str()), Some("js" | "jsx" | "mjs")))
+    }
+}
+
+#[derive(Clone, Default)]
+struct Script {
+    code: String,
+    map: Option<OwnedMap>,
+}
+
+impl Script {
+    // Only the standalone trial format embeds maps. Rails never needs to parse its own output.
+    fn inline(mut self) -> Result<String, serde_json::Error> {
+        if let Some(map) = self.map {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            self.code
+                .push_str("\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,");
+            STANDARD.encode_string(map.json(true)?, &mut self.code);
+            self.code.push('\n');
+        }
+        Ok(self.code)
+    }
 }
 
 impl Project<'_> {
@@ -182,62 +210,79 @@ impl Project<'_> {
         Ok(dispatch)
     }
 
+    fn input(
+        &self,
+        source: &Source,
+        inputs: &crate::inputs::Inputs,
+    ) -> Result<(crate::Input, Option<String>), String> {
+        match source {
+            Source::Locales => Ok((
+                crate::Input {
+                    path: LOCALES.into(),
+                    source: crate::locales::compile(&self.config.root, inputs)?,
+                },
+                None,
+            )),
+            Source::File(file) => self.read(file, inputs),
+        }
+    }
+
     fn module(
         &self,
         source: &Source,
-        mut enqueue: impl FnMut(Source),
-        mut cache: Option<&mut group::Cache>,
-    ) -> Result<String, String> {
-        if let Some(cache) = cache.as_deref_mut()
-            && let Some(code) = cache.reuse(self, source, &mut enqueue)
-        {
-            return Ok(code);
-        }
-        let inputs = if cache.is_some() {
-            crate::inputs::Inputs::recording()
-        } else {
-            Default::default()
-        };
-        let (input, css) = match source {
-            Source::Locales => (
-                crate::Input {
-                    path: LOCALES.into(),
-                    source: crate::locales::compile(&self.config.root, &inputs)?,
-                },
-                None,
-            ),
-            Source::File(file) => self.read(file, &inputs)?,
-        };
-        if let Some(cache) = cache {
-            return cache.emit(self, source, input, css, inputs, enqueue);
-        }
+        enqueue: impl FnMut(Source),
+        maps: bool,
+        revision: Option<&mut String>,
+    ) -> Result<Script, String> {
+        let (input, css) = self.input(source, &Default::default())?;
         if let Some(css) = css {
-            if self.config.signing_key.is_some() {
-                return Ok(input.source);
-            }
-            // The browser evaluates this module once, before its importer, even if several lazy
-            // chunks reach it. The class facade and the CSS cannot be requested independently.
-            let sheet = serde_json::to_string(&css).unwrap();
-            return Ok(format!(
-                "{{const s=document.createElement('style');s.textContent={sheet};document.head.append(s)}}\n{}",
+            let code = if self.config.signing_key.is_some() {
                 input.source
-            ));
+            } else {
+                let sheet = serde_json::to_string(&css).unwrap();
+                format!(
+                    "{{const s=document.createElement('style');s.textContent={sheet};document.head.append(s)}}\n{}",
+                    input.source
+                )
+            };
+            return Ok(Script { code, map: None });
         }
         let mut locations = Vec::new();
         let mut code = self.emit(
             source,
             &input,
-            &mut enqueue,
+            enqueue,
             None,
-            self.config.source_maps.then_some(&mut locations),
+            (maps && source.authored()).then_some(&mut locations),
         )?;
-        if !locations.is_empty() {
-            let mut map = crate::sourcemap::SourceMap::default();
+        let mut map = if locations.is_empty() {
+            None
+        } else {
+            let mut map = SourceMap::default();
             map.queue(&input.path, &input.source, locations, 0);
             map.finish(&code, false);
-            crate::sourcemap::inline(&mut code, &map)?;
+            Some(map.into_owned())
+        };
+        if self.config.signing_key.is_some() {
+            sheets::gate(&mut code, map.as_mut(), |path| {
+                Ok(path
+                    .starts_with("/_flyrail/")
+                    .then(|| format!("{path}.css")))
+            })?;
         }
-        Ok(code)
+        if let Some(revision) = revision
+            && source.authored()
+        {
+            // Both matter: a comment can move a source line without changing the code,
+            // and resolving an import differently can move columns in otherwise identical input.
+            let mut hash = Sha256::new();
+            hash.update(b"flyrail/js-map/v1");
+            hash.update(input.source.len().to_le_bytes());
+            hash.update(input.source.as_bytes());
+            hash.update(code.as_bytes());
+            write!(revision, "{:x}", hash.finalize()).unwrap();
+        }
+        Ok(Script { code, map })
     }
 
     fn emit(
@@ -308,27 +353,35 @@ pub(crate) fn module(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn
     if project.config.signing_key.is_some() && project.logical(&file)? != entry {
         return Err("asset path changed during resolution".into());
     }
-    let mut code = project.module(&file, |_| {}, None)?;
-    if project.config.signing_key.is_some() {
-        let mut map = if project.config.source_maps {
-            crate::sourcemap::relocate::detach(&mut code)?
-        } else {
-            None
-        };
-        sheets::gate(&mut code, map.as_mut(), |path| {
-            Ok(path
-                .starts_with("/_flyrail/")
-                .then(|| format!("{path}.css")))
-        })?;
-        if let Some(map) = map {
-            use base64::{Engine, engine::general_purpose::STANDARD};
-            code.push('\n');
-            code.push_str(crate::sourcemap::relocate::PREFIX);
-            STANDARD.encode_string(serde_json::to_vec(&map)?, &mut code);
-            code.push('\n');
-        }
+    Ok(project
+        .module(&file, |_| {}, project.config.source_maps, None)?
+        .inline()?)
+}
+
+pub(crate) fn asset(
+    snapshot: &Snapshot,
+    entry: &str,
+    stylesheet: bool,
+    maps: bool,
+) -> Result<(String, String, Option<String>), Box<dyn Error>> {
+    let project = snapshot.project()?;
+    let source = project.entry(entry)?;
+    if project.logical(&source)? != entry {
+        return Err("asset path changed during resolution".into());
     }
-    Ok(code)
+    if stylesheet {
+        let sheet = project.mapped_sheet(source, &snapshot.sheets, maps)?;
+        return Ok((sheet.code, sheet.revision, sheet.map));
+    }
+    let mut revision = String::new();
+    let script = project.module(&source, |_| {}, maps, Some(&mut revision))?;
+    let map = script
+        .map
+        .map(|map| map.json(false))
+        .transpose()?
+        .map(String::from_utf8)
+        .transpose()?;
+    Ok((script.code, revision, map))
 }
 
 pub(crate) fn stylesheet(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn Error>> {
@@ -369,6 +422,7 @@ pub(crate) fn build(
                         queue.push_back(dep);
                     }
                 },
+                project.config.source_maps,
                 None,
             )
             .map_err(|error| {
@@ -383,7 +437,7 @@ pub(crate) fn build(
             })?;
         let target = dir.join(&url(&project.logical(&file)?)?[1..]);
         fs::create_dir_all(target.parent().unwrap())?;
-        fs::write(target, code)?;
+        fs::write(target, code.inline()?)?;
     }
     println!("{start}");
     Ok(())

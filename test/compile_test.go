@@ -90,6 +90,18 @@ var _ = Describe("Compile", func() {
 		Entry("an absolute path that happens to be under the root", "/app", "/app/public/assets", "", false),
 	)
 
+	It("leaves the previous build intact when the map mode is invalid", func() {
+		testConfig.Precompile = []string{"./lib/foo.js"}
+		testConfig.OutputDir = "tmp/" + filepath.Base(compileFixtures(map[string]string{"previous.js": "keep"}))
+		testConfig.CompileSourcemap = "invalid"
+
+		success, messages := b.Compile(testConfig)
+
+		Expect(success).To(BeFalse())
+		Expect(messages).To(ContainSubstring("esbuild_source_maps"))
+		Expect(filepath.Join(testConfig.RootPath, testConfig.OutputDir, "previous.js")).To(BeAnExistingFile())
+	})
+
 	// Compile shares buildEnvVars with BuildToString, and had no spec with env vars set at all.
 	It("defines env vars in precompiled output", func() {
 		testConfig.Precompile = []string{"./lib/env_vars_all.js"}

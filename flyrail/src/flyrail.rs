@@ -55,7 +55,7 @@ pub(crate) fn link_with_env(
     jsx: bool,
     environment: Option<&str>,
 ) -> Result<crate::linker::Unit> {
-    link_group(source, jsx, environment, |_| {
+    link_group(source, jsx, environment, true, |_| {
         Err("only static ES module dependencies can be bundled".into())
     })
 }
@@ -64,6 +64,7 @@ pub(crate) fn link_group(
     source: &str,
     jsx: bool,
     environment: Option<&str>,
+    maps: bool,
     resolve: impl FnMut(&str) -> Result<String>,
 ) -> Result<crate::linker::Unit> {
     phase!(module);
@@ -78,7 +79,7 @@ pub(crate) fn link_group(
         plan.resolve_lazy(resolve)?;
     }
     phase!(print);
-    let unit = plan.linked();
+    let unit = plan.linked(maps);
     phase!(print, MODULE_PRINT);
     unit
 }

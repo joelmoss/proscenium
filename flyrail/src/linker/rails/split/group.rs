@@ -1,5 +1,5 @@
 //! A closed static region can use the scope linker. Everything outside it keeps its native URL.
-use super::{Snapshot, Source};
+use super::{Script, Snapshot, Source};
 use crate::{
     Input, flyrail,
     linker::{Binding, Records, Sites, Unit, assemble_ordered},
@@ -12,7 +12,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Cache {
     modules: HashMap<Source, Cached>,
-    groups: HashMap<String, (Vec<String>, String)>,
+    groups: HashMap<String, (Vec<String>, Script)>,
 }
 
 struct Cached {
@@ -63,15 +63,18 @@ impl Cache {
         None
     }
 
-    pub(super) fn emit(
+    fn module(
         &mut self,
         project: &super::Project<'_>,
         source: &Source,
-        input: Input,
-        css: Option<String>,
-        inputs: crate::inputs::Inputs,
         mut enqueue: impl FnMut(Source),
     ) -> Result<String, String> {
+        if let Some(code) = self.reuse(project, source, &mut enqueue) {
+            return Ok(code);
+        }
+        let inputs = crate::inputs::Inputs::recording();
+        let (input, css) = project.input(source, &inputs)?;
+        let maps = project.config.source_maps && source.authored();
         let mut locations = Vec::new();
         let mut requests = Vec::new();
         let mut deps = Vec::new();
@@ -81,6 +84,7 @@ impl Cache {
             &input.source,
             input.path.ends_with(".jsx"),
             Some(&project.config.environment),
+            maps,
             |request| {
                 let Source::File(file) = source else {
                     return Err("expected a file for a dynamic import".into());
@@ -144,7 +148,7 @@ impl Cache {
                     enqueue(dep);
                 },
                 Some(&mut requests),
-                project.config.source_maps.then_some(&mut locations),
+                maps.then_some(&mut locations),
             )?
         };
         self.modules.insert(
@@ -318,7 +322,7 @@ fn link(
     imports: &[usize],
     cache: &mut Cache,
     config: &crate::linker::rails::Config,
-) -> Result<String, String> {
+) -> Result<Script, String> {
     // Combine only consecutive sheets. An intervening module may read computed styles.
     let mut sheets = HashMap::new();
     let mut first = None;
@@ -344,7 +348,9 @@ fn link(
         let original = cache.modules.get_mut(&node.file).unwrap();
         let unit = if let Some(css) = sheets.remove(&id) {
             input.source.insert_str(0, &style(&css));
-            flyrail::link(&input.source, false)?
+            flyrail::link_group(&input.source, false, None, false, |_| {
+                Err("unexpected dynamic import in stylesheet facade".into())
+            })?
         } else if let Some(unit) = original.unit.take() {
             unit
         } else {
@@ -354,6 +360,7 @@ fn link(
                 &input.source,
                 input.path.ends_with(".jsx.mjs"),
                 Some(&config.environment),
+                config.source_maps && node.file.authored(),
                 |_| Ok(urls.next().unwrap().clone()),
             )?;
             for (request, &dep) in unit.records.requests.iter_mut().zip(&nodes[id].deps) {
@@ -373,11 +380,17 @@ fn link(
         });
     }
     let mut bundle = assemble_ordered(&inputs, units, true, |_| {})?;
-    if config.source_maps {
-        bundle.map.finish(&bundle.code, false);
-        crate::sourcemap::inline(&mut bundle.code, &bundle.map)?;
-    }
-    Ok(bundle.code)
+    let map = if config.source_maps {
+        bundle.map.finish(&bundle.code, true);
+        let map = bundle.map.into_owned();
+        (!map.mappings.is_empty()).then_some(map)
+    } else {
+        None
+    };
+    Ok(Script {
+        code: bundle.code,
+        map,
+    })
 }
 
 pub(crate) fn compile(
@@ -409,19 +422,15 @@ pub(crate) fn compile(
         let path = project.module_url(&project.logical(&file)?)?;
         let id = nodes.len();
         let mut deps = Vec::new();
-        let source = project
-            .module(
-                &file,
-                |dep: Source| {
-                    let next = ids.len();
-                    let dep = *ids.entry(dep).or_insert_with_key(|key| {
-                        pending.push_back((key.clone(), Some(id)));
-                        next
-                    });
-                    deps.push(dep);
-                },
-                Some(&mut cache),
-            )
+        let source = cache
+            .module(&project, &file, |dep: Source| {
+                let next = ids.len();
+                let dep = *ids.entry(dep).or_insert_with_key(|key| {
+                    pending.push_back((key.clone(), Some(id)));
+                    next
+                });
+                deps.push(dep);
+            })
             .map_err(|error| {
                 let mut chain = vec![error];
                 let mut current = parent;
@@ -464,12 +473,13 @@ pub(crate) fn compile(
         }
     }
     let mut files = BTreeMap::new();
+    let mut maps = HashMap::new();
     let mut visited = HashSet::new();
     while let Some(id) = queue.pop_front() {
         if !visited.insert(id) {
             continue;
         }
-        let code = if let Some(Region { order, imports }) = region(&nodes, id, &roots) {
+        let script = if let Some(Region { order, imports }) = region(&nodes, id, &roots) {
             queue.extend(&imports);
             let members: Vec<_> = order.iter().map(|&i| nodes[i].input.path.clone()).collect();
             let path = nodes[id].input.path.clone();
@@ -502,13 +512,11 @@ pub(crate) fn compile(
                             &input,
                             |_| {},
                             None,
-                            project
-                                .config
-                                .source_maps
+                            (project.config.source_maps && node.file.authored())
                                 .then_some(&mut original.locations),
                         )?,
                     );
-                    if project.config.source_maps {
+                    if !original.locations.is_empty() {
                         original.raw = input.source;
                     }
                 }
@@ -516,7 +524,9 @@ pub(crate) fn compile(
                     .source
                     .clone_from(original.native.as_ref().unwrap());
             }
-            if !original.locations.is_empty() {
+            let map = if original.locations.is_empty() {
+                None
+            } else {
                 let mut map = crate::sourcemap::SourceMap::default();
                 map.queue(
                     &node.input.path,
@@ -525,20 +535,38 @@ pub(crate) fn compile(
                     0,
                 );
                 map.finish(&node.input.source, false);
-                crate::sourcemap::inline(&mut node.input.source, &map)?;
+                Some(map.into_owned())
+            };
+            Script {
+                code: std::mem::take(&mut node.input.source),
+                map,
             }
-            std::mem::take(&mut node.input.source)
         };
-        files.insert(nodes[id].input.path.clone(), code);
+        let path = &nodes[id].input.path;
+        if let Some(map) = script.map {
+            maps.insert(path.clone(), map);
+        }
+        files.insert(path.clone(), script.code);
     }
     cache.modules.retain(|key, _| ids.contains_key(key));
     *snapshot.cache.lock().unwrap() = cache;
+    let mut lookup = HashMap::new();
+    if project.config.relative_modules || !maps.is_empty() {
+        lookup.extend(
+            nodes
+                .iter()
+                .map(|node| (node.input.path.as_str(), &node.file)),
+        );
+        for map in maps.values_mut() {
+            for source in &mut map.sources {
+                if let Some(file) = lookup.get(source.as_str()) {
+                    *source = project.logical(file)?;
+                }
+            }
+        }
+    }
     if project.config.relative_modules {
         use sha2::{Digest, Sha256};
-        let lookup: HashMap<_, _> = nodes
-            .iter()
-            .map(|node| (node.input.path.as_str(), &node.file))
-            .collect();
         let mut sheets = BTreeMap::new();
         let mut urls = HashMap::new();
         let mut extract = |path: &str| -> Result<Option<String>, String> {
@@ -548,9 +576,23 @@ pub(crate) fn compile(
             if let Some(url) = urls.get(path) {
                 return Ok(Clone::clone(url));
             }
-            let css = project.sheet((*source).clone(), &snapshot.sheets)?;
+            let (css, map) = if project.config.source_maps {
+                let mut sheet = project.mapped_sheet((*source).clone(), &snapshot.sheets, true)?;
+                // Direct CSS roots have no join separator. A lazy import still uses the
+                // companion format, just like the ordinary sheet walk with maps disabled.
+                if matches!(source, Source::File(file) if file.extension().is_some_and(|ext| ext == "css"))
+                {
+                    sheet.code.push('\n');
+                }
+                (sheet.code, sheet.map)
+            } else {
+                (project.sheet((*source).clone(), &snapshot.sheets)?, None)
+            };
             let url = (!css.is_empty()).then(|| {
                 let digest = Sha256::digest(css.as_bytes());
+                if let Some(map) = map {
+                    sheets.insert(format!("/styles/{digest:x}.css.map"), map);
+                }
                 sheets.insert(format!("/styles/{digest:x}.css"), css);
                 format!("../styles/{digest:x}.css")
             });
@@ -563,18 +605,7 @@ pub(crate) fn compile(
                 companions.push((node.input.path.clone(), url));
             }
         }
-        let mut maps = HashMap::new();
         for (name, code) in &mut files {
-            if project.config.source_maps
-                && let Some(mut map) = crate::sourcemap::relocate::detach(code)?
-            {
-                for source in map["sources"].as_array_mut().unwrap() {
-                    if let Some(file) = lookup.get(source.as_str().unwrap()) {
-                        *source = project.logical(file)?.into();
-                    }
-                }
-                maps.insert(name.clone(), map);
-            }
             super::sheets::gate(code, maps.get_mut(name), &mut extract)?;
         }
         files = super::versions::publish(files, maps)?;
@@ -584,6 +615,15 @@ pub(crate) fn compile(
                 "/companions.json".into(),
                 serde_json::to_string(&companions)?,
             );
+        }
+    } else {
+        for (name, map) in maps {
+            let code = files.get_mut(&name).unwrap();
+            *code = Script {
+                code: std::mem::take(code),
+                map: Some(map),
+            }
+            .inline()?;
         }
     }
     Ok(files)

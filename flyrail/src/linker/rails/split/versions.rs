@@ -49,7 +49,7 @@ fn components(edges: &[Vec<(usize, usize)>]) -> Vec<Vec<usize>> {
 
 pub(super) fn publish(
     files: BTreeMap<String, String>,
-    mut maps: HashMap<String, serde_json::Value>,
+    mut maps: HashMap<String, crate::sourcemap::OwnedMap>,
 ) -> Result<BTreeMap<String, String>, String> {
     let (names, bodies): (Vec<_>, Vec<_>) = files.into_iter().unzip();
     let ids: HashMap<_, _> = names
@@ -124,7 +124,7 @@ pub(super) fn publish(
             );
             output.insert(
                 format!("/{}/{}.map", versions[id], &names[id][2..]),
-                map.to_string(),
+                String::from_utf8(map.json(true).map_err(|e| e.to_string())?).unwrap(),
             );
         }
         let code = if cursor == 0 {

@@ -219,6 +219,7 @@ module Proscenium
         Aliases: Proscenium.config.aliases,
         External: Proscenium.config.external,
         Precompile: Proscenium.config.precompile,
+        CompileSourcemap: Proscenium.config.esbuild_source_maps,
         Debug: Proscenium.config.debug,
         **Contexts::Map.config(Contexts::Map.project_root, generation)
       }.merge(@overrides)

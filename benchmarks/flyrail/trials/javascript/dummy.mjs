@@ -24,6 +24,8 @@ async function withRails(run, backend = 'flyrail') {
 }
 
 let lazyURL, etag, sheetURL, sheetText
+const maps = new Map()
+let requestedMaps = 0
 await withRails(async origin => {
   const browser = await chromium.launch()
   try {
@@ -32,6 +34,9 @@ await withRails(async origin => {
     const assets = []
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
+    page.on('request', request => {
+      if (request.url().includes('/_flyrail/maps/')) requestedMaps++
+    })
     page.on('response', response => {
       if (['script', 'stylesheet'].includes(response.request().resourceType())) assets.push(response)
     })
@@ -54,10 +59,19 @@ await withRails(async origin => {
     for (const response of assets) {
       assert.equal(response.status(), 200, response.url())
       assert.equal(response.headers()['x-proscenium-middleware'], 'flyrail', response.url())
-      assert.ok(!response.headers().sourcemap)
+      const map = response.headers().sourcemap
+      if (map) {
+        assert.match(map, /^\/_flyrail\/maps\/.*\.map$/)
+        assert.ok(!(await response.text()).includes('sourceMappingURL'))
+        maps.set(new URL(response.url()).pathname, map)
+      }
     }
     const lazy = assets.find(r => r.url().endsWith('/details.json.mjs'))
     lazyURL = new URL(lazy.url()).pathname
+    assert.ok(!maps.has(lazyURL), 'generated JSON facades have no original JS positions')
+    assert.ok(maps.has(sheetURL))
+    assert.ok([...maps.keys()].some(path => /\.m?js$/.test(path)))
+    assert.equal(requestedMaps, 0, 'ordinary page visits should not fetch debug data')
     etag = lazy.headers().etag
     assert.ok(etag)
     const invalid = lazyURL.replace('details.json', 'other.json')
@@ -72,6 +86,21 @@ await withRails(async origin => {
 
 // The second server never saw the page or the importing script.
 await withRails(async origin => {
+  for (const [asset, path] of maps) {
+    const response = await fetch(origin + path)
+    assert.equal(response.status, 200, asset)
+    const payload = await response.json()
+    const entries = payload.sections?.map(s => s.map) ?? [payload]
+    if (asset === sheetURL) assert.ok(entries.length >= 2)
+    for (const map of entries) {
+      assert.equal(map.version, 3)
+      assert.ok(map.mappings.length > 0)
+      assert.ok(map.sources.every(name => name.startsWith('/') && !name.startsWith('/_flyrail/')))
+      assert.ok(map.sourcesContent.every(source => source.length))
+    }
+    const headers = { 'If-None-Match': response.headers.get('etag') }
+    assert.equal((await fetch(origin + path, { headers })).status, 304)
+  }
   assert.equal(await (await fetch(origin + sheetURL)).text(), sheetText)
   const url = origin + lazyURL
   const response = await fetch(url)
@@ -81,6 +110,36 @@ await withRails(async origin => {
   assert.equal((await fetch(url, { method: 'HEAD' })).status, 200)
 })
 console.log('Dummy Rails page, scoped styles, lazy JSON, signed URLs and cold worker revalidation passed')
+
+// Time the same leaf assets without conflating esbuild bundles with a native graph.
+// Include HTTP and body consumption, not Rails boot or the client's JSON decoding.
+if (process.argv.includes('--maps')) {
+  for (const backend of ['esbuild', 'flyrail']) {
+    await withRails(async origin => {
+      for (const path of ['/lib/foo.js', '/lib/foo.css', '/lib/styles.module.css']) {
+        const samples = []
+        for (let i = 0; i < 11; i++) {
+          const start = performance.now()
+          const asset = await fetch(origin + path)
+          assert.equal(asset.status, 200)
+          const bytes = (await asset.arrayBuffer()).byteLength
+          const served = performance.now()
+          const url = asset.headers.get('sourcemap')
+          assert.ok(url, `${path}: missing map header`)
+          const response = await fetch(new URL(url, asset.url))
+          assert.equal(response.status, 200)
+          const map = await response.text()
+          const end = performance.now()
+          assert.ok(JSON.parse(map).mappings.length)
+          if (i >= 2) samples.push({ asset_ms: served - start, map_ms: end - served,
+            total_ms: end - start, bytes, map_bytes: Buffer.byteLength(map) })
+        }
+        console.log(backend, path, Object.fromEntries(Object.keys(samples[0]).map(key =>
+          [key, +samples.map(row => row[key]).sort((a, b) => a - b)[4].toFixed(3)])))
+      }
+    }, backend)
+  }
+}
 
 if (process.argv.includes('--compare')) {
   const browser = await chromium.launch()

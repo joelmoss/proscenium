@@ -80,6 +80,8 @@ function probes() {
   const order = ['.base', '.reset', `.head_${head}`, `.title_${title}`].map(s => css.indexOf(s))
   assert.ok(order.every((n, i) => n >= 0 && (!i || n > order[i - 1])), css)
   assert.ok(!read('js.map').includes(base))
+  assert.ok(JSON.parse(read('js.map')).sources.every(path => !path.endsWith('.css')),
+    'CSS facades must not appear as original JS sources')
   for (const request of ['@scope/color/hidden', '@rubygems/missing/x', '/../../outside.js', '/bad.css']) {
     put('outside.js', 'export default 1')
     put('outside.css', '.outside{}')

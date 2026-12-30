@@ -4,6 +4,9 @@
 // The pattern's `[name]` is the stem of the path the provider returns, so a file is known to the
 // bundler as `<path from root>/<suffix>.css`. Its parent is the real path.
 mod global;
+mod origins;
+#[cfg(test)]
+pub(crate) mod tests;
 
 use crate::inputs::Inputs;
 use lightningcss::bundler::{Bundler, ResolveResult, SourceProvider};
@@ -14,7 +17,10 @@ use lightningcss::dependencies::{Dependency, DependencyOptions};
 use lightningcss::error::Error;
 use lightningcss::stylesheet::{ParserOptions, PrinterOptions};
 use lightningcss::targets::{Features, Targets};
+use origins::{Edit, Origins, Text};
+use parcel_sourcemap::SourceMap;
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Display, Write};
@@ -25,6 +31,74 @@ use std::sync::OnceLock;
 // The bundler scopes every file or none. Plain files get this suffix, which is then removed.
 const PLAIN: &str = "proscenium-plain-stylesheet";
 const PLAIN_SUFFIX: &str = "_proscenium-plain-stylesheet";
+
+/// What to record about the source of a stylesheet, beyond its CSS.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Trace {
+    Skip,
+    Revision,
+    Origins,
+}
+
+pub(crate) struct Style {
+    pub(crate) css: String,
+    /// Identifies the text and path of every file read. `None` if skipped, or if there are no rules.
+    revision: Option<[u8; 32]>,
+    origins: Option<Origins>,
+}
+
+impl Style {
+    pub(crate) fn is_traced(&self) -> bool {
+        self.origins.is_some()
+    }
+}
+
+/// The CSS to serve for a request, which may join several stylesheets.
+pub(crate) struct Sheet {
+    pub(crate) code: String,
+    /// Identifies `code` and the source of every stylesheet in it. Empty if there is nothing to map.
+    pub(crate) revision: String,
+    pub(crate) map: Option<String>,
+}
+
+impl Sheet {
+    /// Every style needs a revision, and also its origins when `maps` is set.
+    pub(crate) fn new(styles: &[&Style], newline: bool, maps: bool) -> Self {
+        let code = concat(styles.iter().copied(), newline);
+        let mut digest = Sha256::new();
+        let mut mapped = false;
+        for revision in styles.iter().filter_map(|style| style.revision) {
+            digest.update(revision);
+            mapped = true;
+        }
+        if !mapped {
+            return Self {
+                code,
+                revision: String::new(),
+                map: None,
+            };
+        }
+        digest.update(&code);
+        Self {
+            revision: format!("{:x}", digest.finalize()),
+            map: maps.then(|| origins::json(&code, styles)),
+            code,
+        }
+    }
+}
+
+/// Joins stylesheets, with a newline after each one if `newline` is set, else only between them.
+pub(crate) fn concat<'a>(styles: impl Iterator<Item = &'a Style>, newline: bool) -> String {
+    let mut code = String::new();
+    for style in styles {
+        code.push_str(&style.css);
+        code.push('\n');
+    }
+    if !newline {
+        code.pop();
+    }
+    code
+}
 
 /// Compiles the stylesheet at `path` to a JS facade and the CSS to serve with it.
 ///
@@ -38,7 +112,8 @@ pub(crate) fn compile(
     root: &Path,
     app: &Path,
     inputs: &Inputs,
-) -> Result<(String, String), String> {
+    trace: Trace,
+) -> Result<(String, Style), String> {
     let describe = |error: io::Error| format!("{logical}: {error}");
     let real_root = root.canonicalize().map_err(describe)?;
     let real = path.canonicalize().map_err(describe)?;
@@ -50,8 +125,10 @@ pub(crate) fn compile(
         .filter(|prefix| !prefix.split('/').any(|part| part == ".."))
         .ok_or_else(|| format!("{logical}: is not a URL path ending in {file}"))?;
 
+    let original = source;
+    let mut moves = global::Moves::default();
     let source = if is_module(&file) {
-        global::rewrite(source)
+        global::rewrite(source, (trace == Trace::Origins).then_some(&mut moves))
     } else {
         source.into()
     };
@@ -61,7 +138,10 @@ pub(crate) fn compile(
         real_root,
         prefix,
         entry: PathBuf::new(),
+        original,
         source: &source,
+        moves,
+        trace,
         inputs,
         loaded: OnceLock::new(),
     };
@@ -78,12 +158,16 @@ pub(crate) fn compile(
         }),
         ..ParserOptions::default()
     };
-    let stylesheet = Bundler::new(&files, None, options)
+    let mut stylesheet = Bundler::new(&files, None, options)
         .bundle(&files.entry)
         .map_err(located)?;
+    // The printer would follow a map that a source file embeds. Our sources are the files we read.
+    stylesheet.source_map_urls.clear();
+    let mut printed = (trace == Trace::Origins).then(|| SourceMap::new("/"));
     let output = stylesheet
         .to_css(PrinterOptions {
             minify: true,
+            source_map: printed.as_mut(),
             targets: Targets {
                 include: Features::Nesting,
                 ..Targets::default()
@@ -93,17 +177,65 @@ pub(crate) fn compile(
         })
         .map_err(located)?;
 
-    let css = files.substitute(&output.code, &output.dependencies.unwrap_or_default())?;
-    let mut css = css;
+    let mut points = printed
+        .map(|map| origins::printed(&output.code, &map, &stylesheet.sources, is_module(&file)));
+    let mut edits = points.is_some().then(Vec::new);
+    let mut css = files.substitute(
+        &output.code,
+        &output.dependencies.unwrap_or_default(),
+        edits.as_mut(),
+    )?;
+    if let (Some(points), Some(edits)) = (&mut points, &edits) {
+        origins::shift(points, edits);
+    }
     let js = if is_module(&file) {
         if css.contains(PLAIN_SUFFIX) {
+            if let Some(points) = &mut points {
+                let removed = |(at, text): (usize, &str)| Edit {
+                    end: at + text.len(),
+                    delta: -(text.len() as isize),
+                };
+                let edits: Vec<_> = css.match_indices(PLAIN_SUFFIX).map(removed).collect();
+                origins::shift(points, &edits);
+            }
             css = css.replace(PLAIN_SUFFIX, "");
         }
         facade(&output.exports.unwrap_or_default(), &files.suffix(&file))?
     } else {
         "export {};\n".into()
     };
-    Ok((js, css))
+
+    // The printer puts each license comment on lines of its own, before any rules.
+    let licenses: usize = stylesheet
+        .license_comments
+        .iter()
+        .map(|comment| comment.len() + "/**/\n".len())
+        .sum();
+    let has_rules = output.code.len() > licenses;
+    let texts = if trace == Trace::Skip {
+        Vec::new()
+    } else {
+        files.texts()
+    };
+    let revision = (trace != Trace::Skip && has_rules).then(|| {
+        let mut digest = Sha256::new();
+        for text in &texts {
+            for part in [prefix, text.file, text.original] {
+                digest.update((part.len() as u64).to_le_bytes());
+                digest.update(part);
+            }
+        }
+        digest.finalize().into()
+    });
+    let origins = points.map(|points| origins::trace(&points, &stylesheet.sources, &texts, prefix));
+    Ok((
+        js,
+        Style {
+            css,
+            revision,
+            origins,
+        },
+    ))
 }
 
 struct Files<'s> {
@@ -112,14 +244,21 @@ struct Files<'s> {
     real_root: PathBuf,
     prefix: &'s str,
     entry: PathBuf,
+    original: &'s str,
     source: &'s str,
+    moves: global::Moves,
+    trace: Trace,
     inputs: &'s Inputs,
     loaded: OnceLock<Box<Loaded>>,
 }
 
 // An append-only list, because the bundler borrows each source for as long as it borrows `Files`.
 struct Loaded {
+    file: String,
     source: String,
+    // Kept only for a trace, and only if `source` was rewritten.
+    original: Option<String>,
+    moves: global::Moves,
     next: OnceLock<Box<Loaded>>,
 }
 
@@ -133,15 +272,24 @@ impl SourceProvider for Files<'_> {
         let path = self.real_root.join(real_path(file));
         self.inputs.track(&path);
         let mut source = std::fs::read_to_string(path)?;
+        let mut original = None;
+        let mut moves = global::Moves::default();
         // Lightning CSS only knows `:global` when the entry is a module.
         if is_module(real_path(&self.entry))
             && is_module(real_path(file))
-            && let Cow::Owned(rewritten) = global::rewrite(&source)
+            && let Cow::Owned(rewritten) = global::rewrite(
+                &source,
+                (self.trace == Trace::Origins).then_some(&mut moves),
+            )
         {
-            source = rewritten;
+            let written = std::mem::replace(&mut source, rewritten);
+            original = (self.trace != Trace::Skip).then_some(written);
         }
         let mut loaded = Box::new(Loaded {
+            file: real_path(file).into(),
             source,
+            original,
+            moves,
             next: OnceLock::new(),
         });
         let mut slot = &self.loaded;
@@ -184,6 +332,28 @@ impl SourceProvider for Files<'_> {
 }
 
 impl Files<'_> {
+    /// Every file that was read, sorted because the bundler reads them in no fixed order.
+    fn texts(&self) -> Vec<Text<'_>> {
+        let mut texts = vec![Text {
+            file: real_path(&self.entry),
+            original: self.original,
+            compiled: self.source,
+            moves: &self.moves,
+        }];
+        let mut slot = &self.loaded;
+        while let Some(loaded) = slot.get() {
+            texts.push(Text {
+                file: &loaded.file,
+                original: loaded.original.as_ref().unwrap_or(&loaded.source),
+                compiled: &loaded.source,
+                moves: &loaded.moves,
+            });
+            slot = &loaded.next;
+        }
+        texts.sort_unstable_by(|a, b| a.file.cmp(b.file));
+        texts
+    }
+
     /// Finds a file inside the root. The path is checked before the file system sees it, and again
     /// once symlinks are resolved.
     fn locate(&self, directory: &str, specifier: &str) -> io::Result<Option<String>> {
@@ -265,7 +435,12 @@ impl Files<'_> {
     }
 
     /// Replaces the printer's placeholders, which appear in the order of `dependencies`.
-    fn substitute(&self, code: &str, dependencies: &[Dependency]) -> Result<String, String> {
+    fn substitute(
+        &self,
+        code: &str,
+        dependencies: &[Dependency],
+        mut edits: Option<&mut Vec<Edit>>,
+    ) -> Result<String, String> {
         let mut css = String::with_capacity(code.len());
         let mut rest = code;
         for dependency in dependencies {
@@ -281,8 +456,15 @@ impl Files<'_> {
                 .find(&quoted)
                 .ok_or_else(|| format!("no placeholder was printed for {url:?}"))?;
             css.push_str(&rest[..at]);
+            let start = css.len();
             write_string(&mut css, &url);
             rest = &rest[at + quoted.len()..];
+            if let Some(edits) = &mut edits {
+                edits.push(Edit {
+                    end: code.len() - rest.len(),
+                    delta: (css.len() - start) as isize - quoted.len() as isize,
+                });
+            }
         }
         css.push_str(rest);
         Ok(css)

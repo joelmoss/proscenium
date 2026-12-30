@@ -1,7 +1,9 @@
-// node production.mjs [build rounds] [row counts...]. Run from the repository root.
+// node production.mjs [--parity | --build] [build rounds] [row counts...]. Run from the repository
+// root. --build compares publication only, without a browser. Both compilers publish without source
+// maps; set PRIVATE_MAPS=1 for both to write JS and CSS maps.
 import assert from 'node:assert/strict'
 import { publish } from './publish.mjs'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
@@ -9,7 +11,9 @@ import { buildSync } from 'esbuild'
 import { chromium } from 'playwright'
 
 const parity = process.argv[2] === '--parity'
-const [rounds = 3, ...sizes] = process.argv.slice(parity ? 3 : 2).map(Number)
+const buildOnly = process.argv[2] === '--build'
+const privateMaps = process.env.PRIVATE_MAPS === '1'
+const [rounds = 3, ...sizes] = process.argv.slice(parity || buildOnly ? 3 : 2).map(Number)
 if (!sizes.length) sizes.push(100, 400)
 assert([rounds, ...sizes].every(n => Number.isSafeInteger(n) && n > 0))
 const median = values => values.sort((a, b) => a - b)[values.length >> 1]
@@ -89,13 +93,49 @@ async function visit(browser, origin, count) {
   } finally { await page.close() }
 }
 
+// esbuild writes maps beside its assets. Flyrail keeps them outside public, listed in an index of
+// the latest build; assets with identical maps share one file.
+function measureMaps(root, output, backend) {
+  let assets, paths
+  if (backend === 'flyrail') {
+    const maps = join(root, 'tmp/flyrail/maps')
+    const index = join(maps, 'latest.json')
+    const entries = existsSync(index) ? JSON.parse(readFileSync(index, 'utf8')).assets : {}
+    assets = Object.keys(entries)
+    paths = [...new Set(Object.values(entries))].map(name => join(maps, name))
+  } else {
+    const names = readdirSync(output, { recursive: true }).filter(name => name.endsWith('.map'))
+    assets = names.map(name => name.slice(0, -4))
+    paths = names.map(name => join(output, name))
+  }
+  for (const name of assets) assert.ok(existsSync(join(output, name)), `${backend} map has no asset: ${name}`)
+  const js_maps = assets.filter(name => /\.m?js$/.test(name)).length
+  const css_maps = assets.filter(name => name.endsWith('.css')).length
+  assert.equal(js_maps > 0, privateMaps, `${backend} JS maps do not match PRIVATE_MAPS`)
+  assert.equal(css_maps > 0, privateMaps, `${backend} CSS maps do not match PRIVATE_MAPS`)
+  let map_bytes = 0, map_gzip = 0
+  for (const path of paths) {
+    const body = readFileSync(path)
+    map_bytes += body.length
+    map_gzip += gzipSync(body).length
+  }
+  return { js_maps, css_maps, map_files: paths.length, map_bytes, map_gzip }
+}
+
 async function build(root, backend, browser, count) {
   const output = join(root, 'public/assets')
-  rmSync(output, { recursive: true, force: true })
+  for (const path of [output, join(root, 'tmp/flyrail/maps')]) rmSync(path, { recursive: true, force: true })
   return publish(root, backend, async (origin, { build_ms, before_bytes, peak_bytes, ...runtime }) => {
     const files = readdirSync(output, { recursive: true }).filter(file => /\.(m?js|css)$/.test(file))
-    const gzip = files.reduce((sum, file) => sum + gzipSync(readFileSync(join(output, file))).length, 0)
-    const result = { build_ms, before_mib: before_bytes / 2**20, peak_mib: peak_bytes / 2**20, files: files.length, gzip }
+    let bytes = 0, gzip = 0
+    for (const file of files) {
+      const body = readFileSync(join(output, file))
+      assert.ok(!body.includes('sourceMappingURL='), `${backend} asset names its map: ${file}`)
+      bytes += body.length
+      gzip += gzipSync(body).length
+    }
+    const result = { build_ms, before_mib: before_bytes / 2**20, peak_mib: peak_bytes / 2**20,
+      files: files.length, bytes, gzip, ...measureMaps(root, output, backend) }
     if (browser) {
       console.log(backend, runtime)
       for (let i = 0; i < 30; i++) {
@@ -111,13 +151,14 @@ async function build(root, backend, browser, count) {
   })
 }
 
-const browser = await chromium.launch()
+const browser = buildOnly ? null : await chromium.launch()
 try {
   if (parity) {
     const { compare } = await import('./parity.mjs')
     await compare(browser, generate)
   } else {
-    console.log({ chromium: browser.version(), rounds, host_gzip: gzipSync(host).length })
+    console.log({ maps: privateMaps ? 'private JS and CSS' : 'off', chromium: browser?.version(), rounds,
+      host_gzip: gzipSync(host).length })
   }
   for (const count of parity ? [] : sizes) {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'flyrail-production-')))
@@ -134,4 +175,4 @@ try {
       for (const [backend, rows] of Object.entries(results)) console.log(backend, 'publication medians', summary(rows))
     } finally { rmSync(root, { recursive: true, force: true }) }
   }
-} finally { await browser.close() }
+} finally { await browser?.close() }

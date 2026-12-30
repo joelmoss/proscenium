@@ -10,6 +10,9 @@ module Proscenium
 
     config.proscenium = ActiveSupport::OrderedOptions.new
     config.proscenium.debug = false
+    # Source maps written by assets:precompile with esbuild: 'linked', 'external' (no comment in the
+    # asset naming its map) or 'none'.
+    config.proscenium.esbuild_source_maps = 'linked'
     config.proscenium.flyrail_library = nil
     config.proscenium.flyrail_source_maps = false
     config.proscenium.logging = true
