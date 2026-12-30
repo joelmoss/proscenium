@@ -18,7 +18,7 @@ module ResidentMemory
   attach_function :getrusage, %i[int pointer], :int
 
   def self.peak_bytes
-    unless FFI.type_size(:long) == 8 && (FFI::Platform.mac? || FFI::Platform.linux?)
+    unless FFI.type_size(:long) == 8 && (FFI::Platform.mac? || FFI::Platform::OS == 'linux')
       raise 'Expected 64-bit macOS or Linux'
     end
 
