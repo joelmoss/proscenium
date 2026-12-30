@@ -3434,3 +3434,19 @@ The compiler maps linked tokens through the first transform to the
 original JavaScript or JSX. A native module that stays separate keeps
 its own map. Generated CSS and SVG code does not map back to positions
 in the original stylesheet or XML.
+
+### Development middleware comparison
+
+The [request benchmark](../../benchmarks/flyrail/trials/javascript/requests.rb)
+sent the same HTTPS Rack request through the consumer's Rails application
+for the 60 module layout. The installed Proscenium middleware took 10.173 ms.
+Flyrail took 4.141 ms with an empty graph cache and 1.308 ms with a warm
+cache. Each figure is the median of nine requests in rotating order.
+
+The benchmark switches implementations at the asset middleware, before
+the pending migration check that rejected the earlier controller route.
+It leaves that check and the database alone. It includes response body
+consumption but excludes Rails boot, opening the compiler, network time
+and browser execution. The installed middleware returned 99,493 bytes
+and Flyrail returned 46,538. The benchmark checks repeatability within
+each implementation, not equivalent output or a general compiler speedup.

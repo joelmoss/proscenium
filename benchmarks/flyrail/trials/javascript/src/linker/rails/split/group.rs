@@ -23,6 +23,7 @@ struct Cached {
     code: String,
     css: Option<String>,
     eligible: bool,
+    runtime: Option<usize>,
     unchanged: bool,
 }
 
@@ -114,6 +115,7 @@ impl Cache {
         self.modules.insert(
             source.clone(),
             Cached {
+                runtime: unit.as_ref().and_then(|u| u.records.runtime),
                 unit,
                 native: None,
                 inputs,
@@ -139,6 +141,7 @@ struct Node {
     file: Source,
     input: Input,
     eligible: bool,
+    runtime: Option<usize>,
     unchanged: bool,
     css: Option<String>,
     deps: Vec<usize>,
@@ -176,6 +179,10 @@ fn region(nodes: &[Node], root: usize, entries: &HashSet<usize>) -> Option<Vec<u
         }
         stack.push((id, true));
         stack.extend(nodes[id].deps.iter().rev().map(|&dep| (dep, false)));
+        // The implicit JSX import evaluates first even though it occupies the last request slot.
+        if let Some(runtime) = nodes[id].runtime {
+            stack.push((nodes[id].deps[runtime], false));
+        }
     }
     if order.len() == 1
         || order
@@ -295,6 +302,7 @@ pub(crate) fn compile(
             input: Input { path, source },
             file,
             eligible: cached.eligible,
+            runtime: cached.runtime,
             unchanged: cached.unchanged,
             css: cached.css.clone(),
             deps,

@@ -111,6 +111,12 @@ const site = {
     }`,
   'maps/async.js': `export const open = () => import('./root.js')
     export const label = 'async-marker'`,
+  'order/main.js': `import './red.css'; import './view.jsx'`,
+  'order/view.jsx': `import './blue.css'; export const view = <aside/>`,
+  'order/red.css': 'body {color:red}',
+  'order/blue.css': 'body {color:blue}',
+  'order/runtime.js': `globalThis.seen = getComputedStyle(document.body).color
+    export function jsx(type, props) { return {type, props} }`,
   'cycle/a.js': `export { check } from './b.js'`,
   'cycle/b.js': `import * as root from './a.js'; export const check = x => x === root`,
   'config/locales/a.yml': 'en:\n  title: One\n  user_names:\n    - first-name: Ada\n',
@@ -576,6 +582,17 @@ try {
   mapped()
   browser = await chromium.launch()
   await grouped(browser)
+  const orderConfig = join(base, 'site/order.json')
+  writeFileSync(orderConfig, JSON.stringify({root: '.', aliases: {'react/jsx-runtime': '/order/runtime.js'}}))
+  for (const mode of ['group', 'split']) {
+    const dir = directory(`order-${mode}`)
+    const args = mode === 'group' ? [dir, 'order/main.js'] : ['order/main.js', dir]
+    execFileSync(bin, [mode, orderConfig, ...args])
+    await visit(browser, splitLoader(dir), 'order/main.js', async page => {
+      assert.equal(await page.evaluate(() => globalThis.seen), 'rgb(255, 0, 0)')
+      assert.equal(await color(page), 'rgb(0, 0, 255)')
+    })
+  }
   const cycle = directory('cycle')
   execFileSync(bin, ['group', join(base, 'site/config.json'), cycle, 'cycle/a.js'])
   await visit(browser, splitLoader(cycle), 'cycle/a.js', async page => {

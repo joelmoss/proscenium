@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
-# Run with bin/rails runner -e development requests.rb CONFIG ENTRY. The route and compiler
-# live only in this benchmark process. Neither the host app nor its middleware is edited.
+# Run in the app with bin/rails runner -e development requests.rb CONFIG ENTRY.
+# The switch is local to this benchmark process. Both builds receive the same asset request.
 require_relative 'module'
 require 'rack/mock'
 
@@ -9,41 +9,50 @@ abort 'Development only' unless Rails.env.development?
 config, entry = ARGV
 abort 'Expected CONFIG ENTRY' unless config && entry
 
+module Flyrail
+  module Comparison
+    def call(env)
+      return super unless (build = env['flyrail.build'])
+
+      body = build.call
+      [200, { 'content-type' => 'text/javascript', 'content-length' => body.bytesize.to_s }, [body]]
+    end
+  end
+end
+
+Proscenium::Middleware.prepend(Flyrail::Comparison)
 path = "/_flyrail/#{entry}.mjs"
 warm = Flyrail::Compiler.new(config)
 expected = warm.group(entry).fetch(path)
 compiler = warm
-endpoint = lambda do |_env|
-  body = compiler.group(entry).fetch(path)
-  [200, { 'content-type' => 'text/javascript', 'content-length' => body.bytesize.to_s }, [body]]
-end
-routes = Rails.application.routes
-# Avoid the installed asset middleware claiming the .mjs URL before the benchmark runs.
-routes.prepend { get '/flyrail-trial', to: endpoint }
-Rails.application.reload_routes!
-fetch = lambda do
-  env = Rack::MockRequest.env_for('https://localhost/flyrail-trial', 'HTTP_HOST' => 'localhost')
-  status, _, body = Rails.application.call(env)
-  raise env['action_dispatch.exception'] if env['action_dispatch.exception']
-
-  abort "Unexpected response: #{status}" unless status == 200
+build = -> { compiler.group(entry).fetch(path) }
+fetch = lambda do |mode|
+  env = Rack::MockRequest.env_for("https://localhost/#{entry}", 'HTTP_HOST' => 'localhost')
+  env['flyrail.build'] = build unless mode == :proscenium
+  status, headers, body = Rails.application.call(env)
+  abort "#{mode}: unexpected status #{status}" unless status == 200
+  abort 'Expected JavaScript' unless headers['content-type'].include?('javascript')
 
   result = +''
   body.each { result << it }
-  abort 'Different response body' unless result.b == expected.b
+  abort 'Empty asset' if result.empty?
+
+  result.b
 ensure
   body.close if body.respond_to?(:close)
 end
-fetch.call
-samples = { clean: [], warm: [] }
+references = { proscenium: fetch.call(:proscenium), clean: expected.b, warm: expected.b }
+samples = references.transform_values { [] }
 9.times do |index|
-  order = index.even? ? %i[clean warm] : %i[warm clean]
-  order.each do |mode|
-    compiler = mode == :warm ? warm : Flyrail::Compiler.new(config)
+  samples.keys.rotate(index).each do |mode|
+    compiler = mode == :clean ? Flyrail::Compiler.new(config) : warm
     start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    fetch.call
+    result = fetch.call(mode)
     elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
+    abort "#{mode}: different response body" unless result == references.fetch(mode)
+
     samples[mode] << (elapsed * 1000)
   end
 end
-puts JSON.generate(samples.transform_values { it.sort.fetch(4) })
+puts JSON.generate(ms: samples.transform_values { it.sort.fetch(4) },
+                   bytes: references.transform_values(&:bytesize))
