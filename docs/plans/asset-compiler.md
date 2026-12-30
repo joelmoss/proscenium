@@ -3406,4 +3406,18 @@ bindings. An asynchronous parent can still import a grouped static child.
 The browser probe verifies that two entries share a mutable store and that
 loading a lazy group applies three sheets in two style elements. The
 intervening JavaScript observes the first two sheets before the third runs.
-The trial has no grouped source maps or cross-request cache.
+The trial has no grouped source maps. A cycle back to the entry keeps its
+native URL so its own imports see the same namespace object as the caller.
+
+### Repeated grouped builds
+
+On the 60 module Rails layout, a clean grouped call took 5.201 ms and a
+warm call took 1.379 ms. These are medians of nine alternating pairs on
+the M5 Pro. Both compilers were open before timing. All outputs matched.
+
+A Ruby compiler retains the previous graph in memory. Each call reads the
+sources again and checks where literal imports resolve. It reuses emitted
+JavaScript when the source and targets match. It links a group again if
+its members, their order or any input changes. Template imports still
+scan the directory, and the CSS and locale loaders still run. Concurrent
+calls can start cold rather than wait for another build.

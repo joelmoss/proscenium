@@ -28,6 +28,7 @@ struct Config {
 }
 
 pub(crate) struct Snapshot {
+    cache: std::sync::Mutex<split::group::Cache>,
     config: Config,
     contexts: Contexts,
 }
@@ -62,7 +63,11 @@ impl Snapshot {
         config
             .conditions
             .extend(["browser", "import", "proscenium"].map(String::from));
-        Ok(Self { config, contexts })
+        Ok(Self {
+            config,
+            contexts,
+            cache: Default::default(),
+        })
     }
 
     // The config belongs to the app. The resolver caches files and missing lookups, so it

@@ -103,6 +103,8 @@ const site = {
   'group/a.css': `body{color:red}`,
   'group/b.module.css': `.box{color:blue} :global(body){color:green}`,
   'group/c.css': `body{color:purple}`,
+  'cycle/a.js': `export { check } from './b.js'`,
+  'cycle/b.js': `import * as root from './a.js'; export const check = x => x === root`,
   'config/locales/a.yml': 'en:\n  title: One\n  user_names:\n    - first-name: Ada\n',
   'config/locales/b.yml': 'en:\n  title: Two\n',
   'config/locales/nested/skip.yml': 'en:\n  title: Internal\n',
@@ -458,7 +460,31 @@ async function grouped(browser) {
   assert.deepEqual(files, [...entries, 'group/shared.js', 'group/lazy.js'].map(urlFor).sort())
   const load = splitLoader(dir)
   assert.ok(!load(urlFor('group/shared.js')).includes('unused sentinel'))
-  const script = `puts JSON.generate(Flyrail::Compiler.new(ARGV.shift).group(*ARGV))`
+  const script = `
+    config = ARGV.shift
+    compiler = Flyrail::Compiler.new(config)
+    initial = compiler.group(*ARGV)
+    abort 'warm mismatch' unless initial == compiler.group(*ARGV)
+    puts JSON.generate(initial)
+    root = File.dirname(config)
+    verify = lambda do |*entries|
+      result = compiler.group(*entries)
+      abort 'stale group' unless result == Flyrail::Compiler.new(config).group(*entries)
+      result
+    end
+    File.write(File.join(root,'group/store.js'), 'export let n=2;export function inc(){n++}')
+    abort 'stale JS' if verify.call(*ARGV) == initial
+    before = verify.call(*ARGV)
+    File.write(File.join(root,'group/c.css'), 'body{color:orange}')
+    abort 'stale CSS' if verify.call(*ARGV) == before
+    verify.call(*ARGV, 'group/store.js')
+    verify.call(*ARGV)
+    verify.call('app/main.js')
+    File.write(File.join(root,'app/lazy/extra.js'), 'export default 2')
+    abort 'missing lazy candidate' unless verify.call('app/main.js').key?('/_flyrail/app/lazy/extra.js.mjs')
+    File.delete(File.join(root,'app/lazy/extra.js'))
+    verify.call('app/main.js')
+  `
   const ruby = JSON.parse(execFileSync('bundle', ['exec', 'ruby', '-r', join(import.meta.dirname, 'module.rb'),
     '-e', script, config, ...entries]))
   assert.deepEqual(ruby, Object.fromEntries(files.map(path => [path, load(path)])))
@@ -508,6 +534,14 @@ try {
 
   browser = await chromium.launch()
   await grouped(browser)
+  const cycle = directory('cycle')
+  execFileSync(bin, ['group', join(base, 'site/config.json'), cycle, 'cycle/a.js'])
+  await visit(browser, splitLoader(cycle), 'cycle/a.js', async page => {
+    assert.equal(await page.evaluate(async url => {
+      const root = await import(url)
+      return root.check(root)
+    }, urlFor('cycle/a.js')), true)
+  })
   await visit(browser, splitLoader(split), entry, exercise)
 
   const demand = directory('demand')

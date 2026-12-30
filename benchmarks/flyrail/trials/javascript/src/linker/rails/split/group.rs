@@ -1,17 +1,95 @@
 //! A closed static region can use the scope linker. Everything outside it keeps its native URL.
 use super::{Snapshot, Source, url};
-use crate::{
-    Input, flyrail,
-    linker::{Unit, assemble_ordered},
-};
+use crate::{Input, flyrail, linker::assemble_ordered};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     error::Error,
 };
 
+#[derive(Default)]
+pub(crate) struct Cache {
+    modules: HashMap<Source, Cached>,
+    groups: HashMap<String, (Vec<String>, String)>,
+}
+
+struct Cached {
+    raw: String,
+    requests: Vec<String>,
+    deps: Vec<Source>,
+    code: String,
+    css: Option<String>,
+    eligible: bool,
+    unchanged: bool,
+}
+
+impl Cache {
+    pub(super) fn emit(
+        &mut self,
+        project: &super::Project<'_>,
+        source: &Source,
+        input: Input,
+        css: Option<String>,
+        mut enqueue: impl FnMut(Source),
+    ) -> Result<String, String> {
+        if let Some(old) = self.modules.get_mut(source)
+            && old.raw == input.source
+            && old.css == css
+            && old.requests.len() == old.deps.len()
+            && old
+                .requests
+                .iter()
+                .zip(&old.deps)
+                .all(|(request, dep)| match (source, dep) {
+                    (_, Source::Locales) => request == "proscenium/i18n",
+                    (Source::File(file), Source::File(path)) => {
+                        !request.is_empty() && project.locate(file, request).as_ref() == Ok(path)
+                    }
+                    _ => false,
+                })
+        {
+            old.unchanged = true;
+            for dep in &old.deps {
+                enqueue(dep.clone());
+            }
+            return Ok(old.code.clone());
+        }
+        let mut requests = Vec::new();
+        let mut deps = Vec::new();
+        let code = if css.is_some() {
+            input.source.clone()
+        } else {
+            project.emit(
+                source,
+                &input,
+                |dep| {
+                    deps.push(dep.clone());
+                    enqueue(dep);
+                },
+                Some(&mut requests),
+            )?
+        };
+        let eligible = flyrail::link(&code, false)
+            .is_ok_and(|u| !u.records.isolated && u.records.requests.len() == deps.len());
+        self.modules.insert(
+            source.clone(),
+            Cached {
+                raw: input.source,
+                requests,
+                deps,
+                code: code.clone(),
+                css,
+                eligible,
+                unchanged: false,
+            },
+        );
+        Ok(code)
+    }
+}
+
 struct Node {
     input: Input,
-    unit: Option<Unit>,
+    eligible: bool,
+    unchanged: bool,
     css: Option<String>,
     deps: Vec<usize>,
     parents: Vec<usize>,
@@ -42,7 +120,10 @@ fn region(nodes: &[Node], root: usize, entries: &HashSet<usize>) -> Option<Vec<u
         if id != root && entries.contains(&id) {
             return None;
         }
-        nodes[id].unit.as_ref()?;
+        // A synthetic namespace must never stand in for the native entry namespace.
+        if !nodes[id].eligible || nodes[id].deps.contains(&root) {
+            return None;
+        }
         stack.push((id, true));
         stack.extend(nodes[id].deps.iter().rev().map(|&dep| (dep, false)));
     }
@@ -79,12 +160,10 @@ fn link(nodes: &mut [Node], order: &[usize]) -> Result<String, String> {
             path: node.input.path.clone(),
             source: std::mem::take(&mut node.input.source),
         };
-        let unit = if let Some(css) = sheets.remove(&id) {
+        if let Some(css) = sheets.remove(&id) {
             input.source.insert_str(0, &style(&css));
-            flyrail::link(&input.source, false)?
-        } else {
-            node.unit.take().unwrap()
-        };
+        }
+        let unit = flyrail::link(&input.source, false)?;
         inputs.push(input);
         units.push(Ok(unit));
     }
@@ -99,6 +178,10 @@ pub(crate) fn compile(
         return Err("missing entry".into());
     }
     let project = snapshot.project()?;
+    // Move the last generation out briefly. Concurrent builds may start cold, never wait on I/O
+    // under the mutex, and only publish complete generations.
+    let mut cache = std::mem::take(&mut *snapshot.cache.lock().unwrap());
+    let mut previous = std::mem::take(&mut cache.groups);
     let mut ids = HashMap::new();
     let mut pending = VecDeque::new();
     for name in entries {
@@ -114,7 +197,6 @@ pub(crate) fn compile(
         let path = url(&project.logical(&file)?)?;
         let id = nodes.len();
         let mut deps = Vec::new();
-        let mut css = None;
         let source = project
             .module(
                 &file,
@@ -126,7 +208,7 @@ pub(crate) fn compile(
                     });
                     deps.push(dep);
                 },
-                Some(&mut css),
+                Some(&mut cache),
             )
             .map_err(|error| {
                 let mut chain = vec![error];
@@ -138,15 +220,12 @@ pub(crate) fn compile(
                 chain.reverse();
                 chain.join(" -> ")
             })?;
-        // Native emission has already validated and resolved this module. The static linker
-        // declines asynchronous, module-local and external constructs; retain native ESM there.
-        let unit = flyrail::link(&source, false)
-            .ok()
-            .filter(|u| !u.records.isolated && u.records.requests.len() == deps.len());
+        let cached = &cache.modules[&file];
         nodes.push(Node {
             input: Input { path, source },
-            unit,
-            css,
+            eligible: cached.eligible,
+            unchanged: cached.unchanged,
+            css: cached.css.clone(),
             deps,
             parents: Vec::new(),
             parent,
@@ -166,7 +245,18 @@ pub(crate) fn compile(
             continue;
         }
         let code = if let Some(order) = region(&nodes, id, &roots) {
-            link(&mut nodes, &order)?
+            let members: Vec<_> = order.iter().map(|&i| nodes[i].input.path.clone()).collect();
+            let path = nodes[id].input.path.clone();
+            let code = if let Some((old, code)) = previous.remove(&path)
+                && old == members
+                && order.iter().all(|&i| nodes[i].unchanged)
+            {
+                code
+            } else {
+                link(&mut nodes, &order)?
+            };
+            cache.groups.insert(path, (members, code.clone()));
+            code
         } else {
             let node = &mut nodes[id];
             queue.extend(&node.deps);
@@ -177,5 +267,7 @@ pub(crate) fn compile(
         };
         files.insert(nodes[id].input.path.clone(), code);
     }
+    cache.modules.retain(|key, _| ids.contains_key(key));
+    *snapshot.cache.lock().unwrap() = cache;
     Ok(files)
 }

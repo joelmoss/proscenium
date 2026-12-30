@@ -147,17 +147,22 @@ impl Project<'_> {
         &self,
         source: &Source,
         mut enqueue: impl FnMut(Source),
-        sheet: Option<&mut Option<String>>,
+        cache: Option<&mut group::Cache>,
     ) -> Result<String, String> {
-        let Source::File(file) = source else {
-            return crate::locales::compile(&self.config.root);
+        let (input, css) = match source {
+            Source::Locales => (
+                crate::Input {
+                    path: LOCALES.into(),
+                    source: crate::locales::compile(&self.config.root)?,
+                },
+                None,
+            ),
+            Source::File(file) => self.read(file)?,
         };
-        let (input, css) = self.read(file)?;
+        if let Some(cache) = cache {
+            return cache.emit(self, source, input, css, enqueue);
+        }
         if let Some(css) = css {
-            if let Some(sheet) = sheet {
-                *sheet = Some(css);
-                return Ok(input.source);
-            }
             // The browser evaluates this module once, before its importer, even if several lazy
             // chunks reach it. The class facade and the CSS cannot be requested independently.
             let sheet = serde_json::to_string(&css).unwrap();
@@ -166,14 +171,33 @@ impl Project<'_> {
                 input.source
             ));
         }
+        self.emit(source, &input, &mut enqueue, None)
+    }
+
+    fn emit(
+        &self,
+        source: &Source,
+        input: &crate::Input,
+        mut enqueue: impl FnMut(Source),
+        mut requests: Option<&mut Vec<String>>,
+    ) -> Result<String, String> {
+        let Source::File(file) = source else {
+            return Ok(input.source.clone());
+        };
         flyrail::native(&input.source, input.path.ends_with(".jsx"), |request| {
             let request = match request {
                 Request::Literal(request) => request,
                 Request::Pattern(prefix, suffix) => {
+                    if let Some(list) = &mut requests {
+                        list.push(String::new());
+                    }
                     return self.dispatch(file, prefix, suffix, &mut enqueue);
                 }
             };
             if request == "proscenium/i18n" && !self.config.aliases.contains_key(request) {
+                if let Some(list) = &mut requests {
+                    list.push(request.into());
+                }
                 enqueue(Source::Locales);
                 return url(LOCALES);
             }
@@ -182,6 +206,9 @@ impl Project<'_> {
                     return Err(format!("external must use a root URL: {request}"));
                 }
                 return Ok(request.to_owned());
+            }
+            if let Some(list) = &mut requests {
+                list.push(request.into());
             }
             let path = self
                 .locate(file, request)
