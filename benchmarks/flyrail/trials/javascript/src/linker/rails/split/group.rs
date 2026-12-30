@@ -563,10 +563,21 @@ pub(crate) fn compile(
                 companions.push((node.input.path.clone(), url));
             }
         }
-        for code in files.values_mut() {
-            super::sheets::gate(code, &mut extract)?;
+        let mut maps = HashMap::new();
+        for (name, code) in &mut files {
+            if project.config.source_maps
+                && let Some(mut map) = crate::sourcemap::relocate::detach(code)?
+            {
+                for source in map["sources"].as_array_mut().unwrap() {
+                    if let Some(file) = lookup.get(source.as_str().unwrap()) {
+                        *source = project.logical(file)?.into();
+                    }
+                }
+                maps.insert(name.clone(), map);
+            }
+            super::sheets::gate(code, maps.get_mut(name), &mut extract)?;
         }
-        files = super::versions::publish(files)?;
+        files = super::versions::publish(files, maps)?;
         files.extend(sheets);
         if !companions.is_empty() {
             files.insert(

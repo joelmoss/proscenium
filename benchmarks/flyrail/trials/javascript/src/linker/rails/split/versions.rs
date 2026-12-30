@@ -47,7 +47,10 @@ fn components(edges: &[Vec<(usize, usize)>]) -> Vec<Vec<usize>> {
     groups
 }
 
-pub(super) fn publish(files: BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+pub(super) fn publish(
+    files: BTreeMap<String, String>,
+    mut maps: HashMap<String, serde_json::Value>,
+) -> Result<BTreeMap<String, String>, String> {
     let (names, bodies): (Vec<_>, Vec<_>) = files.into_iter().unzip();
     let ids: HashMap<_, _> = names
         .iter()
@@ -109,6 +112,20 @@ pub(super) fn publish(files: BTreeMap<String, String>) -> Result<BTreeMap<String
                 rewritten.push_str(&versions[target]);
                 cursor = offset + 1;
             }
+        }
+        if let Some(mut map) = maps.remove(&names[id]) {
+            crate::sourcemap::relocate::shift(
+                &mut map,
+                &body,
+                edges[id]
+                    .iter()
+                    .filter(|&&(_, target)| versions[id] != versions[target])
+                    .map(|&(offset, _)| (offset + 1, 66)),
+            );
+            output.insert(
+                format!("/{}/{}.map", versions[id], &names[id][2..]),
+                map.to_string(),
+            );
         }
         let code = if cursor == 0 {
             body

@@ -223,7 +223,21 @@ impl Project<'_> {
                 input.source
             ));
         }
-        self.emit(source, &input, &mut enqueue, None, None)
+        let mut locations = Vec::new();
+        let mut code = self.emit(
+            source,
+            &input,
+            &mut enqueue,
+            None,
+            self.config.source_maps.then_some(&mut locations),
+        )?;
+        if !locations.is_empty() {
+            let mut map = crate::sourcemap::SourceMap::default();
+            map.queue(&input.path, &input.source, locations, 0);
+            map.finish(&code, false);
+            crate::sourcemap::inline(&mut code, &map)?;
+        }
+        Ok(code)
     }
 
     fn emit(
@@ -296,11 +310,23 @@ pub(crate) fn module(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn
     }
     let mut code = project.module(&file, |_| {}, None)?;
     if project.config.signing_key.is_some() {
-        sheets::gate(&mut code, |path| {
+        let mut map = if project.config.source_maps {
+            crate::sourcemap::relocate::detach(&mut code)?
+        } else {
+            None
+        };
+        sheets::gate(&mut code, map.as_mut(), |path| {
             Ok(path
                 .starts_with("/_flyrail/")
                 .then(|| format!("{path}.css")))
         })?;
+        if let Some(map) = map {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            code.push('\n');
+            code.push_str(crate::sourcemap::relocate::PREFIX);
+            STANDARD.encode_string(serde_json::to_vec(&map)?, &mut code);
+            code.push('\n');
+        }
     }
     Ok(code)
 }

@@ -71,6 +71,7 @@ module Proscenium
                     contexts: Contexts::Map.config(project, generation).fetch(:DependencyContexts),
                     environment:, conditions: [environment],
                     relative_modules: Rails.env.production?,
+                    source_maps: !Rails.env.production? || Proscenium.config.flyrail_source_maps,
                     signing_key: Rails.env.production? ? nil : key,
                     aliases: Proscenium.config.aliases, external: Proscenium.config.external.to_a)
     end

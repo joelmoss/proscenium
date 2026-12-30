@@ -5,6 +5,8 @@ use rayon::prelude::*;
 use serde::{Serialize, Serializer};
 
 const BLOCK: usize = 64;
+#[cfg(feature = "rails")]
+pub(crate) mod relocate;
 
 #[derive(Default)]
 struct Version;
@@ -209,10 +211,8 @@ pub(crate) fn inline(code: &mut String, map: &SourceMap<'_>) -> Result<(), Strin
         })
         .collect();
     let json = map.json_with(&sources, false).map_err(|e| e.to_string())?;
-    if !code.is_empty() && !code.ends_with('\n') {
-        code.push('\n');
-    }
-    code.push_str("//# sourceMappingURL=data:application/json;charset=utf-8;base64,");
+    code.push('\n');
+    code.push_str(relocate::PREFIX);
     STANDARD.encode_string(json, code);
     code.push('\n');
     Ok(())
@@ -290,8 +290,9 @@ fn utf16_units(bytes: &[u8]) -> usize {
         .sum()
 }
 
+const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
 fn push_vlq(output: &mut String, value: i64) {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut rest = (value.unsigned_abs() << 1) | u64::from(value < 0);
     loop {
         let digit = (rest & 31) as usize;

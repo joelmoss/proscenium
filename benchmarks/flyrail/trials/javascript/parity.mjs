@@ -1,6 +1,7 @@
 // node benchmarks/flyrail/trials/javascript/production.mjs --parity
 import assert from 'node:assert/strict'
-import { appendFileSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { SourceMap } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { publish } from './publish.mjs'
@@ -78,6 +79,24 @@ export async function compare(browser, generate) {
     assert.equal(existsSync(join(root, 'public/assets')), false)
     const production = await publish(root, 'flyrail', run)
     assert.deepEqual(production, development)
+    const assets = join(root, 'public/assets')
+    const maps = join(root, 'tmp/flyrail/maps')
+    const files = readdirSync(assets, { recursive: true })
+    assert.equal(existsSync(maps), process.env.PRIVATE_MAPS === '1')
+    assert.ok(!files.some(name => name.endsWith('.map')))
+    let mapped = false
+    for (const name of files.filter(name => name.endsWith('.mjs'))) {
+      const code = readFileSync(join(assets, name), 'utf8')
+      assert.ok(!code.includes('sourceMappingURL='))
+      if (process.env.PRIVATE_MAPS !== '1' || !code.includes('loadDetails')) continue
+      const payload = JSON.parse(readFileSync(join(maps, name + '.map')))
+      const prefix = code.slice(0, code.indexOf('loadDetails')).split('\n')
+      const position = new SourceMap(payload).findEntry(prefix.length - 1, prefix.at(-1).length)
+      assert.equal(position.originalSource, '/app/catalog/index.js')
+      assert.ok(readFileSync(file('index.js'), 'utf8').split('\n')[position.originalLine].includes('loadDetails'))
+      mapped = true
+    }
+    assert.equal(mapped, process.env.PRIVATE_MAPS === '1')
     console.log('Rails parity passed: React DOM, CSS order, live state, lazy effects and cached rejection')
   } finally { rmSync(root, { recursive: true, force: true }) }
 }

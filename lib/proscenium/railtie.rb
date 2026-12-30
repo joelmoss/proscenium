@@ -11,6 +11,7 @@ module Proscenium
     config.proscenium = ActiveSupport::OrderedOptions.new
     config.proscenium.debug = false
     config.proscenium.flyrail_library = nil
+    config.proscenium.flyrail_source_maps = false
     config.proscenium.logging = true
     config.proscenium.bundle = true
     config.proscenium.side_load = true

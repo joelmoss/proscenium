@@ -36,6 +36,7 @@ impl Project<'_> {
 // template dispatch cases. Keep the literal inside import() for dependency versioning.
 pub(super) fn gate(
     code: &mut String,
+    map: Option<&mut serde_json::Value>,
     mut sheet: impl FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<(), String> {
     if !code.contains("import(") {
@@ -60,6 +61,15 @@ pub(super) fn gate(
             r#"(()=>{{const h=new URL({url},import.meta.url).href;let l=Array.from(document.querySelectorAll('link[rel=stylesheet]')).find(e=>e.href===h);return new Promise((ok,fail)=>{{if(l?.sheet)return ok();l??=document.createElement('link');l.addEventListener('load',()=>ok(),{{once:true}});l.addEventListener('error',()=>{{l.remove();fail(new Error('Stylesheet failed: '+h))}},{{once:true}});if(!l.isConnected){{l.rel='stylesheet';l.href=h;document.head.append(l)}}}}).then(()=>import({path}))}})"#
         );
         edits.push((start, loader));
+    }
+    if let Some(map) = map {
+        crate::sourcemap::relocate::shift(
+            map,
+            code,
+            edits
+                .iter()
+                .map(|(start, loader)| (start + 6, loader.encode_utf16().count() - 6)),
+        );
     }
     for (start, loader) in edits.into_iter().rev() {
         code.replace_range(start..start + 6, &loader);

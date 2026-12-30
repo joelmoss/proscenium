@@ -23,6 +23,14 @@ module Proscenium
         files = scripts.empty? ? {} : compiler.group(*scripts)
         companions = JSON.parse(files.delete('/companions.json') || '[]').to_h
         imports = JSON.parse(files.delete('/imports.json') || '{}')
+        files.delete_if do |name, body|
+          next false unless name.end_with?('.map')
+
+          target = Rails.root.join('tmp/flyrail/maps', name.delete_prefix('/'))
+          target.dirname.mkpath
+          File.atomic_write(target) { it.binmode.write(body) }
+          true
+        end
         chunks = files.keys.index_by { File.basename(it) }
         names = scripts.to_h do |path|
           suffix = path.end_with?('.jsx') ? '.jsx.mjs' : '.mjs'

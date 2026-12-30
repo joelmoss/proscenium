@@ -34,6 +34,7 @@ app = Flyrail::Application
 app.config.root = Pathname(directory).realpath
 config = app.config.proscenium
 if backend == 'flyrail'
+  config.flyrail_source_maps = ENV['PRIVATE_MAPS'] == '1'
   config.flyrail_library = File.expand_path(
     "../../../../tmp/flyrail-js/release/#{FFI.map_library_name('flyrail_js')}", __dir__
   )
