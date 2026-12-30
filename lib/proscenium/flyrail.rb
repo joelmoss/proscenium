@@ -7,6 +7,7 @@ module Proscenium
   # Development backend. Workers share only the URL signing key, never a list of assets seen so
   # far. A dependency request can go to a different worker from its importer.
   module Flyrail
+    autoload :Sheets, 'proscenium/flyrail/sheets'
     LOCK = Mutex.new
     PREFIX = '/_flyrail/'
 

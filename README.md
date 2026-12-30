@@ -1056,7 +1056,9 @@ bin/rails server
 
 Visit `/flyrail` and click "Load details". Rails serves the page and compiles each requested
 module in the same process. You don't need a watcher, an asset server or a precompile step.
-The trial serves native ES modules and CSS, including CSS Modules. It does not support
+The trial serves native ES modules and CSS, including CSS Modules. It groups consecutive
+local stylesheets without custom link options in registration order. JavaScript imports
+still load their styles when the module runs. The trial does not support
 TypeScript, CommonJS conversion or production builds. Unsupported modules fail rather than
 falling back to esbuild. Remove the setting to use esbuild again.
 

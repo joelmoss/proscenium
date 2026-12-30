@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { text } from 'node:stream/consumers'
 import { chromium } from 'playwright'
 
-async function withRails(run) {
-  const child = spawn('bundle', ['exec', 'ruby', join(import.meta.dirname, 'dummy.rb')], {
+async function withRails(run, backend = 'flyrail') {
+  const child = spawn('bundle', ['exec', 'ruby', join(import.meta.dirname, 'dummy.rb'), backend], {
     env: { ...process.env, RAILS_ENV: 'development' }, stdio: ['pipe', 'inherit', 'inherit', 'pipe']
   })
   const exited = once(child, 'exit')
@@ -21,7 +21,7 @@ async function withRails(run) {
   }
 }
 
-let lazyURL, etag
+let lazyURL, etag, sheetURL, sheetText
 await withRails(async origin => {
   const browser = await chromium.launch()
   try {
@@ -40,6 +40,12 @@ await withRails(async origin => {
     assert.equal(await page.locator('main').evaluate(el => getComputedStyle(el).color), 'rgb(22, 50, 79)')
     assert.equal(await button.evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(23, 73, 133)')
     assert.ok(!assets.some(r => r.url().includes('details.json')))
+    const sheets = assets.filter(r => r.request().resourceType() === 'stylesheet')
+    assert.equal(sheets.length, 1)
+    sheetURL = new URL(sheets[0].url()).pathname
+    sheetText = await sheets[0].text()
+    // The view registers its CSS Module before Rails renders the enclosing layout.
+    assert.match(sheetText, /\.panel_[\s\S]*body\s*\{[^}]*color:/)
     await button.click()
     await page.getByText('The browser requested this module when you clicked.').waitFor()
     assert.deepEqual(errors, [])
@@ -53,7 +59,8 @@ await withRails(async origin => {
     etag = lazy.headers().etag
     assert.ok(etag)
     const invalid = lazyURL.replace('details.json', 'other.json')
-    for (const path of [invalid, '/_flyrail/config/settings.json.mjs', '/app/views/bare_pages/flyrail/details.json']) {
+    const forgedSheet = sheetURL.replace(/.(?=\.css$)/, c => c === 'a' ? 'b' : 'a')
+    for (const path of [invalid, forgedSheet, '/_flyrail/config/settings.json.mjs', '/app/views/bare_pages/flyrail/details.json']) {
       assert.equal((await fetch(origin + path)).status, 404, path)
     }
   } finally {
@@ -63,6 +70,7 @@ await withRails(async origin => {
 
 // The second server never saw the page or the importing script.
 await withRails(async origin => {
+  assert.equal(await (await fetch(origin + sheetURL)).text(), sheetText)
   const url = origin + lazyURL
   const response = await fetch(url)
   assert.equal(response.status, 200)
@@ -71,3 +79,37 @@ await withRails(async origin => {
   assert.equal((await fetch(url, { method: 'HEAD' })).status, 200)
 })
 console.log('Dummy Rails page, scoped styles, lazy JSON, signed URLs and cold worker revalidation passed')
+
+if (process.argv.includes('--compare')) {
+  const browser = await chromium.launch()
+  try {
+    for (const backend of ['esbuild', 'flyrail']) {
+      await withRails(async origin => {
+        const times = []
+        for (let i = 0; i < 10; i++) {
+          const page = await browser.newPage()
+          page.setDefaultTimeout(5000)
+          const assets = []
+          page.on('response', r => {
+            if (['script', 'stylesheet'].includes(r.request().resourceType())) assets.push(r)
+          })
+          await page.goto(`${origin}/flyrail`)
+          const button = page.getByRole('button', { name: 'Load details' })
+          assert.equal(await button.isEnabled(), true)
+          assert.equal(await page.locator('main').evaluate(el => getComputedStyle(el).color), 'rgb(22, 50, 79)')
+          assert.equal(await button.evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(23, 73, 133)')
+          const ms = await page.evaluate(() => performance.getEntriesByType('navigation')[0].loadEventEnd)
+          if (i) times.push(ms)
+          else console.log(backend, 'initial assets', assets.length, 'stylesheets',
+            assets.filter(r => r.request().resourceType() === 'stylesheet').length)
+          await button.click()
+          await page.getByText('The browser requested this module when you clicked.').waitFor()
+          await page.close()
+        }
+        console.log(backend, 'fresh browser, warm Rails, median ms', times.sort((a, b) => a - b)[4], times)
+      }, backend)
+    }
+  } finally {
+    await browser.close()
+  }
+}

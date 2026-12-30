@@ -3,9 +3,13 @@
 require 'ffi'
 require 'puma'
 
-ENV['FLYRAIL_LIBRARY'] = File.expand_path(
-  "../../../../tmp/flyrail-js/release/#{FFI.map_library_name('flyrail_js')}", __dir__
-)
+if ARGV.first == 'esbuild'
+  ENV.delete('FLYRAIL_LIBRARY')
+else
+  ENV['FLYRAIL_LIBRARY'] = File.expand_path(
+    "../../../../tmp/flyrail-js/release/#{FFI.map_library_name('flyrail_js')}", __dir__
+  )
+end
 require_relative '../../../../fixtures/dummy/config/environment'
 
 server = Puma::Server.new(Rails.application, nil, { min_threads: 1, max_threads: 4 })
@@ -16,5 +20,7 @@ begin
   $stdin.read
 ensure
   server.stop(true)
-  abort 'The Rails page loaded esbuild' unless Proscenium::Builder.autoload?(:Request)
+  if ARGV.first != 'esbuild' && !Proscenium::Builder.autoload?(:Request)
+    abort 'The Rails page loaded esbuild'
+  end
 end
