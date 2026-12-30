@@ -2,6 +2,7 @@
 
 require 'test_helper'
 require 'json'
+require_relative '../support/flyrail_layout'
 require_relative '../support/subprocess'
 require 'tmpdir'
 require 'proscenium/contexts/projection'
@@ -16,7 +17,7 @@ require_relative 'stage_a/bundle'
 # pnpm release that lays files out where the engine cannot reach them fails here.
 #
 # Runs only with STAGE_A=1, because it needs pnpm and the network. The package-manager CI job sets
-# it.
+# it. FLYRAIL=1 tests Flyrail instead of esbuild.
 class Proscenium::PnpmLayoutTest < ActiveSupport::TestCase
   GEM = StageA::Bundle::GIT
   ENTRY = "node_modules/@rubygems/#{GEM}/index.js".freeze
@@ -93,26 +94,72 @@ class Proscenium::PnpmLayoutTest < ActiveSupport::TestCase
     end
   end
 
-  it 'bundles the context dependencies, with one React' do
-    packages = bundled_packages(build(seam: true, bundle: true))
+  if Proscenium.flyrail?
+    def layout(seam:)
+      FlyrailLayout.new(app, roots: self.class.setup_app[:roots],
+                             contexts: seam ? { GEM => context } : {})
+    end
 
-    assert_equal 1, packages.grep(/\Areact@/).size, packages.inspect
-    assert_equal 1, packages.grep(/\Areact-dom@/).size, packages.inspect
-    assert_equal 1, packages.grep(/\Aescape-string-regexp@/).size, packages.inspect
-  end
+    it 'imports the context dependencies by their real paths, with one React' do
+      imports = layout(seam: true).imports(GEM)
 
-  it 'imports the context dependencies by their real paths when unbundling' do
-    code = build(seam: true, bundle: false)
+      assert_equal 3, imports.size, imports.inspect
+      escape, dom, react = imports
 
-    assert_match %r{from "/node_modules/\.pnpm/react@[^/]+/node_modules/react/index\.js"}, code
-    assert_match %r{from "/node_modules/\.pnpm/escape-string-regexp@[^"]+"}, code
-    refute_includes code, "/node_modules/@rubygems/#{GEM}/node_modules/"
-  end
+      store = 'node_modules/\.pnpm'
+      assert_match(
+        %r{\A#{store}/escape-string-regexp@[^/]+/node_modules/escape-string-regexp/index\.js\z},
+        escape
+      )
+      assert_match %r{\A#{store}/react-dom@[^/]+/node_modules/react-dom/client\.js\z}, dom
+      assert_match %r{\A#{store}/react@[^/]+/node_modules/react/index\.js\z}, react
 
-  # The positive controls: without the context map the context is out of reach, so the same entry
-  # resolves none of its dependencies.
-  it 'reaches none of them without the context map' do
-    assert_empty bundled_packages(build(seam: false, bundle: true))
-    assert_match(/from "react"/, build(seam: false, bundle: false))
+      # The React that pnpm gives react-dom is the one the gem imports.
+      peer = File.join(app, File.dirname(dom, 2), 'react/index.js')
+
+      assert_equal File.realpath(File.join(app, react)), File.realpath(peer)
+    end
+
+    it 'refuses the CommonJS of React and ReactDOM' do
+      flyrail = layout(seam: true)
+      paths = flyrail.imports(GEM).grep(%r{/node_modules/react(-dom)?/})
+
+      assert_equal 2, paths.size
+      paths.each do |path|
+        assert_match(%r{\A/#{Regexp.escape(path)}: FLYRAIL001: CommonJS}, flyrail.refusal(path))
+      end
+    end
+
+    # The control: without the context map the context is out of reach.
+    it 'reaches none of them without the context map' do
+      error = assert_raises(Proscenium::Flyrail::Compiler::Failure) do
+        layout(seam: false).imports(GEM)
+      end
+
+      assert_includes error.message, "Cannot find module 'react'"
+    end
+  else
+    it 'bundles the context dependencies, with one React' do
+      packages = bundled_packages(build(seam: true, bundle: true))
+
+      assert_equal 1, packages.grep(/\Areact@/).size, packages.inspect
+      assert_equal 1, packages.grep(/\Areact-dom@/).size, packages.inspect
+      assert_equal 1, packages.grep(/\Aescape-string-regexp@/).size, packages.inspect
+    end
+
+    it 'imports the context dependencies by their real paths when unbundling' do
+      code = build(seam: true, bundle: false)
+
+      assert_match %r{from "/node_modules/\.pnpm/react@[^/]+/node_modules/react/index\.js"}, code
+      assert_match %r{from "/node_modules/\.pnpm/escape-string-regexp@[^"]+"}, code
+      refute_includes code, "/node_modules/@rubygems/#{GEM}/node_modules/"
+    end
+
+    # The positive controls: without the context map the context is out of reach, so the same entry
+    # resolves none of its dependencies.
+    it 'reaches none of them without the context map' do
+      assert_empty bundled_packages(build(seam: false, bundle: true))
+      assert_match(/from "react"/, build(seam: false, bundle: false))
+    end
   end
 end

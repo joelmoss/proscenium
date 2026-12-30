@@ -10,6 +10,22 @@ class Proscenium::ImporterTest < ActiveSupport::TestCase
 
   let(:subject) { Proscenium::Importer }
 
+  def published
+    if Proscenium.flyrail?
+      with_flyrail_production({}) do
+        Proscenium::Flyrail::Publication.write
+        Proscenium::Manifest.load!
+        yield
+      end
+    else
+      Proscenium::Builder.compile
+      Proscenium::Manifest.load!
+      yield
+    end
+  ensure
+    Proscenium.config.output_path.rmtree
+  end
+
   describe '.import' do
     test 'single file' do
       subject.import '/app/views/layouts/application.js'
@@ -22,18 +38,20 @@ class Proscenium::ImporterTest < ActiveSupport::TestCase
         './app/components/css_module_import.js',
         './app/components/css_module_import.module.css'
       ]
-      Proscenium::Builder.compile
-      Proscenium::Manifest.load!
-
-      subject.import '/app/components/css_module_import.js'
-
-      names = subject.imported.keys
-      assert_match(%r{^/assets/app/components/css_module_import-\$[A-Z0-9]{8}\$\.js$},
-                   names.first)
-      assert_match(%r{^/assets/app/components/css_module_import-\$[A-Z0-9]{8}\$\.css$},
-                   names.last)
-    ensure
-      Proscenium.config.output_path.rmtree
+      published do
+        subject.import '/app/components/css_module_import.js'
+        names = subject.imported.keys
+        if Proscenium.flyrail?
+          assets = subject.javascript_assets(names.first)
+          assert_match(/\.mjs\z/, assets.src)
+          assert_match(/\.css\z/, assets.stylesheet)
+        else
+          assert_match(%r{^/assets/app/components/css_module_import-\$[A-Z0-9]{8}\$\.js$},
+                       names.first)
+          assert_match(%r{^/assets/app/components/css_module_import-\$[A-Z0-9]{8}\$\.css$},
+                       names.last)
+        end
+      end
     end
 
     it 'passes additional kwargs' do
@@ -256,25 +274,23 @@ class Proscenium::ImporterTest < ActiveSupport::TestCase
     # seam=none
     it 'sideloads a pre-compiled css module once, keyed by its manifest path' do
       Proscenium.config.precompile = Set['./lib/css_modules/basic2.module.css']
-      Proscenium::Builder.compile
-      Proscenium::Manifest.load!
+      published do
+        events = []
+        subscriber = ActiveSupport::Notifications.subscribe('sideload.proscenium') do |*, payload|
+          events << payload[:identifier]
+        end
 
-      events = []
-      subscriber = ActiveSupport::Notifications.subscribe('sideload.proscenium') do |*, payload|
-        events << payload[:identifier]
+        digests = Array.new(2) do
+          subject.sideload_css_module Rails.root.join('lib/css_modules/basic2.rb')
+        end
+
+        assert_equal 1, events.size
+        assert_equal Proscenium::Manifest['/lib/css_modules/basic2.module.css'].first, events.first
+        assert_equal events, subject.imported.keys
+        assert_equal 1, digests.uniq.size
+      ensure
+        ActiveSupport::Notifications.unsubscribe(subscriber)
       end
-
-      digests = Array.new(2) do
-        subject.sideload_css_module Rails.root.join('lib/css_modules/basic2.rb')
-      end
-
-      assert_equal 1, events.size
-      assert_match(%r{^/assets/lib/css_modules/basic2\.module-\$[A-Z0-9]{8}\$\.css$}, events.first)
-      assert_equal events, subject.imported.keys
-      assert_equal 1, digests.uniq.size
-    ensure
-      ActiveSupport::Notifications.unsubscribe(subscriber)
-      Proscenium.config.output_path.rmtree
     end
 
     # Public API: a component gem passes the Ruby file's absolute Pathname.

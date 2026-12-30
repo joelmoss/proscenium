@@ -267,6 +267,13 @@ jobs:
         run: go build -mod=readonly -buildmode=c-shared -o lib/proscenium/ext/proscenium main.go
       - if: runner.os == 'Windows'
         run: go build -mod=readonly -buildmode=c-shared -o lib/proscenium/ext/proscenium.dll main.go
+      - if: runner.os == 'Linux' && matrix.ruby == 'default' && matrix.pnpm_line == 0
+        env:
+          FLYRAIL: '1'
+        run: |
+          rustup default 1.100.1
+          bundle exec rake compile:flyrail
+          bin/test -v test/package_manager/bun_layout_test.rb test/package_manager/pnpm_layout_test.rb test/adopted/engine_test.rb
       # Verbose, so the log names each test as it runs: a hang otherwise shows only as dots.
       - if: matrix.ruby == 'default' && matrix.pnpm_line == 0
         run: bin/test -v test/package_manager/ test/adopted/ test/proxy_rule_test.rb
@@ -402,6 +409,13 @@ jobs:
         run: go build -mod=readonly -buildmode=c-shared -o lib/proscenium/ext/proscenium.dll main.go
       - run: bin/test -v test/first_run_test.rb
         shell: bash
+      - if: runner.os == 'Linux'
+        env:
+          FLYRAIL: '1'
+        run: |
+          rustup default 1.100.1
+          bundle exec rake compile:flyrail
+          bin/test -v test/first_run_test.rb
 
   bun-test:
     timeout-minutes: 15

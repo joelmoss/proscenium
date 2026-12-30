@@ -13,7 +13,19 @@ describe 'an adopted app' do
   WIDGET = 'node_modules/@rubygems/stage_a_widget_a/index.js'
   REACT = '/node_modules/.pnpm/react@18.3.1/node_modules/react/index.js'
 
-  def build(path) = "Proscenium::Builder.build_to_string(#{path.inspect}, Bundle: false)[:response]"
+  # Examples for one compiler. Every other example runs against whichever one FLYRAIL selects.
+  def self.esbuild_it(name, &) = Adopted::FLYRAIL ? nil : it(name, &)
+  def self.flyrail_it(name, &) = Adopted::FLYRAIL ? it(name, &) : nil
+
+  # Ruby code that compiles `path` on its own, without compiling what it imports. The gem and the
+  # app import CommonJS packages, which Flyrail refuses once it compiles them.
+  def build(path)
+    if Adopted::FLYRAIL
+      "Proscenium::Flyrail.test_module(#{"/#{path}".inspect}, map: false, external: []).first"
+    else
+      "Proscenium::Builder.build_to_string(#{path.inspect}, Bundle: false)[:response]"
+    end
+  end
 
   def refusal(path) = "begin; #{build(path)}; rescue Proscenium::Error => e; e.message; end"
 
@@ -29,10 +41,29 @@ describe 'an adopted app' do
   end
 
   # The app's own pnpm workspace sibling keeps its link path, not its real one under packages/.
-  it "keeps the URL of the app's own workspace package" do
+  esbuild_it "keeps the URL of the app's own workspace package" do
     app, = Adopted.run(build('lib/app.js'))
 
     assert_includes app, '"/node_modules/sibling/index.js"'
+  end
+
+  # Flyrail names a file inside the app by its real path, so a link and its target are one module.
+  flyrail_it "serves the app's own workspace package at its real path" do
+    app, = Adopted.run(build('lib/app.js'))
+
+    assert_includes app, '/packages/sibling/index.js.mjs"'
+    refute_includes app, '/node_modules/sibling/'
+  end
+
+  # The npm releases of ms and React are CommonJS. Flyrail neither converts nor replaces them.
+  flyrail_it 'refuses CommonJS packages, naming the file' do
+    paths = ['node_modules/.pnpm/ms@2.0.0/node_modules/ms/index.js',
+             'node_modules/.pnpm/ms@2.1.3/node_modules/ms/index.js', REACT.delete_prefix('/')]
+    messages, = Adopted.run("[#{paths.map { "(#{refusal(it)})" }.join(', ')}]")
+
+    paths.zip(messages) do |path, message|
+      assert_includes message, "/#{path}: FLYRAIL001: CommonJS is unsupported"
+    end
   end
 
   # C01: gems that do not participate get no context and are served in place, as before. A
@@ -64,7 +95,7 @@ describe 'an adopted app' do
 
   # C23: precompiling for a deploy builds through the contexts and writes the manifest, and it is
   # where stale contexts stop a deploy.
-  it 'precompiles through the contexts, and refuses to while a context is stale' do
+  esbuild_it 'precompiles through the contexts, and refuses to while a context is stale' do
     compile = "Proscenium::Builder.compile(Precompile: ['lib/app.js', '#{WIDGET}']); " \
               "JSON.parse(File.read('public/assets/.manifest.json'))['outputs'].keys"
     outputs, = Adopted.run(compile)
@@ -85,10 +116,82 @@ describe 'an adopted app' do
     FileUtils.rm_rf(File.join(Adopted::ROOT, 'public'))
   end
 
+  # Ruby code that publishes `entry` with Flyrail. Returns the error's message, or nil, and the
+  # entry points in the manifest, or nil when there is no manifest.
+  def publish(entry)
+    <<~RUBY
+      Proscenium.config.precompile = [#{entry.inspect}]
+      message = begin
+        Proscenium::Flyrail::Publication.write
+        nil
+      rescue Proscenium::Error => e
+        e.message
+      end
+      manifest = Proscenium.config.manifest_path
+      outputs = JSON.parse(manifest.read)['outputs'].values if manifest.exist?
+      [message, outputs&.filter_map { it['entryPoint'] }]
+    RUBY
+  end
+
+  # C23 with Flyrail. Publication compiles the whole graph, so this gem has no CommonJS in it.
+  flyrail_it 'publishes an ESM gem, and refuses to while a context is stale' do
+    FileUtils.rm_rf(File.join(Adopted::ROOT, 'public/assets'))
+    code = publish('node_modules/@rubygems/stage_a_assets/index.js')
+    path = '.proscenium/packages/stage_a_widget_a/package.json'
+    stale = File.read(File.join(Adopted::ROOT, path))
+                .sub(/"projectionSha256": "\h+"/, '"projectionSha256": "older"')
+    Adopted.with_file(path, stale) do
+      (message, entries), = Adopted.run(code, rails_env: 'production')
+
+      assert_includes message, 'Gem dependency contexts are out of date'
+      assert_nil entries
+    end
+
+    (message, entries), = Adopted.run(code, rails_env: 'production')
+
+    assert_nil message
+    assert_equal ['/node_modules/@rubygems/stage_a_assets/index.js'], entries
+  ensure
+    FileUtils.rm_rf(File.join(Adopted::ROOT, 'public'))
+  end
+
+  flyrail_it 'refuses to publish a graph that reaches CommonJS, and writes no manifest' do
+    FileUtils.rm_rf(File.join(Adopted::ROOT, 'public/assets'))
+    ['lib/app.js', WIDGET].each do |entry|
+      (message, entries), = Adopted.run(publish(entry), rails_env: 'production')
+
+      assert_match(%r{/node_modules/\.pnpm/(ms|react)@.+: FLYRAIL001: CommonJS is unsupported},
+                   message)
+      assert_nil entries
+    end
+  ensure
+    FileUtils.rm_rf(File.join(Adopted::ROOT, 'public'))
+  end
+
   # C24: `bun test` builds through the same daemon, so the gem's imports come from its context
   # there too (fixtures/adopted/test/js/widget.test.js).
-  it "resolves a gem's imports from its context under bun test" do
+  esbuild_it "resolves a gem's imports from its context under bun test" do
     assert_includes Adopted.sh('bun', 'test', 'test/js/'), '1 pass'
+  end
+
+  # The same test file cannot pass with Flyrail, because it runs ms and React.
+  flyrail_it 'reports CommonJS under bun test' do
+    out, err, status = Adopted.capture('bun', 'test', 'test/js/widget.test.js')
+
+    refute_predicate status, :success?
+    assert_includes out + err, 'FLYRAIL001: CommonJS is unsupported'
+  end
+
+  flyrail_it 'runs an ESM gem under bun test' do
+    body = <<~JS
+      import { expect, test } from "bun:test";
+      import greeting from "@rubygems/stage_a_assets/index.js";
+
+      test("the gem runs", () => expect(greeting).toBe("hello from stage_a_assets"));
+    JS
+    Adopted.with_file('test/js/flyrail_esm.test.js', body) do
+      assert_includes Adopted.sh('bun', 'test', 'test/js/flyrail_esm.test.js'), '1 pass'
+    end
   end
 
   # C54: on a Heroku-style platform the Node buildpack may run before the Ruby one. The contexts

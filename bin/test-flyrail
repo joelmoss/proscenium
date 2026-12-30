@@ -16,10 +16,15 @@ ENV['FLYRAIL'] = '1'
 
 system(Gem.ruby, 'bin/test', 'test/flyrail_test.rb', 'test/runtime/server_test.rb',
        'test/manifest_test.rb', 'test/resolver_test.rb', 'test/middleware_test.rb',
-       'test/side_load_test.rb', exception: true)
+       'test/side_load_test.rb', 'test/helper_test.rb', 'test/importer_test.rb',
+       'test/css_module/suffix_test.rb', 'test/context_wiring_test.rb', exception: true)
 system('bun', 'test', 'test/js/', chdir: 'fixtures/dummy', exception: true)
 
 # Both scripts generate their own inputs. No consumer checkout, benchmark or HTTP server.
 %w[rails split].each do |suite|
   system('node', "benchmarks/flyrail/trials/javascript/#{suite}.mjs", exception: true)
 end
+
+system('node', 'benchmarks/flyrail/trials/javascript/dummy.mjs', exception: true)
+system({ 'PRIVATE_MAPS' => '1' }, 'node', 'benchmarks/flyrail/trials/javascript/production.mjs',
+       '--parity', exception: true)

@@ -54,7 +54,7 @@ class Proscenium::CssModule::SuffixTest < ActiveSupport::TestCase
     end
   end
 
-  describe 'a class name emitted for a CSS module that Go builds' do
+  describe 'a class name emitted for a CSS module' do
     before { @tmp = Pathname.new(Dir.mktmpdir('css_names', Rails.root.join('tmp').to_s)) }
     after { FileUtils.rm_rf(@tmp) if @tmp }
 
@@ -71,15 +71,17 @@ class Proscenium::CssModule::SuffixTest < ActiveSupport::TestCase
         File.write(dir.join('x.js'), "import s from './x.module.css'\nconsole.log(s.myClass)\n")
 
         rel = dir.relative_path_from(Rails.root).to_s
-        build = ->(file) { Proscenium::Builder.new(root: Rails.root, Write: false).build_to_string(file)[:response] }
-
         emitted = Proscenium::CssModule::Transformer.class_names("/#{rel}/x", :@myClass).first
-        in_stylesheet = build.call("#{rel}/x.module.css")[/\.(myClass_[^\s{:,]+)/, 1]
-
-        # The JS module inlines the stylesheet, so the first `myClass_` in it is the stylesheet's
-        # class, not the name the exported Proxy returns. The Proxy builds its names separately
-        # (internal/plugin/css.go), as `p + "_<digest>_<suffix>"`, so read the suffix from there.
-        proxy_suffix = build.call("#{rel}/x.js")[/\bp \+ ["'](_[^"']+)["']/, 1]
+        if Proscenium.flyrail?
+          css = Proscenium::Flyrail.build("/#{rel}/x.js", stylesheet: true).first
+          js = Proscenium::Flyrail.build("/#{rel}/x.module.css", stylesheet: false).first
+        else
+          builder = Proscenium::Builder.new(root: Rails.root, Write: false)
+          css = builder.build_to_string("#{rel}/x.module.css")[:response]
+          js = builder.build_to_string("#{rel}/x.js")[:response]
+        end
+        in_stylesheet = css[/\.(myClass_[^\s{:,]+)/, 1]
+        proxy_suffix = js[/\bp\s*\+\s*["'](_[^"']+)["']/, 1]
 
         assert_equal emitted, in_stylesheet
         refute_nil proxy_suffix, 'no class-name Proxy found in the JS module'
