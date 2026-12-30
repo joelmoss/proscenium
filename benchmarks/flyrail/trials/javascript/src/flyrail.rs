@@ -47,6 +47,14 @@ impl<'a> Batch<'a> {
 }
 
 pub fn link(source: &str, jsx: bool) -> Result<crate::linker::Unit> {
+    link_with_env(source, jsx, None)
+}
+
+pub(crate) fn link_with_env(
+    source: &str,
+    jsx: bool,
+    environment: Option<&str>,
+) -> Result<crate::linker::Unit> {
     phase!(module);
     let mut parser = program(source, jsx, Some(TokenBuffer::default()), Output::Bundle)?;
     // Resolve require as an identifier first: a local function can have that name.
@@ -56,6 +64,9 @@ pub fn link(source: &str, jsx: bool) -> Result<crate::linker::Unit> {
     let mut plan = parser.lex.plan.take().unwrap();
     phase!(module, PARSE);
     plan.resolve(&mut parser.lex.names)?;
+    if let Some(env) = environment {
+        plan.define_environment(env);
+    }
     phase!(print);
     let unit = plan.linked();
     phase!(print, MODULE_PRINT);
@@ -66,12 +77,14 @@ pub fn link(source: &str, jsx: bool) -> Result<crate::linker::Unit> {
 pub(crate) fn native(
     source: &str,
     jsx: bool,
+    environment: &str,
     resolve: impl FnMut(crate::emit::Request<'_>) -> Result<String>,
     locations: Option<&mut Vec<[usize; 2]>>,
 ) -> Result<String> {
     let mut lex = program(source, jsx, Some(TokenBuffer::default()), Output::Native)?.lex;
     let mut plan = lex.plan.take().unwrap();
     plan.resolve(&mut lex.names)?;
+    plan.define_environment(environment);
     plan.native_module(resolve, locations)
 }
 

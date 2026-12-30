@@ -15,6 +15,8 @@ struct Config {
     root: PathBuf,
     #[serde(default)]
     source_maps: bool,
+    #[serde(default = "development")]
+    environment: String,
     #[serde(default)]
     project_root: PathBuf,
     #[serde(default)]
@@ -27,6 +29,10 @@ struct Config {
     conditions: Vec<String>,
     #[serde(default)]
     contexts: BTreeMap<String, PathBuf>,
+}
+
+fn development() -> String {
+    "development".into()
 }
 
 pub(crate) struct Snapshot {
@@ -222,8 +228,12 @@ impl Project<'_> {
 
     fn load_asset(&self, file: PathBuf) -> Result<Asset, String> {
         let (Input { path, source }, css) = self.read(&file, &Default::default())?;
-        let mut unit =
-            flyrail::link(&source, path.ends_with(".jsx")).map_err(|e| format!("{path}: {e}"))?;
+        let mut unit = flyrail::link_with_env(
+            &source,
+            path.ends_with(".jsx"),
+            Some(&self.config.environment),
+        )
+        .map_err(|e| format!("{path}: {e}"))?;
         let mut deps = Vec::with_capacity(unit.records.requests.len());
         for request in &mut unit.records.requests {
             let resolved = self

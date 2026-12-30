@@ -4,6 +4,7 @@
 # The switch is local to this benchmark process. Both builds receive the same asset request.
 require_relative 'module'
 require 'rack/mock'
+require 'open3'
 
 abort 'Development only' unless Rails.env.development?
 config, entry = ARGV
@@ -56,3 +57,13 @@ samples = references.transform_values { [] }
 end
 puts JSON.generate(ms: samples.transform_values { it.sort.fetch(4) },
                    bytes: references.transform_values(&:bytesize))
+
+if ENV['FLYRAIL_TOOLTIP_PROBE'] == '1'
+  input = JSON.generate(references.slice(:proscenium, :warm).transform_values do |source|
+    source.dup.force_encoding(Encoding::UTF_8)
+  end)
+  result, status = Open3.capture2('node', File.join(__dir__, 'tooltips.mjs'), stdin_data: input)
+  abort 'Tooltip comparison failed' unless status.success?
+
+  puts result
+end

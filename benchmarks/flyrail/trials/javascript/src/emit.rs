@@ -354,6 +354,31 @@ impl<'a> Plan<'a> {
         Ok(self.print(true, locations))
     }
 
+    // Resolve first: an import, parameter or hoisted local called process is not the
+    // browser environment. Preserve token indices for import patches and source maps.
+    pub(crate) fn define_environment(&mut self, environment: &str) {
+        if !self.source.contains("NODE_ENV") {
+            return;
+        }
+        for i in 0..self.tokens.len().saturating_sub(4) {
+            let chain = &mut self.tokens[i..i + 5];
+            if chain[0].scope != 0
+                || chain[0].role != Role::Reference
+                || !chain
+                    .iter()
+                    .zip(["process", ".", "env", ".", "NODE_ENV"])
+                    .all(|(token, name)| matches!(token.text, Text::Source(text) if text == name))
+            {
+                continue;
+            }
+            chain[0].text = Text::Quoted(Cow::Owned(environment.to_owned()));
+            chain[0].flags |= chain[4].flags & SEMICOLON;
+            for token in &mut chain[1..] {
+                token.flags |= OMIT;
+            }
+        }
+    }
+
     pub fn into_buffer(mut self) -> TokenBuffer<'a> {
         if self.tokens.capacity() > MAX_RETAINED_BYTES / size_of::<Token>() {
             return TokenBuffer::default();

@@ -3450,3 +3450,33 @@ consumption but excludes Rails boot, opening the compiler, network time
 and browser execution. The installed middleware returned 99,493 bytes
 and Flyrail returned 46,538. The benchmark checks repeatability within
 each implementation, not equivalent output or a general compiler speedup.
+
+### Tooltip behavior and comparable sizes
+
+The first Flyrail response above failed in Chromium before it attached
+a tooltip. The dependency read `process.env.NODE_ENV` without a browser
+definition. The Rails trial now substitutes the configured `environment`
+(default `development`) for that global read, leaving local bindings alone.
+
+Set `FLYRAIL_TOOLTIP_PROBE=1` for the tooltip layout when running the
+request benchmark. The [probe](../../benchmarks/flyrail/trials/javascript/tooltips.mjs)
+loads each response in a fresh Chromium context without a server. Both
+showed the expected text on hover and focus, agreed on placement, linked
+the trigger to the tooltip for screen readers and removed it on dismissal.
+This tests the initializer, not the whole application.
+
+The corrected response took 3.997 ms clean and 1.236 ms warm against
+10.208 ms for Proscenium. The timing excludes browser checks and size
+normalization. The development size advantage disappeared when both
+responses went through the same esbuild ESM transform:
+
+| Bytes | Proscenium | Flyrail |
+| --- | ---: | ---: |
+| Served | 99,493 | 46,454 |
+| Compact whitespace and strip comments | 74,850 | 49,332 |
+| Also shorten identifiers | 41,734 | 43,813 |
+| Also minify syntax | 39,156 | 42,197 |
+| Gzip the last row at level 9 | 14,087 | 15,233 |
+
+Reprinting can increase size. This compares two development responses
+after identical processing, not the output of two production builds.

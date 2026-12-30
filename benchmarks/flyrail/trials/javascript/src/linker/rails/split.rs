@@ -198,6 +198,7 @@ impl Project<'_> {
         flyrail::native(
             &input.source,
             input.path.ends_with(".jsx"),
+            &self.config.environment,
             |request| {
                 let request = match request {
                     Request::Literal(request) => request,

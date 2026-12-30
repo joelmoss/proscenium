@@ -71,16 +71,20 @@ impl Cache {
         let mut requests = Vec::new();
         let mut deps = Vec::new();
         // Link authored JS directly. Only native boundaries need the browser printer.
-        let mut unit = flyrail::link(&input.source, input.path.ends_with(".jsx"))
-            .ok()
-            .filter(|unit| {
-                !unit.records.isolated
-                    && unit
-                        .records
-                        .requests
-                        .iter()
-                        .all(|s| s != "proscenium/i18n" && !project.external(s))
-            });
+        let mut unit = flyrail::link_with_env(
+            &input.source,
+            input.path.ends_with(".jsx"),
+            Some(&project.config.environment),
+        )
+        .ok()
+        .filter(|unit| {
+            !unit.records.isolated
+                && unit
+                    .records
+                    .requests
+                    .iter()
+                    .all(|s| s != "proscenium/i18n" && !project.external(s))
+        });
         let eligible = unit.is_some();
         let code = if let Some(unit) = &mut unit {
             if let Source::File(file) = source {
@@ -198,7 +202,7 @@ fn link(
     nodes: &mut [Node],
     order: &[usize],
     cache: &mut Cache,
-    maps: bool,
+    config: &crate::linker::rails::Config,
 ) -> Result<String, String> {
     // Combine only consecutive sheets. An intervening module may read computed styles.
     let mut sheets = HashMap::new();
@@ -230,7 +234,11 @@ fn link(
             unit
         } else {
             // A sibling changed after the previous link consumed this unit.
-            let mut unit = flyrail::link(&input.source, input.path.ends_with(".jsx.mjs"))?;
+            let mut unit = flyrail::link_with_env(
+                &input.source,
+                input.path.ends_with(".jsx.mjs"),
+                Some(&config.environment),
+            )?;
             for (request, &dep) in unit.records.requests.iter_mut().zip(&nodes[id].deps) {
                 request.clone_from(&nodes[dep].input.path);
             }
@@ -240,7 +248,7 @@ fn link(
         units.push(Ok(unit));
     }
     let mut bundle = assemble_ordered(&inputs, units, true, |_| {})?;
-    if maps {
+    if config.source_maps {
         bundle.map.finish(&bundle.code, false);
         crate::sourcemap::inline(&mut bundle.code, &bundle.map)?;
     }
@@ -332,7 +340,7 @@ pub(crate) fn compile(
             {
                 code
             } else {
-                link(&mut nodes, &order, &mut cache, project.config.source_maps)?
+                link(&mut nodes, &order, &mut cache, project.config)?
             };
             cache.groups.insert(path, (members, code.clone()));
             code

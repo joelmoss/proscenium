@@ -111,7 +111,9 @@ const site = {
     }`,
   'maps/async.js': `export const open = () => import('./root.js')
     export const label = 'async-marker'`,
-  'order/main.js': `import './red.css'; import './view.jsx'`,
+  'order/main.js': `import './red.css'; import './view.jsx'
+    const local = process => process.env.NODE_ENV
+    globalThis.modes = [process.env.NODE_ENV, local({env:{NODE_ENV:'local'}}), 'process.env.NODE_ENV']`,
   'order/view.jsx': `import './blue.css'; export const view = <aside/>`,
   'order/red.css': 'body {color:red}',
   'order/blue.css': 'body {color:blue}',
@@ -583,12 +585,13 @@ try {
   browser = await chromium.launch()
   await grouped(browser)
   const orderConfig = join(base, 'site/order.json')
-  writeFileSync(orderConfig, JSON.stringify({root: '.', aliases: {'react/jsx-runtime': '/order/runtime.js'}}))
+  writeFileSync(orderConfig, JSON.stringify({root: '.', environment: 'production', aliases: {'react/jsx-runtime': '/order/runtime.js'}}))
   for (const mode of ['group', 'split']) {
     const dir = directory(`order-${mode}`)
     const args = mode === 'group' ? [dir, 'order/main.js'] : ['order/main.js', dir]
     execFileSync(bin, [mode, orderConfig, ...args])
     await visit(browser, splitLoader(dir), 'order/main.js', async page => {
+      assert.deepEqual(await page.evaluate(() => globalThis.modes), ['production', 'local', 'process.env.NODE_ENV'])
       assert.equal(await page.evaluate(() => globalThis.seen), 'rgb(255, 0, 0)')
       assert.equal(await color(page), 'rgb(0, 0, 255)')
     })
