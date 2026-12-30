@@ -113,6 +113,7 @@ fn keys<'a>(graph: &'a [Module<'_>], id: usize) -> BTreeSet<&'a str> {
 pub(super) fn emit<'a>(
     mut graph: Vec<Module<'a>>,
     order: Vec<usize>,
+    esm: bool,
 ) -> Result<Bundle<'a>, String> {
     phase!(link);
     let mut reachable = shake::trace(&graph, &order)?;
@@ -138,7 +139,9 @@ pub(super) fn emit<'a>(
     phase!(link, MODULE_NAMES);
     let entry = scopes[0].namespace.as_ref().unwrap();
     let mut code = String::with_capacity(graph.iter().map(|m| m.unit.body.len()).sum());
-    code.push_str("var FlyrailBundle=(function(){\"use strict\";");
+    if !esm {
+        code.push_str("var FlyrailBundle=(function(){\"use strict\";");
+    }
     write!(code,"const {namespace}=e=>{{const n=Object.create(null);for(const k of Object.keys(e).sort())Object.defineProperty(n,k,{{get:e[k],enumerable:true}});Object.defineProperty(n,Symbol.toStringTag,{{value:'Module'}});return Object.preventExtensions(n)}};").unwrap();
     // Namespace objects are observable only at the entry and at actual namespace
     // reads. Install getters before evaluation, including across star cycles.
@@ -214,7 +217,19 @@ pub(super) fn emit<'a>(
             scopes[id].body(&mut graph[id], &mut code, &mut map);
         }
     }
-    write!(code, "return {entry}}})();").unwrap();
+    if esm {
+        code.push_str("export{");
+        for (key, target) in reachable[0].exports.as_ref().unwrap() {
+            let local = Scope::expression(&scopes, *target);
+            if local.starts_with('(') {
+                return Err("isolated live export needs a module boundary".into());
+            }
+            write!(code, "{local} as {},", quote(key)).unwrap();
+        }
+        code.push_str("};");
+    } else {
+        write!(code, "return {entry}}})();").unwrap();
+    }
     phase!(link, EMIT);
     Ok(Bundle {
         code,

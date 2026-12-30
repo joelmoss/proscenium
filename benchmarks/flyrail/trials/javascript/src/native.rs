@@ -51,6 +51,18 @@ pub unsafe extern "C" fn flyrail_module(snapshot: &Snapshot, entry: *const c_cha
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_group(snapshot: &Snapshot, entries: *const c_char) -> Output {
+    match guard(|| {
+        let entries = serde_json::from_slice(unsafe { CStr::from_ptr(entries) }.to_bytes())?;
+        let files = split::group::compile(snapshot, entries)?;
+        Ok(serde_json::to_string(&files)?)
+    }) {
+        Ok(code) => output(code, false),
+        Err(message) => output(message, true),
+    }
+}
+
 fn output(message: String, failed: bool) -> Output {
     let bytes = message.into_bytes().into_boxed_slice();
     let length = bytes.len();

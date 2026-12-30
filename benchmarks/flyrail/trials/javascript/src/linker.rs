@@ -347,12 +347,13 @@ pub fn files(entry: &str, output: &str) -> Result<(), Box<dyn std::error::Error>
 }
 
 fn assemble(inputs: &[Input], units: Vec<Result<Unit, String>>) -> Result<Bundle<'_>, String> {
-    assemble_ordered(inputs, units, |_| {})
+    assemble_ordered(inputs, units, false, |_| {})
 }
 
 fn assemble_ordered<'a>(
     inputs: &'a [Input],
     units: Vec<Result<Unit, String>>,
+    esm: bool,
     mut visit: impl FnMut(&'a str),
 ) -> Result<Bundle<'a>, String> {
     phase!(graph_clock);
@@ -409,5 +410,5 @@ fn assemble_ordered<'a>(
         }
     }
     phase!(graph_clock, GRAPH);
-    scope::emit(graph, order)
+    scope::emit(graph, order, esm)
 }

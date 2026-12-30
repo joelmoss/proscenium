@@ -184,6 +184,20 @@ fn differential<'a>(
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "rails")]
+    if env::args().nth(1).as_deref() == Some("group") {
+        let mut args = env::args().skip(2);
+        let config = args.next().ok_or("expected group CONFIG DIR ENTRY...")?;
+        let dir = args.next().ok_or("missing output directory")?;
+        let snapshot = linker::rails::Snapshot::load(config.as_ref())?;
+        let files = linker::rails::split::group::compile(&snapshot, args.collect())?;
+        for (url, code) in files {
+            let file = std::path::Path::new(&dir).join(&url[1..]);
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(file, code)?;
+        }
+        return Ok(());
+    }
+    #[cfg(feature = "rails")]
     if let Some(mode @ ("rails" | "split" | "module")) = env::args().nth(1).as_deref() {
         let args = env::args_os().skip(2).collect::<Vec<_>>();
         let [config, entry, output] = args.as_slice() else {

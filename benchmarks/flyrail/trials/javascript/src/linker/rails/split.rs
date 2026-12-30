@@ -1,5 +1,6 @@
 //! Preserve the browser's module graph, including live bindings, async cycles and import().
 //! The two delivery modes differ only in which resolved modules the caller asks us to emit.
+pub(crate) mod group;
 use super::{Project, Snapshot, flyrail};
 use crate::emit::Request;
 use std::collections::{HashMap, VecDeque};
@@ -142,12 +143,21 @@ impl Project<'_> {
         Ok(dispatch)
     }
 
-    fn module(&self, source: &Source, mut enqueue: impl FnMut(Source)) -> Result<String, String> {
+    fn module(
+        &self,
+        source: &Source,
+        mut enqueue: impl FnMut(Source),
+        sheet: Option<&mut Option<String>>,
+    ) -> Result<String, String> {
         let Source::File(file) = source else {
             return crate::locales::compile(&self.config.root);
         };
         let (input, css) = self.read(file)?;
         if let Some(css) = css {
+            if let Some(sheet) = sheet {
+                *sheet = Some(css);
+                return Ok(input.source);
+            }
             // The browser evaluates this module once, before its importer, even if several lazy
             // chunks reach it. The class facade and the CSS cannot be requested independently.
             let sheet = serde_json::to_string(&css).unwrap();
@@ -187,7 +197,7 @@ impl Project<'_> {
 pub(crate) fn module(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn Error>> {
     let project = snapshot.project()?;
     let file = project.entry(entry)?;
-    Ok(project.module(&file, |_| {})?)
+    Ok(project.module(&file, |_| {}, None)?)
 }
 
 pub(crate) fn build(
@@ -204,12 +214,16 @@ pub(crate) fn build(
     let mut queue = VecDeque::from([root]);
     while let Some(file) = queue.pop_front() {
         let code = project
-            .module(&file, |dep| {
-                if walk && !parents.contains_key(&dep) {
-                    parents.insert(dep.clone(), Some(file.clone()));
-                    queue.push_back(dep);
-                }
-            })
+            .module(
+                &file,
+                |dep| {
+                    if walk && !parents.contains_key(&dep) {
+                        parents.insert(dep.clone(), Some(file.clone()));
+                        queue.push_back(dep);
+                    }
+                },
+                None,
+            )
             .map_err(|error| {
                 let mut chain = vec![error];
                 let mut current = &file;

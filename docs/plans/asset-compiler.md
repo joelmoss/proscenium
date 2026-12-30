@@ -3384,3 +3384,26 @@ the requested one. For in-process use, require `module.rb` and call
 `Flyrail::Compiler.new(config_path).compile(logical_path)`. Keep the
 compiler instance for subsequent requests. Pass only trusted asset names,
 not arbitrary request paths.
+
+## Automatic grouping trial
+
+Across the six complete Rails entries, the [grouping trial](../../benchmarks/flyrail/trials/javascript/src/linker/rails/split/group.rs)
+reduced 93 distinct module files to 25. The earlier count of 108 counted
+a shared file once per entry. Here each app supplied its successful entries
+together. The four projects went from 1, 7, 60 and 25 files to 1, 5, 1
+and 18 respectively. These are file counts, not page load timings.
+
+Run `flyrail-js group CONFIG DIR ENTRY...` or call `compiler.group(*entries)`
+in Ruby to get the same output by URL. Supply all entries that can share
+state together. There is no bundle configuration. The compiler walks the
+whole graph on that call, including lazy targets. The browser still loads
+lazy code on demand. Unlike `compiler.compile`, this mode does not limit
+compiler work to the requested module.
+
+The linker groups a static region only when no other import enters below
+its root. It removes unused private exports and preserves live public
+bindings. An asynchronous parent can still import a grouped static child.
+The browser probe verifies that two entries share a mutable store and that
+loading a lazy group applies three sheets in two style elements. The
+intervening JavaScript observes the first two sheets before the third runs.
+The trial has no grouped source maps or cross-request cache.

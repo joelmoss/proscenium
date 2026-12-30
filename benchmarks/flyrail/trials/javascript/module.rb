@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'ffi'
+require 'json'
 
 module Flyrail
   # Trial only. Pass an application-selected logical path, not an HTTP request path.
@@ -16,6 +17,7 @@ module Flyrail
     attach_function :flyrail_open, [:string, Output.by_ref], :pointer, blocking: true
     attach_function :flyrail_close, [:pointer], :void
     attach_function :flyrail_module, %i[pointer string], Output.by_value, blocking: true
+    attach_function :flyrail_group, %i[pointer string], Output.by_value, blocking: true
     attach_function :flyrail_free, [Output.by_value], :void
 
     # Open a new snapshot when dependencies or Rails configuration change.
@@ -28,6 +30,10 @@ module Flyrail
 
     def compile(entry)
       consume(flyrail_module(@snapshot, entry))
+    end
+
+    def group(*entries)
+      JSON.parse(consume(flyrail_group(@snapshot, JSON.generate(entries))))
     end
 
     private

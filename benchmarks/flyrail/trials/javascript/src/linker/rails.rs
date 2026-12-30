@@ -281,7 +281,7 @@ pub(crate) fn build(config: &Path, entry: &str, output: &Path) -> Result<(), Box
         }
     }
     let mut css = String::new();
-    let mut bundle = assemble_ordered(&inputs, units, |path| {
+    let mut bundle = assemble_ordered(&inputs, units, false, |path| {
         if let Some(sheet) = sheets.remove(path) {
             css.push_str(&sheet);
             css.push('\n');

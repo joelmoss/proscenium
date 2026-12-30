@@ -91,6 +91,18 @@ const site = {
   'app/runtime.js': `export function jsx(type, props) { return {type, props} }
     export { jsx as jsxs }`,
   'app/bad.svg': '<svg><g></svg>',
+  'group/a.js': `import { n, inc } from './shared.js'; export { n, inc }
+    export const open = () => import('./lazy.js')`,
+  'group/b.js': `export { n, inc } from './shared.js'`,
+  'group/shared.js': `export { n, inc } from './store.js'`,
+  'group/store.js': `export let n=1; export function inc(){n++}
+    export function unused(){return 'unused sentinel'}`,
+  'group/lazy.js': `import './a.css'; import styles from './b.module.css'
+    import './observe.js'; import './c.css'; export const key=styles.box`,
+  'group/observe.js': `globalThis.mid=getComputedStyle(document.body).color`,
+  'group/a.css': `body{color:red}`,
+  'group/b.module.css': `.box{color:blue} :global(body){color:green}`,
+  'group/c.css': `body{color:purple}`,
   'config/locales/a.yml': 'en:\n  title: One\n  user_names:\n    - first-name: Ada\n',
   'config/locales/b.yml': 'en:\n  title: Two\n',
   'config/locales/nested/skip.yml': 'en:\n  title: Internal\n',
@@ -437,6 +449,38 @@ function inProcess(split) {
     join(base, 'site/config.json'), split, ...graph])
 }
 
+async function grouped(browser) {
+  const config = join(base, 'site/config.json')
+  const dir = directory('grouped')
+  const entries = ['group/a.js', 'group/b.js']
+  execFileSync(bin, ['group', config, dir, ...entries])
+  const files = list(dir)
+  assert.deepEqual(files, [...entries, 'group/shared.js', 'group/lazy.js'].map(urlFor).sort())
+  const load = splitLoader(dir)
+  assert.ok(!load(urlFor('group/shared.js')).includes('unused sentinel'))
+  const script = `puts JSON.generate(Flyrail::Compiler.new(ARGV.shift).group(*ARGV))`
+  const ruby = JSON.parse(execFileSync('bundle', ['exec', 'ruby', '-r', join(import.meta.dirname, 'module.rb'),
+    '-e', script, config, ...entries]))
+  assert.deepEqual(ruby, Object.fromEntries(files.map(path => [path, load(path)])))
+  await visit(browser, load, entries[0], async (page, requested) => {
+    requested([entries[0], 'group/shared.js'], ['/'])
+    const state = await page.evaluate(async ([a, b]) => {
+      const first = await import(a)
+      const second = await import(b)
+      first.inc()
+      return [second.n, first.inc === second.inc, document.styleSheets.length]
+    }, entries.map(urlFor))
+    assert.deepEqual(state, [2, true, 0])
+    requested([entries[1]])
+    const result = await page.evaluate(async url => {
+      const {key} = await (await import(url)).open()
+      return [mid, getComputedStyle(document.body).color, document.styleSheets.length, key.startsWith('box_')]
+    }, urlFor(entries[0]))
+    assert.deepEqual(result, ['rgb(0, 128, 0)', 'rgb(128, 0, 128)', 2, true])
+    requested(['group/lazy.js'])
+  })
+}
+
 let browser
 try {
   const split = directory('split')
@@ -463,6 +507,7 @@ try {
   }
 
   browser = await chromium.launch()
+  await grouped(browser)
   await visit(browser, splitLoader(split), entry, exercise)
 
   const demand = directory('demand')
