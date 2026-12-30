@@ -6,7 +6,11 @@ namespace :assets do
     puts "\nPre-compiling assets..."
 
     # Raises Proscenium::Builder::CompileError, with esbuild's messages, when the build fails.
-    Proscenium::Builder.compile
+    if Proscenium.config.flyrail_library
+      Proscenium::Flyrail::Publication.write
+    else
+      Proscenium::Builder.compile
+    end
 
     puts "\nAssets pre-compiled successfully."
 

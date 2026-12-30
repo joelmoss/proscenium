@@ -1034,7 +1034,7 @@ bundle exec rake compile:local
 
 ### Trying Flyrail in development
 
-Flyrail is an experimental alternative to esbuild for development and test. Build its shared
+Flyrail is an experimental alternative to esbuild. Build its shared
 library once from this checkout. This builds the compiler, not your application's assets.
 
 ```sh
@@ -1059,7 +1059,11 @@ module in the same process. You don't need a watcher, an asset server or a preco
 The trial serves native ES modules and CSS, including CSS Modules. It groups consecutive
 local stylesheets without custom link options in registration order. JavaScript imports
 still load their styles when the module runs. The trial does not support
-TypeScript, CommonJS conversion or production builds. Unsupported modules fail rather than
+TypeScript or CommonJS conversion. For production, set `config.proscenium.precompile` as
+described above and run `RAILS_ENV=production bin/rails assets:precompile`. Flyrail groups
+the scripts together where their imports allow it. It writes relative imports under one
+versioned directory per build and separate stylesheet entries. Serve the output as static
+files. Production does not compile missing files on demand. Unsupported modules fail rather than
 falling back to esbuild. Remove the setting to use esbuild again.
 
 ### Running tests

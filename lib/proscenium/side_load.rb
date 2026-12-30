@@ -33,7 +33,8 @@ module Proscenium
         return if !fragments && !included_comment
 
         out = []
-        styles = Proscenium.config.flyrail_library ? Flyrail::Sheets : Importer
+        group = Proscenium.config.flyrail_library && !Rails.env.production?
+        styles = group ? Flyrail::Sheets : Importer
         styles.each_stylesheet(delete: true) do |path, opts|
           opts = opts[:css].is_a?(Hash) ? opts[:css] : {}
           opts = opts.merge(data: opts[:data] || {})
@@ -64,7 +65,7 @@ module Proscenium
 
           opts = opts[:js].is_a?(Hash) ? opts[:js] : {}
           if Proscenium.config.flyrail_library && path.start_with?('/') && !path.start_with?('//')
-            path = Flyrail.module_url(path)
+            path = Flyrail.module_url(path) unless Rails.env.production?
             opts = opts.merge(type: 'module')
           end
           opts = opts.merge(preload_links_header: false) if fragments

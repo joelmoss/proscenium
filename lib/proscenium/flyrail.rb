@@ -8,6 +8,7 @@ module Proscenium
   # far. A dependency request can go to a different worker from its importer.
   module Flyrail
     autoload :Sheets, 'proscenium/flyrail/sheets'
+    autoload :Publication, 'proscenium/flyrail/publication'
     LOCK = Mutex.new
     PREFIX = '/_flyrail/'
 
@@ -65,9 +66,12 @@ module Proscenium
 
     def configuration(generation)
       project = Contexts::Map.project_root
+      environment = Rails.env.production? ? 'production' : 'development'
       JSON.generate(root: Rails.root.to_s, project_root: project, gems: BundledGems.paths,
                     contexts: Contexts::Map.config(project, generation).fetch(:DependencyContexts),
-                    environment: 'development', conditions: ['development'], signing_key: key,
+                    environment:, conditions: [environment],
+                    relative_modules: Rails.env.production?,
+                    signing_key: Rails.env.production? ? nil : key,
                     aliases: Proscenium.config.aliases, external: Proscenium.config.external.to_a)
     end
   end

@@ -1,5 +1,5 @@
 //! A closed static region can use the scope linker. Everything outside it keeps its native URL.
-use super::{Snapshot, Source, url};
+use super::{Snapshot, Source};
 use crate::{
     Input, flyrail,
     linker::{Binding, Records, Sites, Unit, assemble_ordered},
@@ -98,7 +98,7 @@ impl Cache {
                         .map_err(|e| format!("{}: {request}: {e}", input.path))?;
                     requests.push(std::mem::replace(
                         request,
-                        url(&project.identity(&path)?.1)?,
+                        project.module_url(&project.identity(&path)?.1)?,
                     ));
                     let dep = Source::File(path);
                     deps.push(dep.clone());
@@ -374,7 +374,7 @@ pub(crate) fn compile(
     let roots: HashSet<_> = (0..ids.len()).collect();
     let mut nodes: Vec<Node> = Vec::new();
     while let Some((file, parent)) = pending.pop_front() {
-        let path = url(&project.logical(&file)?)?;
+        let path = project.module_url(&project.logical(&file)?)?;
         let id = nodes.len();
         let mut deps = Vec::new();
         let source = project

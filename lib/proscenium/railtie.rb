@@ -35,13 +35,7 @@ module Proscenium
         Pathname.new(File.join(app.config.paths['public'].first, app.config.proscenium.output_dir))
       config.proscenium.manifest_path = config.proscenium.output_path.join('.manifest.json')
 
-      if config.proscenium.flyrail_library
-        unless Rails.env.development? || Rails.env.test?
-          raise ArgumentError, 'Flyrail is only available in development and test'
-        end
-      else
-        Proscenium::Manifest.load!
-      end
+      Proscenium::Manifest.load! if !config.proscenium.flyrail_library || Rails.env.production?
 
       project = Proscenium::Contexts::Map.project_root
       if (notice = Proscenium::Contexts::Map.adoption_notice(project))

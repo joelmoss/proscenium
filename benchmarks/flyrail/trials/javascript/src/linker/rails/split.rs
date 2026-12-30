@@ -38,6 +38,16 @@ impl Project<'_> {
     // Imported assets can be outside the public entry directories (including JSON). Only
     // publish URLs for paths the compiler resolved, verifiable by any worker without a cache.
     fn module_url(&self, logical: &str) -> Result<String, String> {
+        if self.config.relative_modules {
+            use sha2::{Digest, Sha256};
+            let id = Sha256::digest(logical.as_bytes());
+            let suffix = if logical.ends_with(".jsx") {
+                ".jsx"
+            } else {
+                ""
+            };
+            return Ok(format!("./{id:x}{suffix}.mjs"));
+        }
         let Some(key) = &self.config.signing_key else {
             return url(logical);
         };

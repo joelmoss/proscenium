@@ -16,6 +16,8 @@ struct Config {
     #[serde(default)]
     signing_key: Option<String>,
     #[serde(default)]
+    relative_modules: bool,
+    #[serde(default)]
     source_maps: bool,
     #[serde(default = "development")]
     environment: String,

@@ -7,7 +7,8 @@ import { chromium } from 'playwright'
 
 async function withRails(run, backend = 'flyrail') {
   const child = spawn('bundle', ['exec', 'ruby', join(import.meta.dirname, 'dummy.rb'), backend], {
-    env: { ...process.env, RAILS_ENV: 'development' }, stdio: ['pipe', 'inherit', 'inherit', 'pipe']
+    env: { ...process.env, RAILS_ENV: backend === 'published' ? 'production' : 'development',
+      SECRET_KEY_BASE_DUMMY: '1', RAILS_SERVE_STATIC_FILES: '1' }, stdio: ['pipe', 'inherit', 'inherit', 'pipe']
   })
   const exited = once(child, 'exit')
   try {
@@ -83,7 +84,7 @@ console.log('Dummy Rails page, scoped styles, lazy JSON, signed URLs and cold wo
 if (process.argv.includes('--compare')) {
   const browser = await chromium.launch()
   try {
-    for (const backend of ['esbuild', 'flyrail']) {
+    for (const backend of ['esbuild', 'flyrail', 'published']) {
       await withRails(async origin => {
         const times = []
         for (let i = 0; i < 10; i++) {
@@ -93,7 +94,8 @@ if (process.argv.includes('--compare')) {
           page.on('response', r => {
             if (['script', 'stylesheet'].includes(r.request().resourceType())) assets.push(r)
           })
-          await page.goto(`${origin}/flyrail`)
+          const response = await page.goto(`${origin}/flyrail`)
+          assert.equal(response.status(), 200)
           const button = page.getByRole('button', { name: 'Load details' })
           assert.equal(await button.isEnabled(), true)
           assert.equal(await page.locator('main').evaluate(el => getComputedStyle(el).color), 'rgb(22, 50, 79)')
@@ -104,6 +106,12 @@ if (process.argv.includes('--compare')) {
             assets.filter(r => r.request().resourceType() === 'stylesheet').length)
           await button.click()
           await page.getByText('The browser requested this module when you clicked.').waitFor()
+          if (backend === 'published') {
+            for (const asset of assets) {
+              assert.equal(asset.status(), 200)
+              assert.match(asset.url(), /\/[a-f0-9]{64}\/[a-f0-9]{64}\./)
+            }
+          }
           await page.close()
         }
         console.log(backend, 'fresh browser, warm Rails, median ms', times.sort((a, b) => a - b)[4], times)
