@@ -2,15 +2,12 @@
 mod jsx;
 pub(crate) mod split;
 use super::{Input, Unit, assemble_ordered, flyrail};
+use crate::resolver::Resolver;
 use crate::{contexts::Contexts, emit::Environment, inputs::Inputs, styles};
-use oxc_resolver::{
-    Resolution, ResolveContext, ResolveError, ResolveOptions, Resolver, Restriction,
-};
 use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::{error::Error, fs};
 
 #[derive(Deserialize)]
@@ -120,18 +117,10 @@ impl Snapshot {
     // belongs to a single request. Clearing a shared resolver races other requests.
     fn project(&self) -> Result<Project<'_>, String> {
         self.contexts.check_install()?;
-        let resolver = Resolver::new(ResolveOptions {
-            condition_names: self.config.conditions.clone(),
-            main_fields: ["module", "browser", "main"].map(String::from).into(),
-            alias_fields: vec![vec!["browser".into()]],
-            extensions: [".js", ".jsx", ".mjs", ".css"].map(String::from).into(),
-            node_path: false,
-            ..Default::default()
-        });
         Ok(Project {
             config: &self.config,
             contexts: &self.contexts,
-            resolver,
+            resolver: Resolver::new(),
             import_sources: Default::default(),
         })
     }
@@ -173,9 +162,9 @@ impl Project<'_> {
         css: Option<&Inputs>,
     ) -> Result<PathBuf, String> {
         let config = &self.config;
-        let resolve = |base: &Path, request: &str| match css {
-            Some(inputs) => self.resolve_css(base, request, inputs),
-            None => self.resolver.resolve(base, request),
+        let resolve = |base: &Path, request: &str| {
+            self.resolver
+                .resolve(base, request, &config.conditions, css)
         };
         // This trial measures the entire graph in one output. `unbundle:` is
         // a delivery instruction, not part of a package or filesystem name.
@@ -196,7 +185,7 @@ impl Project<'_> {
                 .get(name)
                 .ok_or_else(|| format!("unknown gem {name}"))?;
             let found = resolve(root, &format!("./{rest}")).map_err(|e| e.to_string())?;
-            if !found.path().starts_with(root) {
+            if !found.starts_with(root) {
                 return Err(format!("outside gem {name}"));
             }
             found
@@ -204,7 +193,7 @@ impl Project<'_> {
             let found =
                 resolve(&config.project_root, &format!("./{path}")).map_err(|e| e.to_string())?;
             self.contexts
-                .project_modules(found.path())
+                .project_modules(&found)
                 .ok_or("outside project packages")?;
             found
         } else if target.starts_with('/') {
@@ -220,16 +209,14 @@ impl Project<'_> {
             } else if alias.is_none() {
                 match resolve(dir, &format!("./{target}")) {
                     Ok(found) => Some(found),
-                    Err(
-                        ResolveError::NotFound(_) | ResolveError::PackagePathNotExported { .. },
-                    ) => None,
+                    Err(error) if error.is_missing() => None,
                     Err(error) => return Err(error.to_string()),
                 }
             } else {
                 None
             };
             if let Some(found) = beside {
-                if !found.path().starts_with(self.identity(importer)?.0) {
+                if !found.starts_with(self.identity(importer)?.0) {
                     return Err("outside the containing app or gem".into());
                 }
                 found
@@ -240,17 +227,13 @@ impl Project<'_> {
                     self.contexts.package_base(importer, target, css)?
                 };
                 let found = resolve(base, target).map_err(|e| e.to_string())?;
-                if installed.is_some_and(|dir| !found.path().starts_with(dir)) {
+                if installed.is_some_and(|dir| !found.starts_with(dir)) {
                     return Err("resolved outside context package".into());
                 }
                 found
             }
         };
-        if result.query().is_some() || result.fragment().is_some() {
-            return Err(format!("unsupported asset query: {request}"));
-        }
-        let path = result.path();
-        let (_, logical) = self.identity(path)?;
+        let (_, logical) = self.identity(&result)?;
         if let Some(alias) = config.aliases.get(&logical) {
             let alias = alias.strip_prefix("unbundle:").unwrap_or(alias);
             let replaced = resolve(
@@ -258,65 +241,10 @@ impl Project<'_> {
                 &format!("./{}", alias.trim_start_matches('/')),
             )
             .map_err(|e| e.to_string())?;
-            self.identity(replaced.path())?;
-            return Ok(replaced.path().to_owned());
+            self.identity(&replaced)?;
+            return Ok(replaced);
         }
-        Ok(path.to_owned())
-    }
-
-    // Resolves a path or package to a stylesheet, and tracks each path that decides the result.
-    fn resolve_css(
-        &self,
-        base: &Path,
-        request: &str,
-        inputs: &Inputs,
-    ) -> Result<Resolution, ResolveError> {
-        let is_css = |path: &Path| path.extension().is_some_and(|ext| ext == "css");
-        let conditions = self.config.conditions.iter();
-        let options = ResolveOptions {
-            condition_names: conditions
-                .filter(|name| *name != "import")
-                .cloned()
-                .chain(["style".into()])
-                .collect(),
-            main_fields: ["style", "main"].map(String::from).into(),
-            alias_fields: vec![vec!["browser".into()]],
-            extensions: vec![".css".into()],
-            // Skips a `main` that is a script, so that `index.css` is still found.
-            restrictions: vec![Restriction::Fn(Arc::new(is_css))],
-            node_path: false,
-            ..Default::default()
-        };
-        if !inputs.is_recording() {
-            return Resolver::new(options).resolve(base, request);
-        }
-        // A resolver reports a path only when it first reads it, so each attempt needs a new one.
-        // Paths are known only after they are read. Resolve again until all of them were tracked
-        // beforehand, or a write in between would go unnoticed.
-        let mut tracked = HashSet::new();
-        loop {
-            let mut context = ResolveContext::default();
-            let result = Resolver::new(options.clone()).resolve_with_context(
-                base,
-                request,
-                None,
-                &mut context,
-            );
-            let known = tracked.len();
-            for path in context
-                .file_dependencies
-                .into_iter()
-                .chain(context.missing_dependencies)
-            {
-                if !tracked.contains(&path) {
-                    inputs.track(&path);
-                    tracked.insert(path);
-                }
-            }
-            if tracked.len() == known {
-                return result;
-            }
-        }
+        Ok(result)
     }
 
     fn read(&self, file: &Path, inputs: &Inputs) -> Result<(Input, Option<String>), String> {

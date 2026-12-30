@@ -12,7 +12,8 @@ const target = resolve(root, 'tmp/flyrail-js')
 const commands = { flyrail: ['flyrail-js', 'flyrail'], oxc: ['flyrail-js', 'oxc'], esbuild: ['esbuild'] }
 const engines = Object.keys(commands)
 
-export async function build(profiler) {
+// Only trials that run the oxc engine need `comparison`.
+export async function build({ profiler, comparison = false } = {}) {
   await mkdir(join(target, 'release'), { recursive: true })
   const go = { cwd: root, env: { ...process.env, GOWORK: 'off' } }
   execFileSync('go', ['build', '-o', binary('esbuild'), './benchmarks/flyrail/trials/javascript/esbuild'], { ...go, stdio: 'inherit' })
@@ -23,6 +24,7 @@ export async function build(profiler) {
     await copyFile(binary('flyrail-js'), profiler)
   }
   // Always leave the regular binary in place, including for the timed profile comparisons.
+  if (comparison) cargo.push('--features', 'comparison')
   execFileSync('cargo', cargo, { cwd: dir, stdio: 'inherit' })
   const lock = await readFile(join(compiler, 'Cargo.lock'), 'utf8')
   return {
@@ -213,7 +215,7 @@ function observeBoundaries() {
 }
 
 export async function compare(samples, json) {
-  const environment = await build()
+  const environment = await build({ comparison: true })
   const groups = await corpus()
   check(probes.map(([name, source]) => ({ path: `${name}.jsx`, source })), probes.map(([, , edges]) => edges))
   const timings = {}
@@ -509,7 +511,7 @@ function measureOutput(files, variants, facts, samples) {
 
 export async function compareJSX(browser, samples, json) {
   const { verify } = await import('./browser.mjs')
-  const environment = await build()
+  const environment = await build({ comparison: true })
   const groups = await application()
   const { variants, facts } = await candidates(groups)
   const behavior = await verify(browser, variants)

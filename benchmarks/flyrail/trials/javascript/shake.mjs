@@ -21,7 +21,7 @@ const flyrail = join(release, `flyrail-js${exe}`)
 const profile = process.argv[3] === '--profile'
 const profiler = profile && join(release, `flyrail-profile${exe}`)
 const json = process.argv[profile ? 4 : 3]
-const environment = { ...await build(profiler), samples, node: process.version, cli: esbuild.version }
+const environment = { ...await build({ profiler }), samples, node: process.version, cli: esbuild.version }
 const native = createRequire(import.meta.resolve('esbuild')).resolve(
   `@esbuild/${process.platform}-${process.arch}/${exe ? 'esbuild.exe' : 'bin/esbuild'}`)
 const before = process.env.FLYRAIL_BEFORE

@@ -12,7 +12,7 @@ const samples = Number(process.argv[2])
 const destination = process.argv[3]
 const modes = ['readable', 'compact']
 const { v8, unicode } = process.versions
-const environment = { ...await build(), node: process.version, v8, unicode, revision }
+const environment = { ...await build({ comparison: true }), node: process.version, v8, unicode, revision }
 const results = {}
 
 // Independent readings of the checksum-pinned corpus, documented in docs/plans/asset-compiler.md.

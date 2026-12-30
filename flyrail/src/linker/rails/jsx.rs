@@ -1,5 +1,6 @@
 //! Choose the package that provides the JSX runtime of each module: a leading `@jsxImportSource`
 //! comment, or else the nearest tsconfig.json or jsconfig.json, or else React.
+mod config;
 use super::{Project, split::Source};
 use crate::emit::{Jsx, REACT};
 use crate::lexer::{LINE_ENDS, Lexer};
@@ -62,15 +63,9 @@ impl Project<'_> {
             .find(|path| path.is_file());
         let source = if let Some(path) = config {
             // The nearest config file is the only one that applies, except for what it extends.
-            let config = self
-                .resolver
-                .resolve_tsconfig(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let source = config.compiler_options.jsx_import_source.as_deref();
-            source
+            config::source(&path)?
                 .filter(|source| !source.is_empty())
-                .unwrap_or(&REACT.source)
-                .to_owned()
+                .unwrap_or_else(|| REACT.source.to_string())
         } else if dir == root {
             REACT.source.to_string()
         } else {

@@ -191,6 +191,35 @@ fn warm_css_resolution_tracks_higher_priority_files_and_package_metadata() {
 }
 
 #[test]
+fn scripts_and_styles_select_distinct_exports_even_on_a_warm_graph() {
+    let dir = Dir::new(
+        "dual-package",
+        &[
+            ("main.js", "import 'kit';import './main.css'"),
+            ("main.css", "@import 'kit';"),
+            (
+                "node_modules/kit/package.json",
+                r#"{"exports":{"import":"./a.js","style":"./b.css"}}"#,
+            ),
+            ("node_modules/kit/a.js", "import './a.css'"),
+            ("node_modules/kit/a.css", ".a{color:red}"),
+            ("node_modules/kit/b.css", ".b{color:blue}"),
+            ("node_modules/kit/c.css", ".c{color:black}"),
+        ],
+    );
+    let snap = snapshot(&dir, false);
+    let before = plain(&snap, "/main.js");
+    assert!(before.contains(".a{") && before.contains(".b{"), "{before}");
+    dir.write(
+        "node_modules/kit/package.json",
+        r#"{"exports":{"import":"./a.js","style":"./c.css"}}"#,
+    );
+    let after = plain(&snap, "/main.js");
+    assert!(after.contains(".c{") && !after.contains(".b{"), "{after}");
+    assert_eq!(after, plain(&snapshot(&dir, false), "/main.js"));
+}
+
+#[test]
 fn only_a_standalone_production_stylesheet_omits_the_last_newline() {
     let dir = Dir::new(
         "newline",

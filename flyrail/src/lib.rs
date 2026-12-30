@@ -1,4 +1,4 @@
-// The Rails feature exports the native compiler. The CLI also drives parser comparisons.
+// The Rails feature exports the native compiler. The comparison feature adds Oxc to the CLI.
 // Compile out the clock and every counter in the ordinary benchmark binary.
 macro_rules! phase {
     ($clock:ident) => {
@@ -25,10 +25,14 @@ mod linker;
 mod locales;
 #[cfg(feature = "rails")]
 mod native;
+#[cfg(feature = "comparison")]
 mod oxc;
+#[cfg(feature = "comparison")]
 mod oxc_emit;
 #[cfg(feature = "profile")]
 mod profile;
+#[cfg(feature = "rails")]
+mod resolver;
 mod sourcemap;
 #[cfg(feature = "rails")]
 mod styles;
@@ -37,7 +41,6 @@ pub use styles::trial as css_trial;
 #[cfg(feature = "rails")]
 mod svg;
 
-use oxc_allocator::Allocator;
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, env, hint::black_box, io, time::Instant};
@@ -54,11 +57,50 @@ struct Edge<'a> {
     path: Cow<'a, str>,
 }
 
-fn read<'a>(input: &'a Input, oxc: Option<&'a mut Allocator>) -> Result<Vec<Edge<'a>>, String> {
+// The reference engine, with one arena reused for every file.
+#[cfg(feature = "comparison")]
+struct Oxc(oxc_allocator::Allocator);
+
+#[cfg(feature = "comparison")]
+impl Oxc {
+    fn new() -> Result<Self, &'static str> {
+        Ok(Self(Default::default()))
+    }
+
+    fn parse<'a>(&'a mut self, source: &'a str, jsx: bool) -> Result<Vec<Edge<'a>>, String> {
+        self.0.reset();
+        oxc::parse(&self.0, source, jsx)
+    }
+
+    fn transform(&mut self, source: &str, path: &str, compact: bool) -> Result<String, String> {
+        self.0.reset();
+        oxc_emit::transform(&self.0, source, path, compact)
+    }
+}
+
+// Has no values, so nothing past `new` can run in a build without Oxc.
+#[cfg(not(feature = "comparison"))]
+enum Oxc {}
+
+#[cfg(not(feature = "comparison"))]
+impl Oxc {
+    fn new() -> Result<Self, &'static str> {
+        Err("this build has no oxc engine, rebuild with --features comparison")
+    }
+
+    fn parse<'a>(&'a mut self, _source: &'a str, _jsx: bool) -> Result<Vec<Edge<'a>>, String> {
+        match *self {}
+    }
+
+    fn transform(&mut self, _source: &str, _path: &str, _compact: bool) -> Result<String, String> {
+        match *self {}
+    }
+}
+
+fn read<'a>(input: &'a Input, oxc: Option<&'a mut Oxc>) -> Result<Vec<Edge<'a>>, String> {
     let jsx = input.path.ends_with(".jsx");
-    if let Some(arena) = oxc {
-        arena.reset();
-        oxc::parse(arena, &input.source, jsx)
+    if let Some(oxc) = oxc {
+        oxc.parse(&input.source, jsx)
     } else {
         flyrail::parse(&input.source, jsx)
     }
@@ -73,7 +115,7 @@ struct Pass {
 // One parser scratch buffer per job. Only owned output crosses worker boundaries.
 fn compile(
     inputs: &[Input],
-    mut oxc: Option<&mut Allocator>,
+    mut oxc: Option<&mut Oxc>,
     mode: &str,
     inspect: bool,
 ) -> Result<Pass, String> {
@@ -99,9 +141,8 @@ fn compile(
             continue;
         }
         let compact = mode == "compact";
-        if let Some(arena) = oxc.as_deref_mut() {
-            arena.reset();
-            let code = oxc_emit::transform(arena, &input.source, &input.path, compact)?;
+        if let Some(oxc) = oxc.as_deref_mut() {
+            let code = oxc.transform(&input.source, &input.path, compact)?;
             count += black_box(&code).len();
             if inspect {
                 outputs.push(serde_json::Value::String(code));
@@ -171,12 +212,12 @@ fn parallel(
 // Malformed input is part of the corpus. Keep one result per module, including rejections.
 fn differential<'a>(
     input: &'a Input,
-    oxc: Option<&mut Allocator>,
+    oxc: Option<&mut Oxc>,
     batch: &mut flyrail::Batch<'a>,
 ) -> serde_json::Value {
-    let pair = if let Some(arena) = oxc {
-        arena.reset();
-        oxc_emit::transform(arena, &input.source, &input.path, false).map(|code| (code, None))
+    let pair = if let Some(oxc) = oxc {
+        oxc.transform(&input.source, &input.path, false)
+            .map(|code| (code, None))
     } else {
         batch.transform(&input.source, input.path.ends_with(".jsx"), |plan| {
             (plan.print(false, None), Some(plan.print(true, None)))
@@ -247,22 +288,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let mut args = env::args().skip(1);
-    let use_oxc = match args.next().as_deref() {
-        Some("oxc") => true,
-        Some("flyrail") => false,
+    let mut oxc = match args.next().as_deref() {
+        Some("oxc") => Oxc::new().map(Some)?,
+        Some("flyrail") => None,
         _ => return Err("expected oxc or flyrail".into()),
     };
     let iterations: usize = args.next().ok_or("expected iterations")?.parse()?;
     let mode = args.next().unwrap_or_else(|| "discovery".into());
     match mode.as_str() {
         "discovery" | "compact" | "readable" => {}
-        "both" | "plan" | "bundle" if !use_oxc => {}
+        "both" | "plan" | "bundle" if oxc.is_none() => {}
         "differential" if iterations == 0 => {}
         _ => return Err(format!("unsupported output mode {mode}").into()),
     }
     let requested = args.next().map(|s| s.parse::<usize>()).transpose()?;
     let workers = requested.unwrap_or(1);
-    if workers == 0 || (use_oxc && workers != 1) || args.next().is_some() {
+    if workers == 0 || (oxc.is_some() && workers != 1) || args.next().is_some() {
         return Err("expected a positive worker count for Flyrail only".into());
     }
     let inputs: Vec<Input> = serde_json::from_reader(io::stdin().lock())?;
@@ -308,11 +349,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{{\"ns\":{ns},\"count\":{count},\"workers\":{workers},\"firstNs\":{first_ns}}}");
         return Ok(());
     }
-    let mut arena = use_oxc.then(Allocator::default);
     let mut results = Vec::new();
     let mut pass = |inspect| match &pool {
         Some(pool) => parallel(pool, &inputs, &mode, inspect, &mut results),
-        None => compile(&inputs, arena.as_mut(), &mode, inspect),
+        None => compile(&inputs, oxc.as_mut(), &mode, inspect),
     };
     if iterations == 0 {
         serde_json::to_writer(io::stdout().lock(), &pass(true)?.outputs)?;
