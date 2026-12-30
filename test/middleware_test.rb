@@ -32,7 +32,7 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
       path = "/lib/extensions/foo.#{extension}"
       if flyrail?
         error = assert_raises(Proscenium::Builder::BuildError) { get path }
-        assert_includes error.message, "unsupported asset: #{path}"
+        assert_includes error.message, "#{path}: TypeScript is unsupported"
       else
         get path
 
@@ -101,9 +101,7 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
 
   context '@rubygems/*' do
     it 'builds local with package.json' do
-      get '/node_modules/@rubygems/gem1/lib/gem1/gem1.js'
-
-      assert_includes response.body, 'console.log("gem1");'
+      assert_package_gem('gem1')
     end
 
     it 'builds local without package.json' do
@@ -121,9 +119,7 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
 
     context 'un-vendored gem with package.json' do
       it 'serves assets from allowed dirs at /[GEM_NAME]/*' do
-        get '/node_modules/@rubygems/gem2/lib/gem2/gem2.js'
-
-        assert_includes response.body, 'console.log("gem2");'
+        assert_package_gem('gem2')
       end
     end
 
@@ -374,6 +370,18 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
       assert_match(/\.myClass_#{CSS_MODULE_DIGEST}\{color:pink\}/o, response.body)
     else
       assert_match Regexp.new(".myClass_#{CSS_MODULE_DIGEST} \\{"), response.body
+    end
+  end
+
+  def assert_package_gem(name)
+    path = "/node_modules/@rubygems/#{name}/lib/#{name}/#{name}.js"
+    if flyrail?
+      error = assert_raises(Proscenium::Builder::BuildError) { get path }
+      assert_includes error.message, path
+      assert_includes error.message, 'FLYRAIL002'
+    else
+      get path
+      assert_includes response.body, %(console.log("#{name}");)
     end
   end
 

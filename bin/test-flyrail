@@ -1,0 +1,26 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'bundler/setup'
+require 'ffi'
+
+Dir.chdir File.expand_path('..', __dir__)
+ENV['CARGO_TARGET_DIR'] = File.expand_path('tmp/flyrail-js')
+ENV['RAILS_ENV'] = 'test'
+
+# The CLI and Rails must exercise the same checkout, not an installed gem or an old trial binary.
+flags = %w[--locked --manifest-path flyrail/Cargo.toml --features rails]
+system('cargo', 'test', *flags, '--lib', exception: true)
+system('cargo', 'build', *flags, '--release', exception: true)
+ENV['FLYRAIL_LIBRARY'] = File.join(ENV.fetch('CARGO_TARGET_DIR'), 'release',
+                                   FFI.map_library_name('flyrail_js'))
+
+system(Gem.ruby, 'bin/test', 'test/flyrail_test.rb', 'test/runtime/server_test.rb',
+       'test/manifest_test.rb', 'test/resolver_test.rb', 'test/middleware_test.rb',
+       'test/side_load_test.rb', exception: true)
+system('bun', 'test', 'test/js/', chdir: 'fixtures/dummy', exception: true)
+
+# Both scripts generate their own inputs. No consumer checkout, benchmark or HTTP server.
+%w[rails split].each do |suite|
+  system('node', "benchmarks/flyrail/trials/javascript/#{suite}.mjs", exception: true)
+end

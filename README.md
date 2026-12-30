@@ -1125,6 +1125,16 @@ falling back to esbuild. Remove the setting to use esbuild again.
 
 ### Running tests
 
+Run `bin/test-flyrail` from the repository root to check the compiler, Rails integration,
+Bun and Chromium. It builds the native library and CLI from this checkout. You need Rust,
+Ruby with the bundle installed, Bun and Node.js. Install the browser harness once:
+
+```sh
+cd benchmarks/flyrail
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm exec playwright install chromium
+```
+
 We have tests for both Ruby and Go. To run the Ruby tests:
 
 ```bash

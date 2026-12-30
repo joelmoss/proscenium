@@ -30,6 +30,32 @@ permissions:
   contents: read
 
 jobs:
+  flyrail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+          bundler-cache: true
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: rustup default 1.100.1
+      - name: Install the browser harness
+        working-directory: benchmarks/flyrail
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm exec playwright install --with-deps chromium
+      - run: bin/test-flyrail
+
   go-test:
     timeout-minutes: 15
     strategy:
