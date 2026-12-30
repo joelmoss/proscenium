@@ -128,6 +128,15 @@ const site = {
   'resources/messages.test.js': `import 'bun:test'`,
   'resources/messages.en.js': `export default 'hello'`,
   'resources/unrelated.json': 'invalid JSON should never be loaded',
+  'shared/first.js': `import { increment } from './counter.js'; increment()`,
+  'shared/second.js': `export { value } from './counter.js'`,
+  'shared/all.js': `import * as ns from './counter.js'; globalThis.all = ns`,
+  'shared/lazy.js': `export const load = () => import('./counter.js')`,
+  'shared/counter.js': `evaluations.push('counter')
+    export let value = 0
+    export function increment() { value++ }
+    export function unused() { return 'dead shared function' }
+    export const observed = evaluations.push('initializer')`,
   'effects/main.js': `import './before.js'; import './common.js'; import './after.js'`,
   'effects/before.js': `evaluations.push('before')`,
   'effects/common.js': `evaluations.push('common')`,
@@ -542,6 +551,12 @@ async function grouped(browser) {
   const script = `
     config = ARGV.shift
     compiler = Proscenium::Flyrail::Compiler.new(config)
+    shared = %w[shared/first.js shared/second.js]
+    [[], ['shared/all.js'], [], ['shared/lazy.js'], []].each do |extra|
+      entries = shared + extra
+      warm = compiler.group(*entries)
+      abort 'stale shared namespace' unless warm == Proscenium::Flyrail::Compiler.new(config).group(*entries)
+    end
     initial = compiler.group(*ARGV)
     abort 'warm mismatch' unless initial == compiler.group(*ARGV)
     puts JSON.generate(initial)
@@ -687,6 +702,22 @@ try {
   mapped()
   browser = await chromium.launch()
   await grouped(browser)
+  for (const extra of ['', 'all', 'lazy']) {
+    const dir = directory(`shared-${extra}`)
+    const entries = ['shared/first.js', 'shared/second.js']
+    if (extra) entries.push(`shared/${extra}.js`)
+    execFileSync(bin, ['group', join(base, 'site/config.json'), dir, ...entries])
+    const load = splitLoader(dir)
+    assert.equal(load(urlFor('shared/counter.js')).includes('dead shared function'), !!extra)
+    await visit(browser, load, entries[0], async page => {
+      assert.deepEqual(await page.evaluate(async ([second, extra]) => {
+        const counter = await import(second)
+        const entry = extra && await import(extra)
+        const ns = entry && (entry.load ? await entry.load() : globalThis.all)
+        return [counter.value, evaluations, ns?.unused() ?? null]
+      }, entries.slice(1).map(urlFor)), [1, ['counter', 'initializer'], extra ? 'dead shared function' : null])
+    })
+  }
   for (const mode of ['group', 'split']) {
     const dir = directory(`json-${mode}`)
     const args = mode === 'group' ? [dir, 'json/main.js'] : ['json/main.js', dir]

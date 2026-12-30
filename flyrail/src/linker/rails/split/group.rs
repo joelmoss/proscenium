@@ -7,14 +7,14 @@ use crate::{
     linker::{Binding, Records, Sites, Unit, assemble_ordered},
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     error::Error,
 };
 
 #[derive(Default)]
 pub(crate) struct Cache {
     modules: HashMap<Source, Cached>,
-    groups: HashMap<String, (Vec<String>, Script)>,
+    groups: HashMap<String, (Vec<String>, Option<BTreeSet<String>>, Script)>,
 }
 
 struct Cached {
@@ -32,6 +32,8 @@ struct Cached {
     eligible: bool,
     runtime: Option<usize>,
     opaque: bool,
+    // A link consumes the Unit. Keep the names for warm builds whose other consumers changed.
+    named: Vec<(usize, String)>,
     unchanged: bool,
 }
 
@@ -168,6 +170,14 @@ impl Cache {
                             .any(|binding| matches!(binding, Binding::Namespace(_)))
                 }),
                 runtime: unit.as_ref().and_then(|u| u.records.runtime),
+                named: unit
+                    .iter()
+                    .flat_map(|u| u.records.imports.values().chain(u.records.exports.values()))
+                    .filter_map(|binding| match binding {
+                        Binding::Named(index, name) => Some((*index, name.clone())),
+                        _ => None,
+                    })
+                    .collect(),
                 unit,
                 jsx,
                 native: None,
@@ -326,6 +336,7 @@ fn link(
     nodes: &mut [Node],
     order: &[usize],
     imports: &[usize],
+    demand: Option<&BTreeSet<String>>,
     cache: &mut Cache,
     config: &crate::linker::rails::Config,
 ) -> Result<Script, String> {
@@ -356,7 +367,7 @@ fn link(
             source: std::mem::take(&mut node.input.source),
         };
         let original = cache.modules.get_mut(&node.file).unwrap();
-        let unit = if let Some(css) = sheets.remove(&id) {
+        let mut unit = if let Some(css) = sheets.remove(&id) {
             input.source.insert_str(0, &style(&css));
             flyrail::link_group(&input.source, None, None, false, |_| {
                 Err("unexpected dynamic import in stylesheet facade".into())
@@ -378,6 +389,16 @@ fn link(
             }
             unit
         };
+        if units.is_empty()
+            && unit.records.stars.is_empty()
+            && let Some(names) = demand
+        {
+            // Keep indirect exports for link-time validation, including missing exports.
+            // Pruning local exports only changes the roots of the ordinary effect-aware trace.
+            unit.records.exports.retain(|key, binding| {
+                names.contains(key) || !matches!(binding, Binding::Local(_) | Binding::Default)
+            });
+        }
         inputs.push(input);
         units.push(Ok(unit));
     }
@@ -489,19 +510,57 @@ pub(crate) fn compile(
         if !visited.insert(id) {
             continue;
         }
-        let script = if let Some(Region { order, imports }) = region(&nodes, id, &roots) {
+        // Entries and lazy targets expose their whole namespace. An opaque or native consumer
+        // may also observe any export. Otherwise take the union across *all* importing groups.
+        let node = &nodes[id];
+        let demand = (!roots.contains(&id)
+            && node.eligible
+            && node.file.authored()
+            && node
+                .parents
+                .iter()
+                .all(|&p| nodes[p].eligible && !nodes[p].opaque))
+        .then(|| {
+            let mut names = BTreeSet::new();
+            for &p in &node.parents {
+                let parent = &nodes[p];
+                for (index, name) in &cache.modules[&parent.file].named {
+                    if parent.deps[*index] == id {
+                        names.insert(name.clone());
+                    }
+                }
+            }
+            names
+        });
+        let plan = if demand.is_some() && node.deps.is_empty() {
+            Some(Region {
+                order: vec![id],
+                imports: Vec::new(),
+            })
+        } else {
+            region(&nodes, id, &roots)
+        };
+        let script = if let Some(Region { order, imports }) = plan {
             queue.extend(&imports);
             let members: Vec<_> = order.iter().map(|&i| nodes[i].input.path.clone()).collect();
             let path = nodes[id].input.path.clone();
-            let code = if let Some((old, code)) = previous.remove(&path)
+            let code = if let Some((old, prior_demand, code)) = previous.remove(&path)
                 && old == members
+                && prior_demand == demand
                 && order.iter().all(|&i| nodes[i].unchanged)
             {
                 code
             } else {
-                link(&mut nodes, &order, &imports, &mut cache, project.config)?
+                link(
+                    &mut nodes,
+                    &order,
+                    &imports,
+                    demand.as_ref(),
+                    &mut cache,
+                    project.config,
+                )?
             };
-            cache.groups.insert(path, (members, code.clone()));
+            cache.groups.insert(path, (members, demand, code.clone()));
             code
         } else {
             let node = &mut nodes[id];
