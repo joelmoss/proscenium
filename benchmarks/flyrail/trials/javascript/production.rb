@@ -1,0 +1,64 @@
+# frozen_string_literal: true
+
+require 'ffi'
+require 'rails'
+require 'action_controller/railtie'
+require 'action_view/railtie'
+require 'proscenium'
+require 'puma'
+require 'rake'
+require_relative '../../application'
+
+# Report the worker high water mark immediately after the build, before starting Puma.
+# getrusage writes two timevals and fourteen longs on 64-bit macOS and Linux.
+module ResidentMemory
+  extend FFI::Library
+
+  ffi_lib FFI::Library::LIBC
+  attach_function :getrusage, %i[int pointer], :int
+
+  def self.peak_bytes
+    unless FFI.type_size(:long) == 8 && (FFI::Platform.mac? || FFI::Platform.linux?)
+      raise 'Expected 64-bit macOS or Linux'
+    end
+
+    usage = FFI::MemoryPointer.new(:long, 18)
+    raise SystemCallError, FFI.errno unless getrusage(0, usage).zero?
+
+    usage.get_long(32) * (FFI::Platform.mac? ? 1 : 1024)
+  end
+end
+
+backend, directory = ARGV
+app = Flyrail::Application
+app.config.root = Pathname(directory).realpath
+config = app.config.proscenium
+if backend == 'flyrail'
+  config.flyrail_library = File.expand_path(
+    "../../../../tmp/flyrail-js/release/#{FFI.map_library_name('flyrail_js')}", __dir__
+  )
+end
+config.aliases = { 'react/jsx-runtime' => '/app/runtime.js' }
+config.precompile = Set['./app/catalog/index.js', './app/catalog/index.css']
+app.initialize!
+app.routes.draw { get '/:page', to: 'flyrail/pages#index', constraints: { page: /catalog/ } }
+app.load_tasks
+Rake::Task['environment'].invoke
+before = ResidentMemory.peak_bytes
+started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+Rake::Task['assets:precompile'].invoke
+elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+peak = ResidentMemory.peak_bytes
+Proscenium::Manifest.load!
+server = Puma::Server.new(app.instance, nil, { min_threads: 1, max_threads: 4 })
+server.add_tcp_listener('127.0.0.1', 0)
+server.run
+begin
+  info = { port: server.connected_ports.fetch(0), ruby: RUBY_DESCRIPTION, rails: Rails.version,
+           yjit: defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?, build_ms: elapsed * 1000,
+           before_bytes: before, peak_bytes: peak }
+  IO.new(3, 'w').tap { it.puts(JSON.generate(info)) }.close
+  $stdin.read
+ensure
+  server.stop(true)
+end
