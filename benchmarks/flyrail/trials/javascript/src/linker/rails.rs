@@ -220,6 +220,14 @@ impl Project<'_> {
                 crate::svg::component(&source).map_err(|e| format!("{path}: {e}"))?,
                 None,
             ),
+            Some("json") => {
+                // Validate without converting numbers or reordering keys. A JS object literal
+                // would give "__proto__" special semantics that JSON does not have.
+                serde_json::from_str::<serde::de::IgnoredAny>(&source)
+                    .map_err(|e| format!("{path}: {e}"))?;
+                let text = serde_json::to_string(&source).unwrap();
+                (format!("export default JSON.parse({text});"), None)
+            }
             Some("js" | "jsx" | "mjs") => (source, None),
             _ => return Err(format!("unsupported asset: {path}")),
         };

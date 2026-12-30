@@ -31,6 +31,7 @@ module Proscenium
         inspect [gem]      Show which gems install NPM dependencies, and any problems
         doctor [gem]       The same as inspect
         gem check [path]   For gem authors: check a gem's package.json and gemspec
+        check CONFIG ENTRY...  Check module compatibility with the separate Flyrail trial binary
 
       install options:
         --frozen                        Change nothing you commit; fail if anything is out of date
@@ -79,6 +80,9 @@ module Proscenium
         reporter.result(Proscenium::VERSION, event: 'version', version: Proscenium::VERSION)
       when nil
         reporter.result(USAGE, event: 'help')
+      when 'check'
+        require_relative 'cli/check'
+        return Check.call(args.drop(1), reporter)
       when 'install'
         return Install.new(project_root, reporter, **install_options(args.drop(1))).call
       when 'inspect', 'doctor'

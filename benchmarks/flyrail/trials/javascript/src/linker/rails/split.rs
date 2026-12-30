@@ -1,5 +1,6 @@
 //! Preserve the browser's module graph, including live bindings, async cycles and import().
 //! The two delivery modes differ only in which resolved modules the caller asks us to emit.
+pub(crate) mod check;
 pub(crate) mod group;
 use super::{Project, Snapshot, flyrail};
 use crate::emit::Request;
@@ -211,42 +212,50 @@ impl Project<'_> {
             &input.source,
             input.path.ends_with(".jsx"),
             &self.config.environment,
-            |request| {
-                let request = match request {
-                    Request::Literal(request) => request,
-                    Request::Pattern(prefix, suffix) => {
-                        if let Some(list) = &mut requests {
-                            list.push(String::new());
-                        }
-                        return self.dispatch(file, prefix, suffix, &mut enqueue);
-                    }
-                };
-                if request == "proscenium/i18n" && !self.config.aliases.contains_key(request) {
-                    if let Some(list) = &mut requests {
-                        list.push(request.into());
-                    }
-                    enqueue(Source::Locales);
-                    return url(LOCALES);
-                }
-                if self.external(request) {
-                    if request.starts_with("./") || request.starts_with("../") {
-                        return Err(format!("external must use a root URL: {request}"));
-                    }
-                    return Ok(request.to_owned());
-                }
-                if let Some(list) = &mut requests {
-                    list.push(request.into());
-                }
-                let path = self
-                    .locate(file, request)
-                    .map_err(|e| format!("{request}: {e}"))?;
-                let specifier = url(&self.identity(&path)?.1)?;
-                enqueue(Source::File(path));
-                Ok(specifier)
-            },
+            |request| self.resolve_request(file, request, &mut enqueue, &mut requests),
             locations,
         )
         .map_err(|e| format!("{}: {e}", input.path))
+    }
+
+    fn resolve_request(
+        &self,
+        file: &Path,
+        request: Request<'_>,
+        enqueue: &mut impl FnMut(Source),
+        requests: &mut Option<&mut Vec<String>>,
+    ) -> Result<String, String> {
+        let request = match request {
+            Request::Literal(request) => request,
+            Request::Pattern(prefix, suffix) => {
+                if let Some(list) = requests {
+                    list.push(String::new());
+                }
+                return self.dispatch(file, prefix, suffix, enqueue);
+            }
+        };
+        if request == "proscenium/i18n" && !self.config.aliases.contains_key(request) {
+            if let Some(list) = requests {
+                list.push(request.into());
+            }
+            enqueue(Source::Locales);
+            return url(LOCALES);
+        }
+        if self.external(request) {
+            if request.starts_with("./") || request.starts_with("../") {
+                return Err(format!("external must use a root URL: {request}"));
+            }
+            return Ok(request.to_owned());
+        }
+        if let Some(list) = requests {
+            list.push(request.into());
+        }
+        let path = self
+            .locate(file, request)
+            .map_err(|e| format!("{request}: {e}"))?;
+        let specifier = url(&self.identity(&path)?.1)?;
+        enqueue(Source::File(path));
+        Ok(specifier)
     }
 }
 

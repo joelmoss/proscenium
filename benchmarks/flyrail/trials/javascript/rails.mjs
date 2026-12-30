@@ -23,6 +23,28 @@ function probes() {
   }
   const config = put('config.json', { root: 'app', gems: { ui: '../ui', 'ui-tools': '../ui/tools' }, contexts: { ui: '.proscenium/packages/ui' },
     aliases: { theme: '/styles/main.module.css', '/lib/old.js': '/lib/new.js', components: 'unbundle:@rubygems/ui/index' }, conditions: ['development'] })
+  const checkConfig = put('check.json', { root: 'app' })
+  put('app/check.js', `import 'missing-first'; import 'bad'; import('./other.js'); import 'missing-last'`)
+  put('app/node_modules/bad/package.json', { name: 'bad', version: '1.2.3', main: 'index.js' })
+  put('app/node_modules/bad/index.js', 'module.exports = 42')
+  put('app/other.js', `import 'bad'; import './third.cjs'; import './check.js'`)
+  put('app/third.cjs', 'module.exports = 1')
+  put('app/good.js', `throw Error('must not run')`)
+  const check = (...args) => spawnSync('bundle', ['exec', 'ruby', 'exe/proscenium', 'check', checkConfig, ...args], {
+    cwd: resolve(import.meta.dirname, '../../../..'), encoding: 'utf8', env: { ...process.env, FLYRAIL_BIN: bin }
+  })
+  const broken = check('check.js', 'missing-entry.js', '--json')
+  assert.equal(broken.status, 1, broken.stderr || broken.stdout)
+  const { modules, failures } = JSON.parse(broken.stdout)
+  assert.equal(modules, 4)
+  assert.equal(failures.length, 5)
+  assert.deepEqual(failures.filter(f => f.package === 'bad@1.2.3').map(f => f.chain),
+    [['/check.js', '/node_modules/bad/index.js']])
+  assert.ok(failures.some(f => f.chain.join(' ') === '/check.js /other.js /third.cjs'))
+  assert.match(check('check.js').stdout, /bad@1\.2\.3[\s\S]*FLYRAIL001/)
+  const good = check('good.js')
+  assert.equal(good.status, 0, good.stderr)
+  assert.match(good.stdout, /1 module checked, 0 problems/)
   const context = 'app/.proscenium/packages/ui'
   put('ui/tools/package.json', { peerDependencies: { hoisted: '*' } })
   put(`${context}/package.json`, { name: '@rubygems/ui', dependencies: { '@scope/color': '*' } })

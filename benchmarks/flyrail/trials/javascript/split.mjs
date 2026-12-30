@@ -99,6 +99,11 @@ const site = {
     export const open = () => import('./lazy.js')`,
   'group/b.js': `export { n, inc } from './relay.js'`,
   'group/relay.js': `export { n, inc } from './shared.js'`,
+  'json/main.js': `import obj from './object.json'; import list from './list.json'
+    globalThis.jsonResult = [obj.label, Object.hasOwn(obj, '__proto__'), obj.__proto__, list[0], Object.is(list[1], -0)]`,
+  'json/object.json': '{"label":"café","__proto__":42}',
+  'json/list.json': '["example",-0]',
+  'json/bad.json': '[1,]',
   'effects/main.js': `import './before.js'; import './common.js'; import './after.js'`,
   'effects/before.js': `evaluations.push('before')`,
   'effects/common.js': `evaluations.push('common')`,
@@ -645,6 +650,15 @@ try {
   mapped()
   browser = await chromium.launch()
   await grouped(browser)
+  for (const mode of ['group', 'split']) {
+    const dir = directory(`json-${mode}`)
+    const args = mode === 'group' ? [dir, 'json/main.js'] : ['json/main.js', dir]
+    execFileSync(bin, [mode, join(base, 'site/config.json'), ...args])
+    await visit(browser, splitLoader(dir), 'json/main.js', async page => {
+      assert.deepEqual(await page.evaluate(() => globalThis.jsonResult), ['café', true, 42, 'example', true])
+    })
+  }
+  assert.match(compile('module', 'json/bad.json', directory('invalid-json')).stderr, /bad.json.*line 1/)
   const effects = directory('effects')
   execFileSync(bin, ['group', join(base, 'site/config.json'), effects, 'effects/main.js', 'effects/other.js'])
   await visit(browser, splitLoader(effects), 'effects/main.js', async page => {
