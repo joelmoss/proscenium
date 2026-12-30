@@ -138,6 +138,12 @@ const site = {
     function numeric() { if (process.env.NODE_ENV === 'production') { return 1 } return 2 }
     function flag() { if (process.env.NODE_ENV !== 'production') { return true } return false }
     globalThis.guards = [numeric(), flag()]
+    function kept() { function unused() { return process.env.NODE_ENV } return 1 }
+    globalThis.erased = [false && proscenium.env.LABEL, true || process.env.NODE_ENV, kept()]
+    const scoped = proscenium => proscenium.env.LABEL
+    globalThis.constants = [proscenium.env.RAILS_ENV, proscenium.env.NODE_ENV,
+      proscenium.env.PRECOMPILED, proscenium.env.LABEL, proscenium.env.MISSING === undefined,
+      scoped({env: {LABEL: 'local'}})]
     globalThis.modes = [process.env.NODE_ENV, local({env:{NODE_ENV:'local'}}), 'process.env.NODE_ENV']`,
   'order/view.jsx': `import './blue.css'; export const view = <aside/>`,
   'order/red.css': 'body {color:red}',
@@ -212,8 +218,8 @@ for (const [path, content] of Object.entries(site)) {
 }
 writeFileSync(join(base, 'outside.js'), 'export default 1')
 
-function compile(mode, logical, dir) {
-  const result = spawnSync(bin, [mode, join(base, 'site/config.json'), logical, dir], { encoding: 'utf8', timeout: 30_000 })
+function compile(mode, logical, dir, config = join(base, 'site/config.json')) {
+  const result = spawnSync(bin, [mode, config, logical, dir], { encoding: 'utf8', timeout: 30_000 })
   if (result.error) throw result.error
   assert.equal(result.signal, null, `${mode} ${logical} stopped`)
   return result
@@ -240,13 +246,13 @@ function splitLoader(dir) {
   return pathname => existsSync(join(dir, pathname)) ? readFileSync(join(dir, pathname), 'utf8') : undefined
 }
 
-function demandLoader(dir) {
+function demandLoader(dir, config) {
   const compiled = new Map()
   const failures = []
   function load(pathname) {
     if (!compiled.has(pathname)) {
       const logical = pathname.slice('/_flyrail/'.length, -'.mjs'.length)
-      const result = compile('module', logical, dir)
+      const result = compile('module', logical, dir, config)
       if (result.status !== 0) {
         failures.push({ logical, stderr: result.stderr })
         return
@@ -691,17 +697,27 @@ try {
     }
   }
   const orderConfig = join(base, 'site/order.json')
-  writeFileSync(orderConfig, JSON.stringify({root: '.', environment: 'production', aliases: {'react/jsx-runtime': '/order/runtime.js'}}))
-  for (const mode of ['group', 'split']) {
+  const label = 'a "quote"\n\\path ${literal}'
+  for (const mode of ['group', 'split', 'module']) {
+    writeFileSync(orderConfig, JSON.stringify({
+      root: '.', environment: 'production', aliases: {'react/jsx-runtime': '/order/runtime.js'},
+      env_vars: {LABEL: label}, precompiled: mode === 'group'
+    }))
     const dir = directory(`order-${mode}`)
-    const args = mode === 'group' ? [dir, 'order/main.js'] : ['order/main.js', dir]
-    execFileSync(bin, [mode, orderConfig, ...args])
-    for (const file of list(dir)) {
-      assert.doesNotMatch(readFileSync(join(dir, file), 'utf8'), /deadGuardMarker/)
+    if (mode !== 'module') {
+      const args = mode === 'group' ? [dir, 'order/main.js'] : ['order/main.js', dir]
+      execFileSync(bin, [mode, orderConfig, ...args])
     }
-    await visit(browser, splitLoader(dir), 'order/main.js', async page => {
+    const load = mode === 'module' ? demandLoader(dir, orderConfig).load : splitLoader(dir)
+    await visit(browser, load, 'order/main.js', async page => {
+      for (const file of list(dir)) {
+        assert.doesNotMatch(readFileSync(join(dir, file), 'utf8'), /deadGuardMarker/)
+      }
       assert.deepEqual(await page.evaluate(() => globalThis.modes), ['production', 'local', 'process.env.NODE_ENV'])
       assert.deepEqual(await page.evaluate(() => globalThis.guards), [1, false])
+      assert.deepEqual(await page.evaluate(() => globalThis.erased), [false, true, 1])
+      assert.deepEqual(await page.evaluate(() => globalThis.constants),
+        ['production', 'production', mode === 'group', label, true, 'local'])
       assert.equal(await page.evaluate(() => globalThis.liveGuard && globalThis.hoisted.every(x => x === undefined)), true)
       assert.equal(await page.evaluate(() => globalThis.seen), 'rgb(255, 0, 0)')
       assert.equal(await color(page), 'rgb(0, 0, 255)')

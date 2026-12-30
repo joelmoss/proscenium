@@ -83,7 +83,7 @@ impl Cache {
         let mut unit = flyrail::link_group(
             &input.source,
             input.path.ends_with(".jsx"),
-            Some(&project.config.environment),
+            Some(project.config.environment()),
             maps,
             |request| {
                 let Source::File(file) = source else {
@@ -363,7 +363,7 @@ fn link(
             let mut unit = flyrail::link_group(
                 &input.source,
                 input.path.ends_with(".jsx.mjs"),
-                Some(&config.environment),
+                Some(config.environment()),
                 config.source_maps && node.file.authored(),
                 |_| Ok(urls.next().unwrap().clone()),
             )?;

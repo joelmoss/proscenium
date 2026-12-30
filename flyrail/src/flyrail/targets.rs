@@ -240,6 +240,12 @@ impl<'a> Parser<'a> {
         {
             plan.finish_group(mark, count == 1 && single == Jsx, count == 1);
         }
+        if !asynchronous
+            && matches!(self.lex.token, "." | "?." | "[" | ")")
+            && let Some(plan) = &mut self.lex.plan
+        {
+            plan.accessed_group(mark);
+        }
         Ok(if count == 1 && !asynchronous {
             single.grouped()
         } else {

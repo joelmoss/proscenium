@@ -299,7 +299,7 @@ impl Project<'_> {
         flyrail::native(
             &input.source,
             input.path.ends_with(".jsx"),
-            &self.config.environment,
+            self.config.environment(),
             |request| self.resolve_request(file, request, &mut enqueue, &mut requests),
             locations,
         )

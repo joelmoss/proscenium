@@ -13,7 +13,7 @@ module Proscenium
         end
 
         config = Proscenium.config
-        compiler = Flyrail.compiler
+        compiler = Flyrail.compiler(precompiled: true)
         entries = config.precompile.flat_map do |pattern|
           Dir.glob(pattern, base: Rails.root).map { "/#{it.delete_prefix('./')}" }
         end.uniq

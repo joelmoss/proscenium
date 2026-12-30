@@ -6,9 +6,11 @@ use crate::sourcemap::RENAMED;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write;
+mod environment;
 mod names;
 mod optimize;
 mod syntax;
+pub(crate) use environment::Environment;
 use names::Bindings;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,6 +82,7 @@ const SPECIFIER: u16 = 2048;
 const TEMPLATE_CONST: u16 = 4096;
 const TEMPLATE_IMPORT: u16 = 8192;
 const ENV_TARGET: u16 = 16384;
+const GROUP: u16 = 32768;
 const COMPUTED: &str = "computed dynamic import needs a known module URL";
 const RUNTIME: [&str; 3] = ["*jsx*", "*jsxs*", "*Fragment*"];
 
@@ -377,39 +380,6 @@ impl<'a> Plan<'a> {
             }
         }
         Ok(self.render(true, locations, &mut Sites::default(), &mut []))
-    }
-
-    // Resolve first: an import, parameter or hoisted local called process is not the
-    // browser environment. Preserve token indices for import patches and source maps.
-    pub(crate) fn define_environment(&mut self, environment: &str) -> Result<(), String> {
-        if !self.source.contains("NODE_ENV") {
-            return Ok(());
-        }
-        for i in 0..self.tokens.len().saturating_sub(4) {
-            let chain = &mut self.tokens[i..i + 5];
-            if chain[0].scope != 0
-                || chain[0].role != Role::Reference
-                || !chain
-                    .iter()
-                    .zip(["process", ".", "env", ".", "NODE_ENV"])
-                    .all(|(token, name)| matches!(token.text, Text::Source(text) if text == name))
-            {
-                continue;
-            }
-            if chain[4].flags & ENV_TARGET != 0 {
-                return Err(format!(
-                    "cannot write process.env.NODE_ENV at byte {}",
-                    chain[0].offset
-                ));
-            }
-            chain[0].text = Text::Quoted(Cow::Owned(environment.to_owned()));
-            chain[0].flags |= chain[4].flags & SEMICOLON;
-            for token in &mut chain[1..] {
-                token.flags |= OMIT;
-            }
-        }
-        self.fold_environment_guards(environment);
-        Ok(())
     }
 
     pub fn into_buffer(mut self) -> TokenBuffer<'a> {

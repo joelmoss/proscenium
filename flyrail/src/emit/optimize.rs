@@ -65,34 +65,9 @@ impl Token<'_> {
 }
 
 impl<'a> Plan<'a> {
-    // The parser knows which operand is written, but only resolution can tell whether
-    // process is global. Keep the marker on the property until both facts are known.
-    pub fn environment_target(&mut self, start: usize, pattern: bool) {
-        let tokens = &mut self.tokens[start..];
-        if pattern {
-            for i in 0..tokens.len() {
-                if matches!(tokens[i].text, Text::Source("NODE_ENV"))
-                    && tokens[i + 1..]
-                        .iter()
-                        .find(|t| !matches!(t.text, Text::Source(")")))
-                        .is_none_or(|t| matches!(t.text, Text::Source("," | "}" | "]" | "=")))
-                {
-                    tokens[i].flags |= super::ENV_TARGET;
-                }
-            }
-        } else if let Some(last) = tokens
-            .iter_mut()
-            .rev()
-            .find(|t| !matches!(t.text, Text::Source(")")))
-            && matches!(last.text, Text::Source("NODE_ENV"))
-        {
-            last.flags |= super::ENV_TARGET;
-        }
-    }
-
     pub fn environment_guard(&mut self, start: usize) {
         if (self.native || self.passes.fold)
-            && matches!(self.tokens[start + 2].text, Text::Source("process"))
+            && self.tokens[start + 2].environment_root()
             && matches!(self.tokens[start + 7].text, Text::Source("===" | "!=="))
             && matches!(self.tokens[start + 10].text, Text::Source("{"))
         {
@@ -102,16 +77,16 @@ impl<'a> Plan<'a> {
 
     // Only a complete, braced if without an else in a statement list. Keep the scope
     // (and avoid introducing a directive); a dead var still hoists outside its block.
-    pub(super) fn fold_environment_guards(&mut self, environment: &str) {
+    pub(super) fn fold_environment_guards(&mut self) {
         for range in &self.guards {
             let tokens = &mut self.tokens[range.clone()];
             // A pair of returns may already have replaced the entire if with one expression.
-            if tokens[0].flags & OMIT != 0
-                || !matches!(tokens[0].text, Text::Source("if"))
-                || !matches!(tokens[2].text, Text::Quoted(_))
-            {
+            if tokens[0].flags & OMIT != 0 || !matches!(tokens[0].text, Text::Source("if")) {
                 continue;
             }
+            let Text::Quoted(actual) = &tokens[2].text else {
+                continue;
+            };
             let Text::Source(literal) = tokens[8].text else {
                 continue;
             };
@@ -122,7 +97,7 @@ impl<'a> Plan<'a> {
                 continue;
             }
             let equal = matches!(tokens[7].text, Text::Source("==="));
-            if (value == environment) == equal {
+            if (value == actual) == equal {
                 for token in &mut tokens[..10] {
                     token.flags |= OMIT;
                 }

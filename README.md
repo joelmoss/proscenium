@@ -446,6 +446,12 @@ The `RAILS_ENV` and `NODE_ENV` environment variables will always automatically b
 
 In addition to this, Proscenium also provides a `process.env.NODE_ENV` variable, which is set to the same value as `proscenium.env.RAILS_ENV`. It is provided to support the community's existing tooling, which often relies on this variable.
 
+With Flyrail, all three names use the Rails environment, including `test`. Use
+`proscenium.env.PRECOMPILED` to distinguish published assets (`true`) from assets compiled on
+demand (`false`). Use direct property access such as `proscenium.env.PUBLIC_API_URL`. Flyrail
+substitutes `undefined` for a missing or undeclared name and does not expose an environment object.
+Restart the Rails process after changing the list or its values.
+
 Environment variables are particularly powerful in aiding [tree shaking](#tree-shaking).
 
 ```js
@@ -572,6 +578,10 @@ config.proscenium.code_splitting = false
 ```
 
 ### `__filename` and `__dirname`
+
+These constants are available only with the esbuild backend. Flyrail does not inject them.
+Use explicit names for components whose identity must match the server's HTML. `import.meta.url`
+identifies the served module, which can contain several source files in production.
 
 Proscenium provides Node.js-style `__filename` and `__dirname` constants in your JavaScript and TypeScript files. These are replaced at build time with the root-relative path of the current file and its directory respectively.
 

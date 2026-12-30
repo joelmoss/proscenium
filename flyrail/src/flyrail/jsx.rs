@@ -157,8 +157,11 @@ impl<'a> Parser<'a> {
                 let root = name.split('.').next().unwrap();
                 plan.push(Text::Source(root), "", name_at);
                 plan.role(Role::Reference);
-                if name != root {
-                    plan.generated(&name[root.len()..], name_at + root.len());
+                let mut at = name_at + root.len();
+                for part in name.split('.').skip(1) {
+                    plan.push(Text::Source("."), "", at);
+                    plan.push(Text::Source(part), "", at + 1);
+                    at += 1 + part.len();
                 }
             }
             plan.generated(", {", offset);

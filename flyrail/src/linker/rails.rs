@@ -1,7 +1,7 @@
 //! Opt-in file trial. Resolve each edge once, before the ordinary static linker sees it.
 pub(crate) mod split;
 use super::{Input, Unit, assemble_ordered, flyrail};
-use crate::{contexts::Contexts, styles};
+use crate::{contexts::Contexts, emit::Environment, styles};
 use oxc_resolver::{ResolveOptions, Resolver};
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -22,6 +22,10 @@ struct Config {
     #[serde(default = "development")]
     environment: String,
     #[serde(default)]
+    env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    precompiled: bool,
+    #[serde(default)]
     project_root: PathBuf,
     #[serde(default)]
     external: Vec<String>,
@@ -33,6 +37,16 @@ struct Config {
     conditions: Vec<String>,
     #[serde(default)]
     contexts: BTreeMap<String, PathBuf>,
+}
+
+impl Config {
+    fn environment(&self) -> Environment<'_> {
+        Environment {
+            name: &self.environment,
+            vars: &self.env_vars,
+            precompiled: self.precompiled,
+        }
+    }
 }
 
 fn development() -> String {
@@ -267,7 +281,7 @@ impl Project<'_> {
         let mut unit = flyrail::link_group(
             &source,
             path.ends_with(".jsx"),
-            Some(&self.config.environment),
+            Some(self.config.environment()),
             path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".jsx"),
             |_| Err("only static ES module dependencies can be bundled".into()),
         )

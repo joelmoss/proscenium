@@ -82,6 +82,25 @@ module Proscenium
     def root
       Railtie.root
     end
+
+    # The environment variable names declared in `config.proscenium.env_vars`.
+    #
+    # Each name becomes the constant `proscenium.env.<NAME>`, so one that is not a JS identifier
+    # would fail every build, or with a dot define a nested path. Checked whether or not the
+    # variable is set, so a bad name fails the first build everywhere, not only where it is set.
+    #
+    # Only the ASCII rules are checked, on the raw bytes: Ruby's Unicode tables differ from the
+    # compiler's by Ruby version, so non-ASCII characters are left for the compiler to judge, and
+    # the bytes cannot raise an encoding error. An empty name passes, and `ENV.slice` drops it.
+    def env_var_names
+      names = Array(config.env_vars).map(&:to_s)
+      if (invalid = names.select { |name| name.b.match?(/\A\d|[^\w$\x80-\xff]/n) }).any?
+        raise ArgumentError, 'config.proscenium.env_vars must be JavaScript identifiers, but got ' \
+                             "#{invalid.map(&:inspect).join(', ')}"
+      end
+
+      names
+    end
   end
 end
 

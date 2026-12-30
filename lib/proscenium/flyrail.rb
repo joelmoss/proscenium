@@ -49,31 +49,42 @@ module Proscenium
       raise Builder::BuildError.new(path, e.message)
     end
 
-    def compiler
+    # `precompiled` is the value of `proscenium.env.PRECOMPILED`, so it is part of the snapshot.
+    def compiler(precompiled: false)
       reason = Builder.refusal
       raise Compiler::Failure, reason if reason
 
       generation = Resolver.generation
       LOCK.synchronize do
-        unless @compiler && @generation == generation
+        unless @compiler && @generation == generation && @precompiled == precompiled
           Compiler.load_library(Proscenium.config.flyrail_library) unless @compiler
-          @compiler = Compiler.new(configuration(generation))
+          @compiler = Compiler.new(configuration(generation, precompiled:))
           @generation = generation
+          @precompiled = precompiled
         end
         @compiler
       end
     end
 
-    def configuration(generation)
+    def configuration(generation, precompiled: false)
       project = Contexts::Map.project_root
-      environment = Rails.env.production? ? 'production' : 'development'
+      environment = Rails.env.to_s
       JSON.generate(root: Rails.root.to_s, project_root: project, gems: BundledGems.paths,
                     contexts: Contexts::Map.config(project, generation).fetch(:DependencyContexts),
-                    environment:, conditions: [environment],
+                    environment:, conditions: [environment], env_vars:, precompiled:,
                     relative_modules: Rails.env.production?,
                     source_maps: Rails.env.production? && Proscenium.config.flyrail_source_maps,
                     signing_key: Rails.env.production? ? nil : key,
                     aliases: Proscenium.config.aliases, external: Proscenium.config.external.to_a)
+    end
+
+    # The app's declared variables that are set. The compiler defines the built-in names itself,
+    # from `environment` and `precompiled`. Under LANG=C, Ruby tags a non-ASCII value as binary,
+    # which JSON cannot encode.
+    def env_vars
+      ENV.slice(*Proscenium.env_var_names)
+         .except(*DEFAULT_ENV_VARS, 'PRECOMPILED')
+         .transform_values { it.dup.force_encoding(Encoding::UTF_8) }
     end
   end
 end

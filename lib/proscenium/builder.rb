@@ -318,20 +318,8 @@ module Proscenium
 
     # Build the ENV variables as determined by `Proscenium.config.env_vars` and
     # `Proscenium::DEFAULT_ENV_VARS` to pass to esbuild.
-    #
-    # Each name becomes the esbuild define `proscenium.env.<NAME>`, so one that is not a JS
-    # identifier would fail every build, or with a dot define a nested path. Checked whether or not
-    # the variable is set, so a bad name fails the first build everywhere, not only where it is set.
-    #
-    # Only the ASCII rules are checked, on the raw bytes: Ruby's Unicode tables differ from
-    # esbuild's by Ruby version, so non-ASCII characters are left for esbuild to judge, and the
-    # bytes cannot raise an encoding error. An empty name passes, and `ENV.slice` drops it.
     def env_vars
-      names = Array(Proscenium.config.env_vars).map(&:to_s)
-      if (invalid = names.select { |name| name.b.match?(/\A\d|[^\w$\x80-\xff]/n) }).any?
-        raise ArgumentError, 'config.proscenium.env_vars must be JavaScript identifiers, but got ' \
-                             "#{invalid.map(&:inspect).join(', ')}"
-      end
+      names = Proscenium.env_var_names
 
       ENV['NODE_ENV'] = ENV.fetch('RAILS_ENV', nil)
       ENV.slice(*Proscenium::DEFAULT_ENV_VARS, *names)

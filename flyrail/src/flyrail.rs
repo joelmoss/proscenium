@@ -1,6 +1,6 @@
 // Parser trial: can we discover dependencies in one pass without retaining an AST?
 use crate::Edge;
-use crate::emit::{Plan, Role, Text, TokenBuffer};
+use crate::emit::{Environment, Plan, Role, Text, TokenBuffer};
 mod jsx;
 mod members;
 mod modules;
@@ -47,15 +47,7 @@ impl<'a> Batch<'a> {
 }
 
 pub fn link(source: &str, jsx: bool) -> Result<crate::linker::Unit> {
-    link_with_env(source, jsx, None)
-}
-
-pub(crate) fn link_with_env(
-    source: &str,
-    jsx: bool,
-    environment: Option<&str>,
-) -> Result<crate::linker::Unit> {
-    link_group(source, jsx, environment, true, |_| {
+    link_group(source, jsx, None, true, |_| {
         Err("only static ES module dependencies can be bundled".into())
     })
 }
@@ -63,7 +55,7 @@ pub(crate) fn link_with_env(
 pub(crate) fn link_group(
     source: &str,
     jsx: bool,
-    environment: Option<&str>,
+    environment: Option<Environment<'_>>,
     maps: bool,
     resolve: impl FnMut(&str) -> Result<String>,
 ) -> Result<crate::linker::Unit> {
@@ -88,7 +80,7 @@ pub(crate) fn link_group(
 pub(crate) fn native(
     source: &str,
     jsx: bool,
-    environment: &str,
+    environment: Environment<'_>,
     resolve: impl FnMut(crate::emit::Request<'_>) -> Result<String>,
     locations: Option<&mut Vec<[usize; 2]>>,
 ) -> Result<String> {

@@ -55,7 +55,7 @@ impl Project<'_> {
         let result = flyrail::native(
             &input.source,
             jsx,
-            &self.config.environment,
+            self.config.environment(),
             |request| {
                 self.resolve_request(file, request, &mut enqueue, &mut None)
                     .or_else(|error| {
