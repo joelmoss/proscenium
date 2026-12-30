@@ -67,6 +67,130 @@ fn joins_stylesheets_the_same_way_cold_and_warm() {
 }
 
 #[test]
+fn css_imports_use_the_importers_package_context_and_logical_path() {
+    let dir = Dir::new(
+        "css-context",
+        &[
+            ("app/index.js", "import 'theme'"),
+            (
+                "app/main.css",
+                "@import 'palette'; @import 'kit'; .card{@mixin ring from url('@rubygems/ui/ring')}",
+            ),
+            ("app/node_modules/palette/index.css", ".app{color:blue}"),
+            ("app/.proscenium/packages/ui/package.json", "{}"),
+            (
+                "app/.proscenium/packages/ui/node_modules/palette/package.json",
+                r#"{"exports":{"style":"./tokens.css","default":"./script.js"}}"#,
+            ),
+            (
+                "app/.proscenium/packages/ui/node_modules/palette/tokens.css",
+                ".gem{color:red}",
+            ),
+            (
+                "ui/theme/index.css",
+                "@import 'palette'; .icon{background:url(./icon.svg)}",
+            ),
+            ("ui/ring.css", "@define-mixin ring {outline:solid}"),
+        ],
+    );
+    for published in [false, true] {
+        let config = serde_json::json!({
+            "root": "app",
+            "relative_modules": published,
+            "gems": {"ui": "../ui"},
+            "contexts": {"ui": ".proscenium/packages/ui"},
+            "aliases": {"theme": "/main.css", "kit": "@rubygems/ui/theme"}
+        });
+        let snap = Snapshot::from_json(config.to_string().as_bytes(), &dir.0).unwrap();
+        let sheet = mapped(&snap, "/index.js", true);
+        assert!(
+            sheet.code.starts_with(".app{color:blue}.gem{color:red}"),
+            "{}",
+            sheet.code
+        );
+        assert!(
+            sheet
+                .code
+                .contains("/node_modules/@rubygems/ui/theme/icon.svg")
+        );
+        assert!(sheet.code.contains(".card{outline:solid}"));
+        let map: serde_json::Value = serde_json::from_str(sheet.map.as_ref().unwrap()).unwrap();
+        let sources = map["sources"].as_array().unwrap();
+        for logical in [
+            "/node_modules/palette/index.css",
+            "/node_modules/@rubygems/ui/theme/index.css",
+            "/.proscenium/packages/ui/node_modules/palette/tokens.css",
+            "/node_modules/@rubygems/ui/ring.css",
+        ] {
+            assert!(sources.iter().any(|s| s == logical), "{sources:?}");
+        }
+        assert_eq!(sheet.code.trim(), plain(&snap, "/main.css").trim());
+    }
+}
+
+#[test]
+fn explicit_gem_imports_do_not_allow_relative_traversal() {
+    let dir = Dir::new(
+        "css-containment",
+        &[
+            ("app/main.css", "@import '@rubygems/ui/base';"),
+            ("ui/base.css", "@import '../private.css';"),
+            ("private.css", ".private{display:block}"),
+        ],
+    );
+    let snap = Snapshot::from_json(br#"{"root":"app","gems":{"ui":"../ui"}}"#, &dir.0).unwrap();
+    let project = snap.project().unwrap();
+    let root = project.entry("/main.css").unwrap();
+    let error = project.sheet(root, &snap.sheets).unwrap_err();
+    assert!(
+        error.contains("private.css") || error.contains("outside"),
+        "{error}"
+    );
+}
+
+#[test]
+fn configured_css_externals_stay_in_the_browser() {
+    let dir = Dir::new(
+        "css-external",
+        &[("main.css", "@import '/vendor/brand.css' print;")],
+    );
+    let snap = Snapshot::from_json(br#"{"root":".","external":["/vendor/*"]}"#, &dir.0).unwrap();
+    let css = plain(&snap, "/main.css");
+    assert!(css.contains("@import") && css.contains("/vendor/brand.css") && css.contains("print"));
+}
+
+#[test]
+fn warm_css_resolution_tracks_higher_priority_files_and_package_metadata() {
+    let dir = Dir::new(
+        "css-precedence",
+        &[
+            ("main.css", "@import './theme'; @import 'palette';"),
+            ("theme/index.css", ".index{color:red}"),
+            (
+                "node_modules/palette/package.json",
+                r#"{"style":"./a.css"}"#,
+            ),
+            ("node_modules/palette/a.css", ".a{color:red}"),
+            ("node_modules/palette/b.css", ".b{color:green}"),
+        ],
+    );
+    let snap = snapshot(&dir, false);
+    let before = plain(&snap, "/main.css");
+    assert!(
+        before.contains(".index{") && before.contains(".a{"),
+        "{before}"
+    );
+    dir.write("theme.css", ".file{color:blue}");
+    dir.write(
+        "node_modules/palette/package.json",
+        r#"{"style":"./b.css"}"#,
+    );
+    let after = plain(&snap, "/main.css");
+    assert!(after.contains(".file{") && after.contains(".b{"), "{after}");
+    assert_eq!(after, plain(&snapshot(&dir, false), "/main.css"));
+}
+
+#[test]
 fn only_a_standalone_production_stylesheet_omits_the_last_newline() {
     let dir = Dir::new(
         "newline",

@@ -1,4 +1,5 @@
-use super::{Sheet, Style, Trace, compile};
+use super::{Resolver, Sheet, Style, Trace, compile_resolved, join, parent, rebase};
+use crate::inputs::Inputs;
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -18,7 +19,9 @@ impl Dir {
     }
 
     pub(crate) fn write(&self, file: &str, text: &str) {
-        fs::write(self.0.join(file), text).unwrap();
+        let path = self.0.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
     }
 
     fn compile(&self, file: &str, trace: Trace) -> Style {
@@ -26,15 +29,30 @@ impl Dir {
     }
 
     fn try_compile(&self, file: &str, trace: Trace) -> Result<Style, String> {
-        let path = self.0.join(file);
-        let source = fs::read_to_string(&path).unwrap();
+        let source = fs::read_to_string(self.0.join(file)).unwrap();
         let logical = format!("/{file}");
         let inputs = Default::default();
-        compile(&path, &logical, &source, &self.0, &self.0, &inputs, trace).map(|(_, style)| style)
+        compile_resolved(self, &logical, &source, &self.0, &inputs, trace).map(|(_, style)| style)
     }
 
     fn sheet(&self, file: &str) -> Sheet {
         Sheet::new(&[&self.compile(file, Trace::Origins)], true, true).unwrap()
+    }
+}
+
+/// Finds relative files only. Rails resolution has its own tests.
+impl Resolver for Dir {
+    fn resolve(&self, importer: &str, request: &str, _: &Inputs) -> Result<String, String> {
+        let file = join(parent(importer), request).ok_or("outside the directory")?;
+        Ok(format!("/{file}"))
+    }
+
+    fn path(&self, logical: &str) -> Result<PathBuf, String> {
+        Ok(self.0.join(&logical[1..]))
+    }
+
+    fn external(&self, request: &str) -> bool {
+        request.ends_with("external.css")
     }
 }
 
@@ -305,6 +323,10 @@ fn keeps_external_imports_that_lead() {
              @import '//x.test/b.css';@layer d;.a{color:red}",
         ),
         (
+            "@import '/external.css' print; .a{color:red}",
+            "@import '/external.css' print;.a{color:red}",
+        ),
+        (
             "@import './empty.css'; @import './fonts.css'; @import 'https://x.test/c.css';\
              @import './base.css';",
             "@import url(https://x.test/a;b.css) print;@import 'https://x.test/c.css';\
@@ -356,6 +378,48 @@ fn rejects_external_imports_that_browsers_would_ignore() {
     dir.write("a.css", "@media print{@import './base.css';}");
     let error = dir.try_compile("a.css", Trace::Skip).err().unwrap();
     assert!(error.contains("not at the top level"), "{error}");
+}
+
+#[test]
+fn rejects_a_configured_external_import_that_is_not_a_root_url() {
+    let dir = Dir::new("external", &[]);
+    for request in ["./external.css", "external.css"] {
+        dir.write("a.css", &format!("@import '{request}';"));
+        let error = dir.try_compile("a.css", Trace::Skip).err().expect(request);
+        assert!(error.contains("must use a root URL"), "{error}");
+    }
+}
+
+#[test]
+fn rebased_urls_stay_inside_the_root_of_their_file() {
+    for (file, url, expected) in [
+        ("/a/b.css", "../c.png?d#e", Some("/c.png?d#e")),
+        ("/a/b.css", "../../c.png", None),
+        (
+            "/node_modules/@rubygems/gem/a/b.css",
+            "../c.png",
+            Some("/node_modules/@rubygems/gem/c.png"),
+        ),
+        (
+            "/node_modules/@rubygems/gem/a/b.css",
+            "../../other/c.png",
+            None,
+        ),
+        (
+            "/node_modules/@rubygems/gem/b.css",
+            "%2e%2e/other/c.png",
+            None,
+        ),
+        (
+            "/@project/node_modules/p/b.css",
+            "../q/c.png",
+            Some("/@project/node_modules/q/c.png"),
+        ),
+        ("/@project/node_modules/p/b.css", "../../../c.png", None),
+        ("/a/b.css", "/c.png", Some("/c.png")),
+    ] {
+        assert_eq!(rebase(file, url).ok().as_deref(), expected, "{file} {url}");
+    }
 }
 
 #[test]

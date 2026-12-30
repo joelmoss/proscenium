@@ -17,6 +17,10 @@ struct Tracked {
 }
 
 impl Inputs {
+    pub(crate) fn is_recording(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub(crate) fn recording() -> Self {
         Self(Some(Mutex::default()))
     }

@@ -1,4 +1,4 @@
-//! Native CSS compilation. All file access stays inside the originating Rails app or gem.
+//! Native CSS compilation. A `Resolver` finds every file, and decides which may be read.
 mod compiler;
 mod mixins;
 mod origins;
@@ -16,7 +16,6 @@ use origins::Origins;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::fmt::Write;
-use std::io;
 use std::path::{Path, PathBuf};
 
 /// What to record about the source of a stylesheet, beyond its CSS.
@@ -92,46 +91,46 @@ pub(crate) fn concat<'a>(
     Ok(code)
 }
 
-/// Compiles the stylesheet at `path` to a JS facade and the CSS to serve with it.
+/// Finds the files that a stylesheet names. An ID is a served URL path that starts with a slash, and
+/// each file has only one.
+pub(crate) trait Resolver {
+    /// The ID of the file that `request` names, as written in the stylesheet `importer`.
+    ///
+    /// A request without a leading `./` can name a file beside `importer`, or one in a package. Every
+    /// path that decides the result is tracked in `inputs`, including those that are missing. Fails
+    /// if the file is outside the roots that may be served.
+    fn resolve(&self, importer: &str, request: &str, inputs: &Inputs) -> Result<String, String>;
+
+    /// The canonical path of the file with this ID.
+    fn path(&self, logical: &str) -> Result<PathBuf, String>;
+
+    /// Whether the app is configured to leave `request` for the browser to load.
+    fn external(&self, request: &str) -> bool;
+}
+
+/// Compiles the stylesheet with the ID `logical` to a JS facade and the CSS to serve with it.
 ///
-/// `root` is the absolute path of the app or gem that contains `path`; nothing outside it is read.
-/// `logical` is the served URL path, and ends with the path of the file from `root`.
-/// The caller tracks `path` in `inputs` before it reads `source`. Everything else is tracked here.
-pub(crate) fn compile(
-    path: &Path,
+/// `app` is the canonical path of the Rails root. The caller tracks the stylesheet in `inputs` before
+/// it reads `source`. Everything else is tracked here or by `resolver`.
+pub(crate) fn compile_resolved(
+    resolver: &dyn Resolver,
     logical: &str,
     source: &str,
-    root: &Path,
     app: &Path,
     inputs: &Inputs,
     trace: Trace,
 ) -> Result<(String, Style), String> {
-    let describe = |error: io::Error| format!("{logical}: {error}");
-    let real_root = root.canonicalize().map_err(describe)?;
-    let real = path.canonicalize().map_err(describe)?;
-    let file = relative(&real_root, &real).map_err(describe)?;
-    let prefix = logical
-        .trim_start_matches('/')
-        .strip_suffix(file.as_str())
-        .filter(|prefix| prefix.is_empty() || prefix.ends_with('/'))
-        .filter(|prefix| !prefix.split('/').any(|part| part == ".."))
-        .ok_or_else(|| format!("{logical}: is not a URL path ending in {file}"))?;
-
     let files = Files {
+        resolver,
         app,
-        root,
-        real_root,
-        prefix,
         inputs,
     };
-    compiler::compile(&files, &file, source, trace).map_err(|e| format!("{logical}: {e}"))
+    compiler::compile(&files, logical, source, trace).map_err(|e| format!("{logical}: {e}"))
 }
 
 struct Files<'s> {
+    resolver: &'s dyn Resolver,
     app: &'s Path,
-    root: &'s Path,
-    real_root: PathBuf,
-    prefix: &'s str,
     inputs: &'s Inputs,
 }
 
@@ -140,69 +139,20 @@ impl Files<'_> {
         if !file.ends_with(".css") {
             return Err(format!("expected a stylesheet, got {file:?}"));
         }
-        let path = self.real_root.join(file);
+        let path = self.resolver.path(file)?;
         self.inputs.track(&path);
         std::fs::read_to_string(path).map_err(|error| format!("{file}: {error}"))
     }
 
-    fn resolve(&self, importer: &str, specifier: &str) -> Result<String, String> {
-        self.resolve_file(importer, specifier)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("could not resolve {specifier:?} from {importer}"))
-    }
-
-    fn resolve_file(&self, importer: &str, specifier: &str) -> io::Result<Option<String>> {
-        if let Some(served) = specifier.strip_prefix('/') {
-            let inside = served
-                .strip_prefix(self.prefix)
-                .ok_or_else(|| outside(specifier))?;
-            self.locate("", inside)
-        } else {
-            let directory = parent(importer);
-            match self.locate(directory, specifier)? {
-                None if !specifier.starts_with('.') => self.locate_package(directory, specifier),
-                found => Ok(found),
-            }
-        }
-    }
-
-    /// Finds a file inside the root. The path is checked before the file system sees it, and again
-    /// once symlinks are resolved.
-    fn locate(&self, directory: &str, specifier: &str) -> io::Result<Option<String>> {
-        let joined = join(directory, specifier).ok_or_else(|| outside(specifier))?;
-        let candidate = self.real_root.join(joined);
-        self.inputs.track(&candidate);
-        let real = match candidate.canonicalize() {
-            Ok(real) => real,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        let file = relative(&self.real_root, &real).map_err(|_| outside(specifier))?;
-        Ok(real.is_file().then_some(file))
-    }
-
-    fn locate_package(&self, from: &str, specifier: &str) -> io::Result<Option<String>> {
-        let mut directory = from;
-        loop {
-            let modules = format!("{directory}/node_modules");
-            let found = self.locate(&modules, specifier)?;
-            if found.is_some() || directory.is_empty() {
-                return Ok(found);
-            }
-            directory = parent(directory);
-        }
+    fn resolve(&self, importer: &str, request: &str) -> Result<String, String> {
+        self.resolver
+            .resolve(importer, request, self.inputs)
+            .map_err(|error| format!("could not resolve {request:?} from {importer}: {error}"))
     }
 
     /// Mirrors esbuild's `CssLocalHash` and `CssLocalAppendice`, which Proscenium joins with `_`.
-    fn suffix(&self, file: &str) -> String {
-        let absolute = self.root.join(file);
+    fn suffix(&self, file: &str) -> Result<String, String> {
+        let absolute = self.resolver.path(file)?;
         let slash = absolute
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/");
@@ -234,29 +184,47 @@ impl Files<'_> {
             '/' | '\\' | '.' => '-',
             _ => '_',
         }));
-        suffix
+        Ok(suffix)
     }
+}
 
-    /// Makes a URL relative to `file` absolute, as the CSS is served from another path.
-    fn rebase(&self, file: &str, url: &str) -> Result<String, String> {
-        // Browsers ignore these characters, so they must not hide a `..`.
-        let clean = url.trim().replace(['\t', '\n', '\r'], "");
-        if clean.is_empty() || clean.starts_with(['#', '/', '\\']) || is_external(&clean) {
-            return Ok(url.into());
-        }
-        let (path, tail) = clean.split_at(clean.find(['?', '#']).unwrap_or(clean.len()));
-        let file_url = encode(file, true);
-        let target = if path.is_empty() {
-            file_url
-        } else {
-            join(parent(&file_url), path).ok_or_else(|| format!("{file}: {}", outside(url)))?
-        };
-        Ok(format!(
-            "/{}{}{}",
-            encode(self.prefix, true),
-            encode(&target, false),
-            encode(tail, false)
-        ))
+/// Makes a URL relative to `file` absolute, as the CSS is served from another path.
+fn rebase(file: &str, url: &str) -> Result<String, String> {
+    // Browsers ignore these characters, so they must not hide a `..`.
+    let clean = url.trim().replace(['\t', '\n', '\r'], "");
+    if clean.is_empty() || clean.starts_with(['#', '/', '\\']) || is_external(&clean) {
+        return Ok(url.into());
+    }
+    let (path, tail) = clean.split_at(clean.find(['?', '#']).unwrap_or(clean.len()));
+    let (root, inside) = file.split_at(root_length(file));
+    let file_url = encode(inside, true);
+    let target = if path.is_empty() {
+        file_url
+    } else {
+        join(parent(&file_url), path)
+            .ok_or_else(|| format!("{file}: {url:?} is outside the containing app or gem"))?
+    };
+    Ok(format!(
+        "{}{}{}",
+        encode(root, true),
+        encode(&target, false),
+        encode(tail, false)
+    ))
+}
+
+/// The length of the start of an ID that stands for its app, gem or project root, with its slash.
+fn root_length(logical: &str) -> usize {
+    const GEMS: &str = "/node_modules/@rubygems/";
+    const PROJECT: &str = "/@project/";
+    if let Some((name, _)) = logical
+        .strip_prefix(GEMS)
+        .and_then(|rest| rest.split_once('/'))
+    {
+        GEMS.len() + name.len() + 1
+    } else if logical.starts_with(PROJECT) {
+        PROJECT.len()
+    } else {
+        1
     }
 }
 
@@ -292,23 +260,6 @@ fn facade(
          export default /*#__PURE__*/new Proxy({{{composed}}},{{get(t,p,r){{\
          return p in t||typeof p===\"symbol\"?Reflect.get(t,p,r):p+{suffix}}}}});\n"
     )
-}
-
-fn outside(specifier: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!("{specifier:?} is outside the containing app or gem"),
-    )
-}
-
-fn relative(root: &Path, file: &Path) -> io::Result<String> {
-    let inside = file
-        .strip_prefix(root)
-        .map_err(|_| outside(&file.to_string_lossy()))?;
-    inside
-        .to_str()
-        .map(|s| s.replace(std::path::MAIN_SEPARATOR, "/"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "path is not UTF-8"))
 }
 
 fn parent(path: &str) -> &str {

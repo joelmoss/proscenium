@@ -1,12 +1,15 @@
 //! Opt-in file trial. Resolve each edge once, before the ordinary static linker sees it.
 pub(crate) mod split;
 use super::{Input, Unit, assemble_ordered, flyrail};
-use crate::{contexts::Contexts, emit::Environment, styles};
-use oxc_resolver::{ResolveOptions, Resolver};
+use crate::{contexts::Contexts, emit::Environment, inputs::Inputs, styles};
+use oxc_resolver::{
+    Resolution, ResolveContext, ResolveError, ResolveOptions, Resolver, Restriction,
+};
 use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{error::Error, fs};
 
 #[derive(Deserialize)]
@@ -89,7 +92,7 @@ impl Snapshot {
             &config.root,
             &config.project_root,
             &config.gems,
-            std::mem::take(&mut config.contexts),
+            config.contexts.clone(),
         )?;
         config
             .conditions
@@ -150,16 +153,27 @@ impl Project<'_> {
     }
 
     fn locate(&self, importer: &Path, request: &str) -> Result<PathBuf, String> {
+        self.find(importer, request, None)
+    }
+
+    // `css` holds the inputs of the stylesheet that makes the request, and selects the CSS rules.
+    fn find(
+        &self,
+        importer: &Path,
+        request: &str,
+        css: Option<&Inputs>,
+    ) -> Result<PathBuf, String> {
         let config = &self.config;
+        let resolve = |base: &Path, request: &str| match css {
+            Some(inputs) => self.resolve_css(base, request, inputs),
+            None => self.resolver.resolve(base, request),
+        };
         // This trial measures the entire graph in one output. `unbundle:` is
         // a delivery instruction, not part of a package or filesystem name.
         let request = request.strip_prefix("unbundle:").unwrap_or(request);
         let relative = request.starts_with("./") || request.starts_with("../");
-        let target = if relative {
-            request
-        } else {
-            config.aliases.get(request).map_or(request, String::as_str)
-        };
+        let alias = (!relative).then(|| config.aliases.get(request)).flatten();
+        let target = alias.map_or(request, String::as_str);
         let target = target.strip_prefix("unbundle:").unwrap_or(target);
         let stripped = target.trim_start_matches('/');
         let gem = stripped
@@ -172,43 +186,56 @@ impl Project<'_> {
                 .gems
                 .get(name)
                 .ok_or_else(|| format!("unknown gem {name}"))?;
-            let found = self
-                .resolver
-                .resolve(root, &format!("./{rest}"))
-                .map_err(|e| e.to_string())?;
+            let found = resolve(root, &format!("./{rest}")).map_err(|e| e.to_string())?;
             if !found.path().starts_with(root) {
                 return Err(format!("outside gem {name}"));
             }
             found
         } else if let Some(path) = target.strip_prefix("/@project/") {
-            let found = self
-                .resolver
-                .resolve(&config.project_root, &format!("./{path}"))
-                .map_err(|e| e.to_string())?;
+            let found =
+                resolve(&config.project_root, &format!("./{path}")).map_err(|e| e.to_string())?;
             self.contexts
                 .project_modules(found.path())
                 .ok_or("outside project packages")?;
             found
         } else if target.starts_with('/') {
-            self.resolver
-                .resolve(&config.root, &format!("./{stripped}"))
-                .map_err(|e| e.to_string())?
+            resolve(&config.root, &format!("./{stripped}")).map_err(|e| e.to_string())?
         } else {
-            let (base, installed) =
-                if target.starts_with("./") || target.starts_with("../") || target.starts_with('#')
-                {
-                    (importer.parent().ok_or("missing importer directory")?, None)
+            let dir = importer.parent().ok_or("missing importer directory")?;
+            let relative = target.starts_with("./") || target.starts_with("../");
+            // In CSS, `a.css` is the file beside the importer, or else a package.
+            let beside = if css.is_none() || target.starts_with('#') {
+                None
+            } else if relative {
+                Some(resolve(dir, target).map_err(|e| e.to_string())?)
+            } else if alias.is_none() {
+                match resolve(dir, &format!("./{target}")) {
+                    Ok(found) => Some(found),
+                    Err(
+                        ResolveError::NotFound(_) | ResolveError::PackagePathNotExported { .. },
+                    ) => None,
+                    Err(error) => return Err(error.to_string()),
+                }
+            } else {
+                None
+            };
+            if let Some(found) = beside {
+                if !found.path().starts_with(self.identity(importer)?.0) {
+                    return Err("outside the containing app or gem".into());
+                }
+                found
+            } else {
+                let (base, installed) = if relative || target.starts_with('#') {
+                    (dir, None)
                 } else {
-                    self.contexts.package_base(importer, target)?
+                    self.contexts.package_base(importer, target, css)?
                 };
-            let found = self
-                .resolver
-                .resolve(base, target)
-                .map_err(|e| e.to_string())?;
-            if installed.is_some_and(|dir| !found.path().starts_with(dir)) {
-                return Err("resolved outside context package".into());
+                let found = resolve(base, target).map_err(|e| e.to_string())?;
+                if installed.is_some_and(|dir| !found.path().starts_with(dir)) {
+                    return Err("resolved outside context package".into());
+                }
+                found
             }
-            found
         };
         if result.query().is_some() || result.fragment().is_some() {
             return Err(format!("unsupported asset query: {request}"));
@@ -217,24 +244,73 @@ impl Project<'_> {
         let (_, logical) = self.identity(path)?;
         if let Some(alias) = config.aliases.get(&logical) {
             let alias = alias.strip_prefix("unbundle:").unwrap_or(alias);
-            let replaced = self
-                .resolver
-                .resolve(
-                    &config.root,
-                    &format!("./{}", alias.trim_start_matches('/')),
-                )
-                .map_err(|e| e.to_string())?;
+            let replaced = resolve(
+                &config.root,
+                &format!("./{}", alias.trim_start_matches('/')),
+            )
+            .map_err(|e| e.to_string())?;
             self.identity(replaced.path())?;
             return Ok(replaced.path().to_owned());
         }
         Ok(path.to_owned())
     }
 
-    fn read(
+    // Resolves a path or package to a stylesheet, and tracks each path that decides the result.
+    fn resolve_css(
         &self,
-        file: &Path,
-        inputs: &crate::inputs::Inputs,
-    ) -> Result<(Input, Option<String>), String> {
+        base: &Path,
+        request: &str,
+        inputs: &Inputs,
+    ) -> Result<Resolution, ResolveError> {
+        let is_css = |path: &Path| path.extension().is_some_and(|ext| ext == "css");
+        let conditions = self.config.conditions.iter();
+        let options = ResolveOptions {
+            condition_names: conditions
+                .filter(|name| *name != "import")
+                .cloned()
+                .chain(["style".into()])
+                .collect(),
+            main_fields: ["style", "main"].map(String::from).into(),
+            alias_fields: vec![vec!["browser".into()]],
+            extensions: vec![".css".into()],
+            // Skips a `main` that is a script, so that `index.css` is still found.
+            restrictions: vec![Restriction::Fn(Arc::new(is_css))],
+            node_path: false,
+            ..Default::default()
+        };
+        if !inputs.is_recording() {
+            return Resolver::new(options).resolve(base, request);
+        }
+        // A resolver reports a path only when it first reads it, so each attempt needs a new one.
+        // Paths are known only after they are read. Resolve again until all of them were tracked
+        // beforehand, or a write in between would go unnoticed.
+        let mut tracked = HashSet::new();
+        loop {
+            let mut context = ResolveContext::default();
+            let result = Resolver::new(options.clone()).resolve_with_context(
+                base,
+                request,
+                None,
+                &mut context,
+            );
+            let known = tracked.len();
+            for path in context
+                .file_dependencies
+                .into_iter()
+                .chain(context.missing_dependencies)
+            {
+                if !tracked.contains(&path) {
+                    inputs.track(&path);
+                    tracked.insert(path);
+                }
+            }
+            if tracked.len() == known {
+                return result;
+            }
+        }
+    }
+
+    fn read(&self, file: &Path, inputs: &Inputs) -> Result<(Input, Option<String>), String> {
         if file.extension().is_some_and(|ext| ext == "css") {
             let (path, source, style) = self.style(file, inputs, styles::Trace::Skip)?;
             return Ok((Input { path, source }, Some(style.css)));
@@ -265,14 +341,14 @@ impl Project<'_> {
     fn style(
         &self,
         file: &Path,
-        inputs: &crate::inputs::Inputs,
+        inputs: &Inputs,
         trace: styles::Trace,
     ) -> Result<(String, String, styles::Style), String> {
-        let (root, path) = self.identity(file)?;
+        let (_, path) = self.identity(file)?;
         inputs.resolved(file);
         let source = fs::read_to_string(file).map_err(|e| format!("{path}: {e}"))?;
         let app = &self.config.root;
-        let (js, style) = styles::compile(file, &path, &source, root, app, inputs, trace)?;
+        let (js, style) = styles::compile_resolved(self, &path, &source, app, inputs, trace)?;
         Ok((path, js, style))
     }
 
@@ -300,6 +376,42 @@ impl Project<'_> {
             deps,
             css,
         })
+    }
+}
+
+impl styles::Resolver for Project<'_> {
+    fn resolve(&self, importer: &str, request: &str, inputs: &Inputs) -> Result<String, String> {
+        let file = styles::Resolver::path(self, importer)?;
+        let found = self.find(&file, request, Some(inputs))?;
+        Ok(self.identity(&found)?.1)
+    }
+
+    // The inverse of `identity`.
+    fn path(&self, logical: &str) -> Result<PathBuf, String> {
+        let config = self.config;
+        let gem = logical
+            .strip_prefix("/node_modules/@rubygems/")
+            .and_then(|spec| spec.split_once('/'))
+            .and_then(|(name, rest)| Some((config.gems.get(name)?, rest)));
+        let (root, rest) = if let Some(gem) = gem {
+            gem
+        } else if let Some(rest) = logical.strip_prefix("/@project/") {
+            (&config.project_root, rest)
+        } else {
+            (&config.root, logical.trim_start_matches('/'))
+        };
+        let file = root
+            .join(rest)
+            .canonicalize()
+            .map_err(|e| format!("{logical}: {e}"))?;
+        if self.identity(&file)?.1 != logical {
+            return Err(format!("{logical}: is not a canonical asset path"));
+        }
+        Ok(file)
+    }
+
+    fn external(&self, request: &str) -> bool {
+        Project::external(self, request)
     }
 }
 

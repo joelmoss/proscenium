@@ -107,7 +107,7 @@ impl Project<'_> {
         .map(Source::File)
     }
 
-    fn external(&self, request: &str) -> bool {
+    pub(super) fn external(&self, request: &str) -> bool {
         if request.starts_with("https://")
             || request.starts_with("http://")
             || request.starts_with("//")

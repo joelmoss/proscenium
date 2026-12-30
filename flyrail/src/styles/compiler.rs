@@ -240,7 +240,7 @@ impl Compiler<'_> {
             && !self.tracked.contains(file)
         {
             self.tracked.insert(file.to_owned());
-            for part in [self.files.prefix, file, text] {
+            for part in [file, text] {
                 hash.update((part.len() as u64).to_le_bytes());
                 hash.update(part);
             }
@@ -249,7 +249,7 @@ impl Compiler<'_> {
     fn register(&mut self, file: &str, text: &str) -> Option<usize> {
         self.origins
             .as_mut()
-            .map(|map| map.register(format!("/{}{file}", self.files.prefix), text))
+            .map(|map| map.register(file.to_owned(), text))
     }
 
     fn mark(&mut self, source: Source, at: usize) {
@@ -289,7 +289,11 @@ impl Compiler<'_> {
             id: self.register(file, text),
             offset: 0,
         };
-        let suffix = is_module(file).then(|| self.files.suffix(file));
+        let suffix = if is_module(file) {
+            Some(self.files.suffix(file)?)
+        } else {
+            None
+        };
         let mut module = Module {
             scope: Scope::new(suffix),
             refs: HashMap::new(),
@@ -327,14 +331,8 @@ impl Compiler<'_> {
             rewritten = parse(text);
             (text, rewritten.as_slice())
         };
-        self.scratch.compact(
-            &mut self.css,
-            self.files,
-            src.file,
-            text,
-            tokens,
-            item.block.is_some(),
-        )
+        self.scratch
+            .compact(&mut self.css, src.file, text, tokens, item.block.is_some())
     }
 
     fn rules(
@@ -541,7 +539,16 @@ impl Compiler<'_> {
             }
             _ => return Err("invalid CSS import URL".into()),
         };
-        if is_external(&spec) {
+        // `unbundle:` is an instruction for the resolver, not a scheme.
+        let has_origin = is_external(&spec) && !spec.starts_with("unbundle:");
+        if has_origin || self.files.resolver.external(&spec) {
+            // The CSS is served from another path, so the browser would look in the wrong place.
+            if !has_origin && !spec.starts_with('/') {
+                return Err(format!(
+                    "{}: external must use a root URL: {spec}",
+                    src.file
+                ));
+            }
             self.mark(src, item.first.start);
             // `check_imports` looks for the plain keyword, so do not keep its case or escapes.
             self.css.push_str("@import");

@@ -14,14 +14,13 @@ impl Scratch {
     pub fn compact(
         &mut self,
         out: &mut String,
-        files: &super::Files<'_>,
         file: &str,
         text: &str,
         tokens: &[Token],
         selector: bool,
     ) -> Result<(), String> {
         print_into(out, self, file, text, tokens, selector, |url| {
-            files.rebase(file, url)
+            super::rebase(file, url)
         })
     }
 }

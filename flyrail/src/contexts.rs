@@ -108,6 +108,7 @@ impl Contexts {
         &'a self,
         importer: &'a Path,
         request: &str,
+        inputs: Option<&crate::inputs::Inputs>,
     ) -> Result<(&'a Path, Option<PathBuf>), String> {
         let dir = importer.parent().ok_or("missing importer directory")?;
         if dir
@@ -137,7 +138,13 @@ impl Contexts {
         if request.split(['/', '\\']).any(|p| p == ".." || p == ".") || package.is_empty() {
             return Err("invalid package request".into());
         }
-        let installed = |p: &Path| p.join("node_modules").join(package);
+        let installed = |p: &Path| {
+            let candidate = p.join("node_modules").join(package);
+            if let Some(inputs) = inputs {
+                inputs.track(&candidate);
+            }
+            candidate
+        };
         if let Some(context) = &gem.context {
             // Hoisted installs are valid. Do not retry a missing subpath against
             // another copy higher up when this context has its own package.
