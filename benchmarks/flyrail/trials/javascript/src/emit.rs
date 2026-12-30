@@ -317,6 +317,7 @@ impl<'a> Plan<'a> {
     pub(crate) fn native_module(
         mut self,
         mut resolve: impl FnMut(Request<'_>) -> Result<String, String>,
+        locations: Option<&mut Vec<[usize; 2]>>,
     ) -> Result<String, String> {
         if self.used.contains(&true) {
             self.runtime = Some(
@@ -350,7 +351,7 @@ impl<'a> Plan<'a> {
                 self.tokens[i].text = Text::Dispatch(resolve(Request::Pattern(prefix, suffix))?);
             }
         }
-        Ok(self.print(true, None))
+        Ok(self.print(true, locations))
     }
 
     pub fn into_buffer(mut self) -> TokenBuffer<'a> {

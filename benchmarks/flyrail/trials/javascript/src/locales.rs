@@ -1,4 +1,5 @@
 //! proscenium/i18n is one virtual module. Only a request for it reads the locale files.
+use crate::inputs::Inputs;
 use serde_json::{Map, Value};
 use std::{fs, io, path::Path};
 
@@ -42,8 +43,10 @@ fn transform(value: Value) -> Value {
     }
 }
 
-pub(crate) fn compile(root: &Path) -> Result<String, String> {
-    let entries = match fs::read_dir(root.join("config/locales")) {
+pub(crate) fn compile(root: &Path, inputs: &Inputs) -> Result<String, String> {
+    let directory = root.join("config/locales");
+    inputs.track(&directory);
+    let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("export default {};".into()),
         Err(e) => return Err(format!("config/locales: {e}")),
@@ -62,6 +65,7 @@ pub(crate) fn compile(root: &Path) -> Result<String, String> {
     let mut merged = Map::new();
     for path in paths {
         let name = path.file_name().unwrap().to_string_lossy();
+        inputs.track(&path);
         let data = fs::read(&path).map_err(|e| format!("config/locales/{name}: {e}"))?;
         let map: Option<Map<String, Value>> =
             serde_yaml_ng::from_slice(&data).map_err(|e| format!("config/locales/{name}: {e}"))?;

@@ -13,6 +13,8 @@ pub(crate) struct Cache {
 }
 
 struct Cached {
+    inputs: crate::inputs::Inputs,
+    locations: Vec<[usize; 2]>,
     raw: String,
     requests: Vec<String>,
     deps: Vec<Source>,
@@ -23,17 +25,14 @@ struct Cached {
 }
 
 impl Cache {
-    pub(super) fn emit(
+    pub(super) fn reuse(
         &mut self,
         project: &super::Project<'_>,
         source: &Source,
-        input: Input,
-        css: Option<String>,
         mut enqueue: impl FnMut(Source),
-    ) -> Result<String, String> {
+    ) -> Option<String> {
         if let Some(old) = self.modules.get_mut(source)
-            && old.raw == input.source
-            && old.css == css
+            && old.inputs.fresh()
             && old.requests.len() == old.deps.len()
             && old
                 .requests
@@ -51,8 +50,21 @@ impl Cache {
             for dep in &old.deps {
                 enqueue(dep.clone());
             }
-            return Ok(old.code.clone());
+            return Some(old.code.clone());
         }
+        None
+    }
+
+    pub(super) fn emit(
+        &mut self,
+        project: &super::Project<'_>,
+        source: &Source,
+        input: Input,
+        css: Option<String>,
+        inputs: crate::inputs::Inputs,
+        mut enqueue: impl FnMut(Source),
+    ) -> Result<String, String> {
+        let mut locations = Vec::new();
         let mut requests = Vec::new();
         let mut deps = Vec::new();
         let code = if css.is_some() {
@@ -66,6 +78,7 @@ impl Cache {
                     enqueue(dep);
                 },
                 Some(&mut requests),
+                project.config.source_maps.then_some(&mut locations),
             )?
         };
         let eligible = flyrail::link(&code, false)
@@ -73,7 +86,13 @@ impl Cache {
         self.modules.insert(
             source.clone(),
             Cached {
-                raw: input.source,
+                inputs,
+                raw: if locations.is_empty() {
+                    String::new()
+                } else {
+                    input.source
+                },
+                locations,
                 requests,
                 deps,
                 code: code.clone(),
@@ -87,6 +106,7 @@ impl Cache {
 }
 
 struct Node {
+    file: Source,
     input: Input,
     eligible: bool,
     unchanged: bool,
@@ -137,7 +157,7 @@ fn region(nodes: &[Node], root: usize, entries: &HashSet<usize>) -> Option<Vec<u
     Some(order)
 }
 
-fn link(nodes: &mut [Node], order: &[usize]) -> Result<String, String> {
+fn link(nodes: &mut [Node], order: &[usize], cache: &Cache, maps: bool) -> Result<String, String> {
     // Combine only consecutive sheets. An intervening module may read computed styles.
     let mut sheets = HashMap::new();
     let mut first = None;
@@ -163,11 +183,23 @@ fn link(nodes: &mut [Node], order: &[usize]) -> Result<String, String> {
         if let Some(css) = sheets.remove(&id) {
             input.source.insert_str(0, &style(&css));
         }
-        let unit = flyrail::link(&input.source, false)?;
+        let mut unit = flyrail::link(&input.source, false)?;
+        if maps {
+            let original = &cache.modules[&node.file];
+            if !original.locations.is_empty() {
+                crate::sourcemap::remap(&mut unit.locations, &original.locations);
+                input.source.clone_from(&original.raw);
+            }
+        }
         inputs.push(input);
         units.push(Ok(unit));
     }
-    Ok(assemble_ordered(&inputs, units, true, |_| {})?.code)
+    let mut bundle = assemble_ordered(&inputs, units, true, |_| {})?;
+    if maps {
+        bundle.map.finish(&bundle.code, false);
+        crate::sourcemap::inline(&mut bundle.code, &bundle.map)?;
+    }
+    Ok(bundle.code)
 }
 
 pub(crate) fn compile(
@@ -223,6 +255,7 @@ pub(crate) fn compile(
         let cached = &cache.modules[&file];
         nodes.push(Node {
             input: Input { path, source },
+            file,
             eligible: cached.eligible,
             unchanged: cached.unchanged,
             css: cached.css.clone(),
@@ -253,7 +286,7 @@ pub(crate) fn compile(
             {
                 code
             } else {
-                link(&mut nodes, &order)?
+                link(&mut nodes, &order, &cache, project.config.source_maps)?
             };
             cache.groups.insert(path, (members, code.clone()));
             code
@@ -262,6 +295,18 @@ pub(crate) fn compile(
             queue.extend(&node.deps);
             if let Some(css) = &node.css {
                 node.input.source.insert_str(0, &style(css));
+            }
+            let original = &cache.modules[&node.file];
+            if !original.locations.is_empty() {
+                let mut map = crate::sourcemap::SourceMap::default();
+                map.queue(
+                    &node.input.path,
+                    &original.raw,
+                    original.locations.clone(),
+                    0,
+                );
+                map.finish(&node.input.source, false);
+                crate::sourcemap::inline(&mut node.input.source, &map)?;
             }
             std::mem::take(&mut node.input.source)
         };

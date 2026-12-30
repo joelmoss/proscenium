@@ -3,6 +3,7 @@
 // Lightning CSS has one name pattern for a whole bundle, but Proscenium's suffix depends on the file.
 // The pattern's `[name]` is the stem of the path the provider returns, so a file is known to the
 // bundler as `<path from root>/<suffix>.css`. Its parent is the real path.
+use crate::inputs::Inputs;
 use lightningcss::bundler::{Bundler, ResolveResult, SourceProvider};
 use lightningcss::css_modules::{
     Config, CssModuleExport, CssModuleExports, CssModuleReference, Pattern,
@@ -26,12 +27,14 @@ const PLAIN_SUFFIX: &str = "_proscenium-plain-stylesheet";
 ///
 /// `root` is the absolute path of the app or gem that contains `path`; nothing outside it is read.
 /// `logical` is the served URL path, and ends with the path of the file from `root`.
+/// The caller tracks `path` in `inputs` before it reads `source`. Everything else is tracked here.
 pub(crate) fn compile(
     path: &Path,
     logical: &str,
     source: &str,
     root: &Path,
     app: &Path,
+    inputs: &Inputs,
 ) -> Result<(String, String), String> {
     let describe = |error: io::Error| format!("{logical}: {error}");
     let real_root = root.canonicalize().map_err(describe)?;
@@ -51,6 +54,7 @@ pub(crate) fn compile(
         prefix,
         entry: PathBuf::new(),
         source,
+        inputs,
         loaded: OnceLock::new(),
     };
     files.entry = files.bundle_path(&file);
@@ -101,6 +105,7 @@ struct Files<'s> {
     prefix: &'s str,
     entry: PathBuf,
     source: &'s str,
+    inputs: &'s Inputs,
     loaded: OnceLock<Box<Loaded>>,
 }
 
@@ -117,7 +122,9 @@ impl SourceProvider for Files<'_> {
         if file == self.entry {
             return Ok(self.source);
         }
-        let source = std::fs::read_to_string(self.real_root.join(real_path(file)))?;
+        let path = self.real_root.join(real_path(file));
+        self.inputs.track(&path);
+        let source = std::fs::read_to_string(path)?;
         let mut loaded = Box::new(Loaded {
             source,
             next: OnceLock::new(),
@@ -166,7 +173,9 @@ impl Files<'_> {
     /// once symlinks are resolved.
     fn locate(&self, directory: &str, specifier: &str) -> io::Result<Option<String>> {
         let joined = join(directory, specifier).ok_or_else(|| outside(specifier))?;
-        let real = match self.real_root.join(joined).canonicalize() {
+        let candidate = self.real_root.join(joined);
+        self.inputs.track(&candidate);
+        let real = match candidate.canonicalize() {
             Ok(real) => real,
             Err(error)
                 if matches!(

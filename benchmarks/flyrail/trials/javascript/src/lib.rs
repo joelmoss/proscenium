@@ -15,6 +15,8 @@ macro_rules! phase {
 mod contexts;
 mod emit;
 mod flyrail;
+#[cfg(feature = "rails")]
+mod inputs;
 mod lexer;
 mod linker;
 #[cfg(feature = "rails")]

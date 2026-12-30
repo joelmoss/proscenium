@@ -129,7 +129,7 @@ impl<'a> SourceMap<'a> {
             if body.locations.is_empty() {
                 continue;
             }
-            debug_assert!(code[..body.start].ends_with('\n'));
+            debug_assert!(body.start == 0 || code[..body.start].ends_with('\n'));
             let first = body.start + body.locations[0][0];
             for _ in line_starts(&code.as_bytes()[..first], offset) {
                 self.mappings.push(';');
@@ -143,9 +143,13 @@ impl<'a> SourceMap<'a> {
     }
 
     pub(crate) fn json(&self, parallel: bool) -> serde_json::Result<Vec<u8>> {
+        self.json_with(&self.sources, parallel)
+    }
+
+    fn json_with(&self, sources: &[&str], parallel: bool) -> serde_json::Result<Vec<u8>> {
         let content: usize = self.sources_content.iter().map(|s| s.len()).sum();
         if !parallel || content < 256 * 1024 || self.sources_content.len() < 2 {
-            let mut out = self.prefix(content + content / 4)?;
+            let mut out = self.prefix(sources, content + content / 4)?;
             serde_json::to_writer(&mut out, &self.sources_content)?;
             out.push(b'}');
             return Ok(out);
@@ -158,7 +162,7 @@ impl<'a> SourceMap<'a> {
             .len()
             .div_ceil(rayon::current_num_threads() * 4);
         let (prefix, parts) = rayon::join(
-            || self.prefix(content + content / 4),
+            || self.prefix(sources, content + content / 4),
             || {
                 self.sources_content
                     .par_chunks(width)
@@ -178,16 +182,55 @@ impl<'a> SourceMap<'a> {
         Ok(out)
     }
 
-    fn prefix(&self, capacity: usize) -> serde_json::Result<Vec<u8>> {
+    fn prefix(&self, sources: &[&str], capacity: usize) -> serde_json::Result<Vec<u8>> {
         let mut out = Vec::with_capacity(self.mappings.len() + capacity + 128);
         out.extend_from_slice(br#"{"version":3,"sources":"#);
-        serde_json::to_writer(&mut out, &self.sources)?;
+        serde_json::to_writer(&mut out, sources)?;
         // Base64 VLQ, commas and semicolons never need JSON escaping.
         out.extend_from_slice(br#","names":[],"mappings":""#);
         out.extend_from_slice(self.mappings.as_bytes());
         out.extend_from_slice(br#"","sourcesContent":"#);
         Ok(out)
     }
+}
+
+// The linker reads native output, so its originals are offsets into that text. Send each one
+// through the native token that covers it to reach the authored source. Text before the first
+// native token, such as the JSX runtime import, was never authored and stays unmapped.
+#[cfg(feature = "rails")]
+pub(crate) fn remap(locations: &mut Vec<[usize; 2]>, native: &[[usize; 2]]) {
+    locations.retain_mut(|point| {
+        let after = native.partition_point(|token| token[0] <= point[1]);
+        let Some(token) = after.checked_sub(1) else {
+            return false;
+        };
+        point[1] = native[token][1];
+        true
+    });
+}
+
+// Call this after `finish`: the comment is not part of the mapped code. Sources named by their
+// served URL, `/_flyrail<logical>.mjs`, appear under the logical filename.
+#[cfg(feature = "rails")]
+pub(crate) fn inline(code: &mut String, map: &SourceMap<'_>) -> Result<(), String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let sources: Vec<_> = map
+        .sources
+        .iter()
+        .map(|&path| {
+            path.strip_prefix("/_flyrail")
+                .and_then(|path| path.strip_suffix(".mjs"))
+                .unwrap_or(path)
+        })
+        .collect();
+    let json = map.json_with(&sources, false).map_err(|e| e.to_string())?;
+    if !code.is_empty() && !code.ends_with('\n') {
+        code.push('\n');
+    }
+    code.push_str("//# sourceMappingURL=data:application/json;charset=utf-8;base64,");
+    STANDARD.encode_string(json, code);
+    code.push('\n');
+    Ok(())
 }
 
 // Position lookup for the current source, with buffers reused between modules. Lookups never scan

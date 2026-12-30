@@ -147,20 +147,30 @@ impl Project<'_> {
         &self,
         source: &Source,
         mut enqueue: impl FnMut(Source),
-        cache: Option<&mut group::Cache>,
+        mut cache: Option<&mut group::Cache>,
     ) -> Result<String, String> {
+        if let Some(cache) = cache.as_deref_mut()
+            && let Some(code) = cache.reuse(self, source, &mut enqueue)
+        {
+            return Ok(code);
+        }
+        let inputs = if cache.is_some() {
+            crate::inputs::Inputs::recording()
+        } else {
+            Default::default()
+        };
         let (input, css) = match source {
             Source::Locales => (
                 crate::Input {
                     path: LOCALES.into(),
-                    source: crate::locales::compile(&self.config.root)?,
+                    source: crate::locales::compile(&self.config.root, &inputs)?,
                 },
                 None,
             ),
-            Source::File(file) => self.read(file)?,
+            Source::File(file) => self.read(file, &inputs)?,
         };
         if let Some(cache) = cache {
-            return cache.emit(self, source, input, css, enqueue);
+            return cache.emit(self, source, input, css, inputs, enqueue);
         }
         if let Some(css) = css {
             // The browser evaluates this module once, before its importer, even if several lazy
@@ -171,7 +181,7 @@ impl Project<'_> {
                 input.source
             ));
         }
-        self.emit(source, &input, &mut enqueue, None)
+        self.emit(source, &input, &mut enqueue, None, None)
     }
 
     fn emit(
@@ -180,43 +190,49 @@ impl Project<'_> {
         input: &crate::Input,
         mut enqueue: impl FnMut(Source),
         mut requests: Option<&mut Vec<String>>,
+        locations: Option<&mut Vec<[usize; 2]>>,
     ) -> Result<String, String> {
         let Source::File(file) = source else {
             return Ok(input.source.clone());
         };
-        flyrail::native(&input.source, input.path.ends_with(".jsx"), |request| {
-            let request = match request {
-                Request::Literal(request) => request,
-                Request::Pattern(prefix, suffix) => {
-                    if let Some(list) = &mut requests {
-                        list.push(String::new());
+        flyrail::native(
+            &input.source,
+            input.path.ends_with(".jsx"),
+            |request| {
+                let request = match request {
+                    Request::Literal(request) => request,
+                    Request::Pattern(prefix, suffix) => {
+                        if let Some(list) = &mut requests {
+                            list.push(String::new());
+                        }
+                        return self.dispatch(file, prefix, suffix, &mut enqueue);
                     }
-                    return self.dispatch(file, prefix, suffix, &mut enqueue);
+                };
+                if request == "proscenium/i18n" && !self.config.aliases.contains_key(request) {
+                    if let Some(list) = &mut requests {
+                        list.push(request.into());
+                    }
+                    enqueue(Source::Locales);
+                    return url(LOCALES);
                 }
-            };
-            if request == "proscenium/i18n" && !self.config.aliases.contains_key(request) {
+                if self.external(request) {
+                    if request.starts_with("./") || request.starts_with("../") {
+                        return Err(format!("external must use a root URL: {request}"));
+                    }
+                    return Ok(request.to_owned());
+                }
                 if let Some(list) = &mut requests {
                     list.push(request.into());
                 }
-                enqueue(Source::Locales);
-                return url(LOCALES);
-            }
-            if self.external(request) {
-                if request.starts_with("./") || request.starts_with("../") {
-                    return Err(format!("external must use a root URL: {request}"));
-                }
-                return Ok(request.to_owned());
-            }
-            if let Some(list) = &mut requests {
-                list.push(request.into());
-            }
-            let path = self
-                .locate(file, request)
-                .map_err(|e| format!("{request}: {e}"))?;
-            let specifier = url(&self.identity(&path)?.1)?;
-            enqueue(Source::File(path));
-            Ok(specifier)
-        })
+                let path = self
+                    .locate(file, request)
+                    .map_err(|e| format!("{request}: {e}"))?;
+                let specifier = url(&self.identity(&path)?.1)?;
+                enqueue(Source::File(path));
+                Ok(specifier)
+            },
+            locations,
+        )
         .map_err(|e| format!("{}: {e}", input.path))
     }
 }

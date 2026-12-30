@@ -14,6 +14,8 @@ use std::{error::Error, fs};
 struct Config {
     root: PathBuf,
     #[serde(default)]
+    source_maps: bool,
+    #[serde(default)]
     project_root: PathBuf,
     #[serde(default)]
     external: Vec<String>,
@@ -191,15 +193,21 @@ impl Project<'_> {
         Ok(path.to_owned())
     }
 
-    fn read(&self, file: &Path) -> Result<(Input, Option<String>), String> {
+    fn read(
+        &self,
+        file: &Path,
+        inputs: &crate::inputs::Inputs,
+    ) -> Result<(Input, Option<String>), String> {
         let (root, path) = self.identity(&file)?;
         if file.extension().is_some_and(|ext| ext == "cjs") {
             return Err(format!("{path}: {}", super::COMMONJS));
         }
+        inputs.resolved(file);
         let source = fs::read_to_string(&file).map_err(|e| format!("{path}: {e}"))?;
         let (source, css) = match file.extension().and_then(|ext| ext.to_str()) {
             Some("css") => {
-                let (js, css) = styles::compile(&file, &path, &source, root, &self.config.root)?;
+                let (js, css) =
+                    styles::compile(file, &path, &source, root, &self.config.root, inputs)?;
                 (js, Some(css))
             }
             Some("svg") => (
@@ -213,7 +221,7 @@ impl Project<'_> {
     }
 
     fn load_asset(&self, file: PathBuf) -> Result<Asset, String> {
-        let (Input { path, source }, css) = self.read(&file)?;
+        let (Input { path, source }, css) = self.read(&file, &Default::default())?;
         let mut unit =
             flyrail::link(&source, path.ends_with(".jsx")).map_err(|e| format!("{path}: {e}"))?;
         let mut deps = Vec::with_capacity(unit.records.requests.len());

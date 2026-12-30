@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { SourceMap } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { chromium } from 'playwright'
@@ -103,6 +104,13 @@ const site = {
   'group/a.css': `body{color:red}`,
   'group/b.module.css': `.box{color:blue} :global(body){color:green}`,
   'group/c.css': `body{color:purple}`,
+  'maps/root.js': `import { read } from './child.jsx'; export const result = read()`,
+  'maps/child.jsx': `export const dead = 123;
+    export function read() {
+      return ['😀', 'child-marker']
+    }`,
+  'maps/async.js': `export const open = () => import('./root.js')
+    export const label = 'async-marker'`,
   'cycle/a.js': `export { check } from './b.js'`,
   'cycle/b.js': `import * as root from './a.js'; export const check = x => x === root`,
   'config/locales/a.yml': 'en:\n  title: One\n  user_names:\n    - first-name: Ada\n',
@@ -479,7 +487,20 @@ async function grouped(browser) {
     abort 'stale CSS' if verify.call(*ARGV) == before
     verify.call(*ARGV, 'group/store.js')
     verify.call(*ARGV)
+    initial = verify.call('app/main.js')
+    sheet = File.join(root,'app/styles/reset.css')
+    locale = File.join(root,'config/locales/c.yml')
+    originals = File.read(sheet)
+    File.write(sheet, originals.sub('reset','other'))
+    updated = verify.call('app/main.js')
+    abort 'stale imported CSS' if updated == initial
+    File.write(locale, 'en: {title: Added}')
+    abort 'missing locale' if updated == verify.call('app/main.js')
+    File.write(locale, 'en: {title: Other}')
     verify.call('app/main.js')
+    File.delete(locale)
+    File.write(sheet, originals)
+    abort 'stale after removal' unless initial == verify.call('app/main.js')
     File.write(File.join(root,'app/lazy/extra.js'), 'export default 2')
     abort 'missing lazy candidate' unless verify.call('app/main.js').key?('/_flyrail/app/lazy/extra.js.mjs')
     File.delete(File.join(root,'app/lazy/extra.js'))
@@ -507,6 +528,26 @@ async function grouped(browser) {
   })
 }
 
+function mapped() {
+  const dir = directory('maps')
+  const config = join(base, 'site/maps.json')
+  writeFileSync(config, JSON.stringify({root: '.', source_maps: true}))
+  execFileSync(bin, ['group', config, dir, 'maps/async.js'])
+  for (const [output, source, marker] of [
+    ['maps/root.js', 'maps/child.jsx', 'child-marker'],
+    ['maps/async.js', 'maps/async.js', 'async-marker'],
+  ]) {
+    const code = splitLoader(dir)(urlFor(output))
+    const payload = JSON.parse(Buffer.from(code.split('base64,').at(-1), 'base64'))
+    const prefix = code.slice(0, code.indexOf(marker) - 1).split('\n')
+    const entry = new SourceMap(payload).findEntry(prefix.length - 1, prefix.at(-1).length)
+    const original = site[source].slice(0, site[source].indexOf(marker) - 1).split('\n')
+    assert.deepEqual([entry.originalSource, entry.originalLine, entry.originalColumn],
+      [`/${source}`, original.length - 1, original.at(-1).length])
+    assert.ok(payload.sourcesContent.includes(site[source]))
+  }
+}
+
 let browser
 try {
   const split = directory('split')
@@ -532,6 +573,7 @@ try {
     rejects(mode, 'app/bad.svg', 'app/bad.svg')
   }
 
+  mapped()
   browser = await chromium.launch()
   await grouped(browser)
   const cycle = directory('cycle')

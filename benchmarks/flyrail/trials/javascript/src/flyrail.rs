@@ -67,11 +67,12 @@ pub(crate) fn native(
     source: &str,
     jsx: bool,
     resolve: impl FnMut(crate::emit::Request<'_>) -> Result<String>,
+    locations: Option<&mut Vec<[usize; 2]>>,
 ) -> Result<String> {
     let mut lex = program(source, jsx, Some(TokenBuffer::default()), Output::Native)?.lex;
     let mut plan = lex.plan.take().unwrap();
     plan.resolve(&mut lex.names)?;
-    plan.native_module(resolve)
+    plan.native_module(resolve, locations)
 }
 
 fn program<'a>(

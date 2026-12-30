@@ -3406,7 +3406,7 @@ bindings. An asynchronous parent can still import a grouped static child.
 The browser probe verifies that two entries share a mutable store and that
 loading a lazy group applies three sheets in two style elements. The
 intervening JavaScript observes the first two sheets before the third runs.
-The trial has no grouped source maps. A cycle back to the entry keeps its
+A cycle back to the entry keeps its
 native URL so its own imports see the same namespace object as the caller.
 
 ### Repeated grouped builds
@@ -3415,9 +3415,22 @@ On the 60 module Rails layout, a clean grouped call took 5.201 ms and a
 warm call took 1.379 ms. These are medians of nine alternating pairs on
 the M5 Pro. Both compilers were open before timing. All outputs matched.
 
-A Ruby compiler retains the previous graph in memory. Each call reads the
-sources again and checks where literal imports resolve. It reuses emitted
-JavaScript when the source and targets match. It links a group again if
-its members, their order or any input changes. Template imports still
-scan the directory, and the CSS and locale loaders still run. Concurrent
-calls can start cold rather than wait for another build.
+The first cache read each source again. The current Ruby compiler retains
+the previous graph and checks [file metadata](../../benchmarks/flyrail/trials/javascript/src/inputs.rs)
+before reading a source. It still resolves literal imports and scans
+template directories. The CSS cache tracks imported sheets and paths
+where the resolver looked for a sheet. The locale cache tracks both the
+directory and its YAML files. It links a group again if its members,
+their order or any input changes. Concurrent calls can start cold rather
+than wait for another build. A filesystem that reports identical metadata
+after a same size edit can hide that change.
+
+### Grouped source maps
+
+Set `"source_maps": true` in the trial configuration to include inline
+JavaScript source maps in grouped output. They include source text, so
+keep them off for publicly served assets unless that is intentional.
+The compiler maps linked tokens through the first transform to the
+original JavaScript or JSX. A native module that stays separate keeps
+its own map. Generated CSS and SVG code does not map back to positions
+in the original stylesheet or XML.
