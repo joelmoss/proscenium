@@ -35,6 +35,20 @@ enum Source {
 }
 
 impl Project<'_> {
+    // Imported assets can be outside the public entry directories (including JSON). Only
+    // publish URLs for paths the compiler resolved, verifiable by any worker without a cache.
+    fn module_url(&self, logical: &str) -> Result<String, String> {
+        let Some(key) = &self.config.signing_key else {
+            return url(logical);
+        };
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(logical.as_bytes());
+        let tag = mac.finalize().into_bytes();
+        let path = url(logical)?;
+        Ok(format!("/_flyrail/{tag:x}{}", &path["/_flyrail".len()..]))
+    }
+
     fn logical(&self, source: &Source) -> Result<String, String> {
         match source {
             Source::File(path) => Ok(self.identity(path)?.1),
@@ -142,7 +156,7 @@ impl Project<'_> {
         let mut dispatch = String::from("(k=>{switch(k){");
         for key in keys {
             let path = self.locate(file, &key)?;
-            let target = url(&self.identity(&path)?.1)?;
+            let target = self.module_url(&self.identity(&path)?.1)?;
             enqueue(Source::File(path));
             write!(
                 dispatch,
@@ -239,7 +253,7 @@ impl Project<'_> {
                 list.push(request.into());
             }
             enqueue(Source::Locales);
-            return url(LOCALES);
+            return self.module_url(LOCALES);
         }
         if self.external(request) {
             if request.starts_with("./") || request.starts_with("../") {
@@ -253,7 +267,7 @@ impl Project<'_> {
         let path = self
             .locate(file, request)
             .map_err(|e| format!("{request}: {e}"))?;
-        let specifier = url(&self.identity(&path)?.1)?;
+        let specifier = self.module_url(&self.identity(&path)?.1)?;
         enqueue(Source::File(path));
         Ok(specifier)
     }
@@ -262,7 +276,23 @@ impl Project<'_> {
 pub(crate) fn module(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn Error>> {
     let project = snapshot.project()?;
     let file = project.entry(entry)?;
+    if project.config.signing_key.is_some() && project.logical(&file)? != entry {
+        return Err("asset path changed during resolution".into());
+    }
     Ok(project.module(&file, |_| {}, None)?)
+}
+
+pub(crate) fn stylesheet(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn Error>> {
+    let project = snapshot.project()?;
+    let source = project.entry(entry)?;
+    if project.logical(&source)? != entry || !entry.ends_with(".css") {
+        return Err("expected a canonical stylesheet path".into());
+    }
+    let Source::File(file) = source else {
+        unreachable!()
+    };
+    let (_, css) = project.read(&file, &Default::default())?;
+    css.ok_or_else(|| "expected stylesheet".into())
 }
 
 pub(crate) fn build(

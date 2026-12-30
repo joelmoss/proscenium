@@ -62,6 +62,10 @@ module Proscenium
           next if opts.delete(:lazy)
 
           opts = opts[:js].is_a?(Hash) ? opts[:js] : {}
+          if Proscenium.config.flyrail_library && path.start_with?('/') && !path.start_with?('//')
+            path = Flyrail.module_url(path)
+            opts = opts.merge(type: 'module')
+          end
           opts = opts.merge(preload_links_header: false) if fragments
 
           out << helpers.javascript_include_tag(path, extname: false, **opts)

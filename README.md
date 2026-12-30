@@ -1032,6 +1032,34 @@ Before doing anything else, you will need compile a local version of the Go bina
 bundle exec rake compile:local
 ```
 
+### Trying Flyrail in development
+
+Flyrail is an experimental alternative to esbuild for development and test. Build its shared
+library once from this checkout. This builds the compiler, not your application's assets.
+
+```sh
+cargo build --locked --release --features rails --target-dir tmp/flyrail-js \
+  --manifest-path benchmarks/flyrail/trials/javascript/Cargo.toml
+```
+
+Set `config.proscenium.flyrail_library` to the absolute path of the library in
+`tmp/flyrail-js/release`. Its name is `libflyrail_js.dylib` on macOS, `libflyrail_js.so` on
+Linux and `flyrail_js.dll` on Windows. Restart Rails after changing this setting.
+
+The dummy app reads the path from `FLYRAIL_LIBRARY`. For example, on macOS:
+
+```sh
+export FLYRAIL_LIBRARY="$PWD/tmp/flyrail-js/release/libflyrail_js.dylib"
+cd fixtures/dummy
+bin/rails server
+```
+
+Visit `/flyrail` and click "Load details". Rails serves the page and compiles each requested
+module in the same process. You don't need a watcher, an asset server or a precompile step.
+The trial serves native ES modules and CSS, including CSS Modules. It does not support
+TypeScript, CommonJS conversion or production builds. Unsupported modules fail rather than
+falling back to esbuild. Remove the setting to use esbuild again.
+
 ### Running tests
 
 We have tests for both Ruby and Go. To run the Ruby tests:

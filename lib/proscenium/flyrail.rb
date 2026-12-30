@@ -1,0 +1,73 @@
+# frozen_string_literal: true
+
+require 'openssl'
+require_relative 'flyrail/compiler'
+
+module Proscenium
+  # Development backend. Workers share only the URL signing key, never a list of assets seen so
+  # far. A dependency request can go to a different worker from its importer.
+  module Flyrail
+    LOCK = Mutex.new
+    PREFIX = '/_flyrail/'
+
+    module_function
+
+    def module_url(path)
+      "#{PREFIX}#{signature(path)}#{path}.mjs"
+    end
+
+    def verified_path(url)
+      match = %r{\A/_flyrail/([0-9a-f]{64})(/.+)\.mjs\z}.match(url)
+      return unless match && Rack::Utils.secure_compare(match[1], signature(match[2]))
+
+      match[2]
+    end
+
+    def signature(path) = OpenSSL::HMAC.hexdigest('SHA256', key, path)
+
+    def key
+      @key ||= Rails.application.key_generator.generate_key('proscenium/flyrail/modules', 32)
+                    .unpack1('H*')
+    end
+
+    def resolve(path)
+      return [path, ''] if path.start_with?('https://', 'http://', '//')
+
+      compiler.resolve(path)
+    rescue Compiler::Failure => e
+      raise Builder::ResolveError.new(path, e.message)
+    end
+
+    def build(path, stylesheet:)
+      identifier = path.delete_prefix('/')
+      ActiveSupport::Notifications.instrument('build.proscenium', identifier:) do
+        stylesheet ? compiler.stylesheet(path) : compiler.compile(path)
+      end
+    rescue Compiler::Failure => e
+      raise Builder::BuildError.new(path, e.message)
+    end
+
+    def compiler
+      reason = Builder.refusal
+      raise Compiler::Failure, reason if reason
+
+      generation = Resolver.generation
+      LOCK.synchronize do
+        unless @compiler && @generation == generation
+          Compiler.load_library(Proscenium.config.flyrail_library) unless @compiler
+          @compiler = Compiler.new(configuration(generation))
+          @generation = generation
+        end
+        @compiler
+      end
+    end
+
+    def configuration(generation)
+      project = Contexts::Map.project_root
+      JSON.generate(root: Rails.root.to_s, project_root: project, gems: BundledGems.paths,
+                    contexts: Contexts::Map.config(project, generation).fetch(:DependencyContexts),
+                    environment: 'development', conditions: ['development'], signing_key: key,
+                    aliases: Proscenium.config.aliases, external: Proscenium.config.external.to_a)
+    end
+  end
+end

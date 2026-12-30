@@ -6,6 +6,7 @@ module Proscenium
 
     autoload :Base
     autoload :Esbuild
+    autoload :Flyrail
     autoload :RubyGems
     autoload :Vendor
     autoload :Chunks
@@ -42,17 +43,18 @@ module Proscenium
     private
 
     def attempt(request)
-      return unless (type = find_type(request))
+      return unless (path = Middleware.normalise_path(request.path))
 
-      type.attempt(request)
+      type = find_type(path)
+      return Flyrail.serve(request, path, type) if Proscenium.config.flyrail_library
+
+      type&.attempt(request)
     end
 
-    def find_type(request)
+    def find_type(path)
       # Matched against the normalised path, not the request, or the allowed-directory list is
       # bypassable: `/lib/../public/x.js` matches `APP_PATH_GLOB` as written and resolves to
       # `public/`, which is not an allowed directory - and it was built and served from there.
-      return unless (path = Middleware.normalise_path(request.path))
-
       pathname = Pathname.new(path)
 
       if pathname.fnmatch?(GEMS_PATH_GLOB, File::FNM_EXTGLOB)

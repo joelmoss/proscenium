@@ -4,6 +4,7 @@ Rails.application.routes.draw do
   root to: 'bare_pages#home'
 
   get '/include_assets', to: 'bare_pages#include_assets'
+  get '/flyrail', to: 'bare_pages#flyrail'
 
   resources :users
   # get '/users' => 'users#index'

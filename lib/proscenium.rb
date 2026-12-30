@@ -39,6 +39,7 @@ module Proscenium
   autoload :CssModule
   autoload :Helper
   autoload :Builder
+  autoload :Flyrail
   autoload :Importer
   autoload :Resolver
   autoload :BundledGems

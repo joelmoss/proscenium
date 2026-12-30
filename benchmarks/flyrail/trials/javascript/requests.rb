@@ -23,7 +23,7 @@ end
 
 Proscenium::Middleware.prepend(Flyrail::Comparison)
 path = "/_flyrail/#{entry}.mjs"
-warm = Flyrail::Compiler.new(config)
+warm = Proscenium::Flyrail::Compiler.new(config)
 expected = warm.group(entry).fetch(path)
 compiler = warm
 build = -> { compiler.group(entry).fetch(path) }
@@ -46,7 +46,7 @@ references = { proscenium: fetch.call(:proscenium), clean: expected.b, warm: exp
 samples = references.transform_values { [] }
 9.times do |index|
   samples.keys.rotate(index).each do |mode|
-    compiler = mode == :clean ? Flyrail::Compiler.new(config) : warm
+    compiler = mode == :clean ? Proscenium::Flyrail::Compiler.new(config) : warm
     start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     result = fetch.call(mode)
     elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start

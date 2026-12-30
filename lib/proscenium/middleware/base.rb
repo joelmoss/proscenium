@@ -71,12 +71,12 @@ module Proscenium
         end
       end
 
-      def render_response(result)
+      def render_response(result, source_map: true)
         content = result[:response]
 
         response = Rack::Response.new
         response['X-Proscenium-Middleware'] = name
-        response.set_header 'SourceMap', "#{@request.path_info}.map"
+        response.set_header 'SourceMap', "#{@request.path_info}.map" if source_map
         response.content_type = content_type
         response.etag = result[:content_hash]
 

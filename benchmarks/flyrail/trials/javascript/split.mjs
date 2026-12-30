@@ -441,7 +441,7 @@ function rejects(mode, logical, message) {
 function inProcess(split) {
   const script = `
     config, output, *entries = ARGV
-    compiler = Flyrail::Compiler.new(config)
+    compiler = Proscenium::Flyrail::Compiler.new(config)
     entries.each_slice(5).map do |group|
       Thread.new do
         group.each do |entry|
@@ -457,7 +457,7 @@ function inProcess(split) {
     begin
       compiler.compile('app/state.js')
       abort 'ignored installation in progress'
-    rescue RuntimeError => e
+    rescue Proscenium::Flyrail::Compiler::Failure => e
       raise unless e.message.include?('installation in progress')
     ensure
       File.delete(marker)
@@ -465,7 +465,7 @@ function inProcess(split) {
     begin
       compiler.compile('app/unresolved.js')
       abort 'accepted missing module'
-    rescue RuntimeError => e
+    rescue Proscenium::Flyrail::Compiler::Failure => e
       raise unless e.message.include?('./absent.js')
     end
     File.write(File.join(root, 'app/absent.js'), 'export default 1')
@@ -473,7 +473,7 @@ function inProcess(split) {
     begin
       compiler.compile('app/legacy.js')
       abort 'accepted CommonJS'
-    rescue RuntimeError => e
+    rescue Proscenium::Flyrail::Compiler::Failure => e
       raise unless e.message.include?('FLYRAIL001')
     end
     File.write(File.join(File.dirname(config), 'app/state.js'), "export const updated = 72")
@@ -483,16 +483,16 @@ function inProcess(split) {
     begin
       compiler.compile('@proscenium/i18n')
       abort 'accepted malformed locale'
-    rescue RuntimeError => e
+    rescue Proscenium::Flyrail::Compiler::Failure => e
       raise unless e.message.include?('b.yml')
     end
     File.write(locales, "en: {title: Changed}")
     abort 'stale locale' unless compiler.compile('@proscenium/i18n').include?('Changed')
     File.write(config, '{bad config')
     begin
-      Flyrail::Compiler.new(config)
+      Proscenium::Flyrail::Compiler.new(config)
       abort 'accepted invalid config'
-    rescue RuntimeError => e
+    rescue Proscenium::Flyrail::Compiler::Failure => e
       raise unless e.message.include?('line 1')
     end
   `
@@ -511,14 +511,14 @@ async function grouped(browser) {
   assert.ok(!load(urlFor('group/shared.js')).includes('unused sentinel'))
   const script = `
     config = ARGV.shift
-    compiler = Flyrail::Compiler.new(config)
+    compiler = Proscenium::Flyrail::Compiler.new(config)
     initial = compiler.group(*ARGV)
     abort 'warm mismatch' unless initial == compiler.group(*ARGV)
     puts JSON.generate(initial)
     root = File.dirname(config)
     verify = lambda do |*entries|
       result = compiler.group(*entries)
-      abort 'stale group' unless result == Flyrail::Compiler.new(config).group(*entries)
+      abort 'stale group' unless result == Proscenium::Flyrail::Compiler.new(config).group(*entries)
       result
     end
     File.write(File.join(root,'group/store.js'), 'export let n=2;export function inc(){n++}')

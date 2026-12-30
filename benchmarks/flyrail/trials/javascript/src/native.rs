@@ -23,8 +23,12 @@ fn guard<T>(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flyrail_open(config: *const c_char, error: *mut Output) -> *mut Snapshot {
     match guard(|| {
-        let path = unsafe { CStr::from_ptr(config) }.to_str()?;
-        Snapshot::load(Path::new(path))
+        let input = unsafe { CStr::from_ptr(config) };
+        if input.to_bytes().starts_with(b"{") {
+            Snapshot::from_json(input.to_bytes(), Path::new("."))
+        } else {
+            Snapshot::load(Path::new(input.to_str()?))
+        }
     }) {
         Ok(snapshot) => Box::into_raw(Box::new(snapshot)),
         Err(message) => {
@@ -47,6 +51,22 @@ pub unsafe extern "C" fn flyrail_module(snapshot: &Snapshot, entry: *const c_cha
         split::module(snapshot, entry)
     }) {
         Ok(code) => output(code, false),
+        Err(message) => output(message, true),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_stylesheet(snapshot: &Snapshot, entry: *const c_char) -> Output {
+    match guard(|| split::stylesheet(snapshot, unsafe { CStr::from_ptr(entry) }.to_str()?)) {
+        Ok(css) => output(css, false),
+        Err(message) => output(message, true),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_resolve(snapshot: &Snapshot, request: *const c_char) -> Output {
+    match guard(|| snapshot.resolve(unsafe { CStr::from_ptr(request) }.to_str()?)) {
+        Ok(paths) => output(paths, false),
         Err(message) => output(message, true),
     }
 }

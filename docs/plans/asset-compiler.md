@@ -3381,7 +3381,7 @@ tmp/flyrail-js/release/flyrail-js module CONFIG ENTRY DIR
 Use an empty output directory and discard it on failure. The `split`
 command writes all reachable modules. The `module` command writes only
 the requested one. For in-process use, require `module.rb` and call
-`Flyrail::Compiler.new(config_path).compile(logical_path)`. Keep the
+`Proscenium::Flyrail::Compiler.new(config_path).compile(logical_path)`. Keep the
 compiler instance for subsequent requests. Pass only trusted asset names,
 not arbitrary request paths.
 

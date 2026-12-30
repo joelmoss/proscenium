@@ -16,6 +16,7 @@ Bundler.require(*Rails.groups)
 module Dummy
   class Application < Rails::Application
     config.load_defaults Rails::VERSION::STRING.to_f
+    config.proscenium.flyrail_library = ENV.fetch('FLYRAIL_LIBRARY', nil)
 
     # Configuration for the application, engines, and railties goes here.
     #

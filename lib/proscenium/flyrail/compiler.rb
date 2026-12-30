@@ -1,0 +1,57 @@
+# frozen_string_literal: true
+
+require 'ffi'
+require 'json'
+
+module Proscenium
+  module Flyrail
+    # Each compiler owns a snapshot. Keep it alive across calls, including when another thread
+    # replaces the current snapshot after a package install.
+    class Compiler
+      extend FFI::Library
+
+      class Failure < StandardError; end
+
+      class Output < FFI::Struct
+        layout :data, :pointer, :length, :size_t, :failed, :bool
+      end
+
+      def self.load_library(path)
+        ffi_lib path.to_s
+        attach_function :flyrail_open, [:string, Output.by_ref], :pointer, blocking: true
+        attach_function :flyrail_close, [:pointer], :void
+        attach_function :flyrail_module, %i[pointer string], Output.by_value, blocking: true
+        attach_function :flyrail_stylesheet, %i[pointer string], Output.by_value, blocking: true
+        attach_function :flyrail_resolve, %i[pointer string], Output.by_value, blocking: true
+        attach_function :flyrail_group, %i[pointer string], Output.by_value, blocking: true
+        attach_function :flyrail_free, [Output.by_value], :void
+      end
+
+      def initialize(config)
+        error = Output.new
+        pointer = flyrail_open(config, error)
+        consume(error) if pointer.null?
+        @snapshot = FFI::AutoPointer.new(pointer, self.class.method(:flyrail_close))
+      end
+
+      def compile(entry) = consume(flyrail_module(@snapshot, entry))
+      def stylesheet(entry) = consume(flyrail_stylesheet(@snapshot, entry))
+      def resolve(entry) = JSON.parse(consume(flyrail_resolve(@snapshot, entry)))
+
+      def group(*entries)
+        JSON.parse(consume(flyrail_group(@snapshot, JSON.generate(entries))))
+      end
+
+      private
+
+      def consume(output)
+        text = output[:data].read_string_length(output[:length]).force_encoding(Encoding::UTF_8)
+        raise Failure, text if output[:failed]
+
+        text
+      ensure
+        flyrail_free(output) if output
+      end
+    end
+  end
+end

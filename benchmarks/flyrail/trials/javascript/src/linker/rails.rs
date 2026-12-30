@@ -14,6 +14,8 @@ use std::{error::Error, fs};
 struct Config {
     root: PathBuf,
     #[serde(default)]
+    signing_key: Option<String>,
+    #[serde(default)]
     source_maps: bool,
     #[serde(default = "development")]
     environment: String,
@@ -56,8 +58,12 @@ struct Asset {
 
 impl Snapshot {
     pub(crate) fn load(file: &Path) -> Result<Self, Box<dyn Error>> {
-        let mut config: Config = serde_json::from_slice(&fs::read(file)?)?;
-        config.root = file.parent().unwrap().join(&config.root).canonicalize()?;
+        Self::from_json(&fs::read(file)?, file.parent().unwrap())
+    }
+
+    pub(crate) fn from_json(json: &[u8], base: &Path) -> Result<Self, Box<dyn Error>> {
+        let mut config: Config = serde_json::from_slice(json)?;
+        config.root = base.join(&config.root).canonicalize()?;
         config.project_root = config.root.join(&config.project_root).canonicalize()?;
         for root in config.gems.values_mut() {
             *root = config.root.join(&*root).canonicalize()?;
@@ -76,6 +82,13 @@ impl Snapshot {
             contexts,
             cache: Default::default(),
         })
+    }
+
+    pub(crate) fn resolve(&self, request: &str) -> Result<String, Box<dyn Error>> {
+        let project = self.project()?;
+        let file = project.locate(&self.config.root.join("index.js"), request)?;
+        let (_, logical) = project.identity(&file)?;
+        Ok(serde_json::to_string(&(logical, file))?)
     }
 
     // The config belongs to the app. The resolver caches files and missing lookups, so it
