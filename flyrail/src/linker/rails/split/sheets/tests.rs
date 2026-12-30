@@ -47,9 +47,13 @@ fn joins_stylesheets_the_same_way_cold_and_warm() {
         &with,
         &[
             (".c{", "/c.css", ".c{"),
+            ("color:", "/c.css", "color:"),
             (".a{", "/a.css", ".a{"),
+            ("color:", "/a.css", "color:"),
             (".c{", "/c.css", ".c{"),
+            ("color:", "/c.css", "color:"),
             (".b{", "/b.css", ".b{"),
+            ("color:", "/b.css", "color:"),
         ],
     );
     let map: serde_json::Value = serde_json::from_str(with.map.as_ref().unwrap()).unwrap();
@@ -80,7 +84,10 @@ fn only_a_standalone_production_stylesheet_omits_the_last_newline() {
     );
     let standalone = mapped(&production, "/a.css", true);
     assert_eq!(standalone.code, ".a{color:red}");
-    assert_rules(&standalone, &[(".a{", "/a.css", ".a{")]);
+    assert_rules(
+        &standalone,
+        &[(".a{", "/a.css", ".a{"), ("color:", "/a.css", "color:")],
+    );
 }
 
 #[test]

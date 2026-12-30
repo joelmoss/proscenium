@@ -1,37 +1,20 @@
-// Trial only. Bundles a stylesheet and its imports, and scopes CSS modules the way Proscenium does.
-//
-// Lightning CSS has one name pattern for a whole bundle, but Proscenium's suffix depends on the file.
-// The pattern's `[name]` is the stem of the path the provider returns, so a file is known to the
-// bundler as `<path from root>/<suffix>.css`. Its parent is the real path.
-mod global;
+//! Native CSS compilation. All file access stays inside the originating Rails app or gem.
+mod compiler;
+mod mixins;
 mod origins;
+mod print;
+mod scope;
 mod syntax;
 #[cfg(test)]
 pub(crate) mod tests;
 
 use crate::inputs::Inputs;
-use lightningcss::bundler::{Bundler, ResolveResult, SourceProvider};
-use lightningcss::css_modules::{
-    Config, CssModuleExport, CssModuleExports, CssModuleReference, Pattern,
-};
-use lightningcss::dependencies::{Dependency, DependencyOptions};
-use lightningcss::error::Error;
-use lightningcss::stylesheet::{ParserOptions, PrinterOptions};
-use lightningcss::targets::{Features, Targets};
-use origins::{Edit, Origins, Text};
-use parcel_sourcemap::SourceMap;
+use origins::Origins;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
-use std::fmt::{Display, Write};
+use std::fmt::Write;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-
-// The bundler scopes every file or none. Plain files get this suffix, which is then removed.
-const PLAIN: &str = "proscenium-plain-stylesheet";
-const PLAIN_SUFFIX: &str = "_proscenium-plain-stylesheet";
 
 /// What to record about the source of a stylesheet, beyond its CSS.
 #[derive(Clone, Copy, PartialEq)]
@@ -126,117 +109,14 @@ pub(crate) fn compile(
         .filter(|prefix| !prefix.split('/').any(|part| part == ".."))
         .ok_or_else(|| format!("{logical}: is not a URL path ending in {file}"))?;
 
-    let original = source;
-    let mut moves = global::Moves::default();
-    let source = if is_module(&file) {
-        global::rewrite(source, (trace == Trace::Origins).then_some(&mut moves))
-    } else {
-        source.into()
-    };
-    let mut files = Files {
+    let files = Files {
         app,
         root,
         real_root,
         prefix,
-        entry: PathBuf::new(),
-        original,
-        source: &source,
-        moves,
-        trace,
         inputs,
-        loaded: OnceLock::new(),
     };
-    files.entry = files.bundle_path(&file);
-
-    let pattern = Pattern::parse("[local]_[name]").map_err(|error| error.to_string())?;
-    let options = ParserOptions {
-        filename: files.entry.to_string_lossy().into_owned(),
-        css_modules: is_module(&file).then_some(Config {
-            pattern,
-            // Proscenium leaves grid names alone, and this pattern cannot express them.
-            grid: false,
-            ..Config::default()
-        }),
-        ..ParserOptions::default()
-    };
-    let mut stylesheet = Bundler::new(&files, None, options)
-        .bundle(&files.entry)
-        .map_err(located)?;
-    // The printer would follow a map that a source file embeds. Our sources are the files we read.
-    stylesheet.source_map_urls.clear();
-    let mut printed = (trace == Trace::Origins).then(|| SourceMap::new("/"));
-    let output = stylesheet
-        .to_css(PrinterOptions {
-            minify: true,
-            source_map: printed.as_mut(),
-            targets: Targets {
-                include: Features::Nesting,
-                ..Targets::default()
-            },
-            analyze_dependencies: Some(DependencyOptions::default()),
-            ..PrinterOptions::default()
-        })
-        .map_err(located)?;
-
-    let mut points = printed
-        .map(|map| origins::printed(&output.code, &map, &stylesheet.sources, is_module(&file)));
-    let mut edits = points.is_some().then(Vec::new);
-    let mut css = files.substitute(
-        &output.code,
-        &output.dependencies.unwrap_or_default(),
-        edits.as_mut(),
-    )?;
-    if let (Some(points), Some(edits)) = (&mut points, &edits) {
-        origins::shift(points, edits);
-    }
-    let js = if is_module(&file) {
-        if css.contains(PLAIN_SUFFIX) {
-            if let Some(points) = &mut points {
-                let removed = |(at, text): (usize, &str)| Edit {
-                    end: at + text.len(),
-                    delta: -(text.len() as isize),
-                };
-                let edits: Vec<_> = css.match_indices(PLAIN_SUFFIX).map(removed).collect();
-                origins::shift(points, &edits);
-            }
-            css = css.replace(PLAIN_SUFFIX, "");
-        }
-        facade(&output.exports.unwrap_or_default(), &files.suffix(&file))?
-    } else {
-        "export {};\n".into()
-    };
-
-    // The printer puts each license comment on lines of its own, before any rules.
-    let licenses: usize = stylesheet
-        .license_comments
-        .iter()
-        .map(|comment| comment.len() + "/**/\n".len())
-        .sum();
-    let has_rules = output.code.len() > licenses;
-    let texts = if trace == Trace::Skip {
-        Vec::new()
-    } else {
-        files.texts()
-    };
-    let revision = (trace != Trace::Skip && has_rules).then(|| {
-        let mut digest = Sha256::new();
-        for text in &texts {
-            for part in [prefix, text.file, text.original] {
-                digest.update((part.len() as u64).to_le_bytes());
-                digest.update(part);
-            }
-        }
-        digest.finalize().into()
-    });
-    let origins = points.map(|points| origins::trace(&points, &stylesheet.sources, &texts, prefix));
-    Ok((
-        js,
-        Style {
-            css,
-            revision,
-            origins,
-        },
-    ))
+    compiler::compile(&files, &file, source, trace).map_err(|e| format!("{logical}: {e}"))
 }
 
 struct Files<'s> {
@@ -244,115 +124,38 @@ struct Files<'s> {
     root: &'s Path,
     real_root: PathBuf,
     prefix: &'s str,
-    entry: PathBuf,
-    original: &'s str,
-    source: &'s str,
-    moves: global::Moves,
-    trace: Trace,
     inputs: &'s Inputs,
-    loaded: OnceLock<Box<Loaded>>,
-}
-
-// An append-only list, because the bundler borrows each source for as long as it borrows `Files`.
-struct Loaded {
-    file: String,
-    source: String,
-    // Kept only for a trace, and only if `source` was rewritten.
-    original: Option<String>,
-    moves: global::Moves,
-    next: OnceLock<Box<Loaded>>,
-}
-
-impl SourceProvider for Files<'_> {
-    type Error = io::Error;
-
-    fn read<'a>(&'a self, file: &Path) -> io::Result<&'a str> {
-        if file == self.entry {
-            return Ok(self.source);
-        }
-        let path = self.real_root.join(real_path(file));
-        self.inputs.track(&path);
-        let mut source = std::fs::read_to_string(path)?;
-        let mut original = None;
-        let mut moves = global::Moves::default();
-        // Lightning CSS only knows `:global` when the entry is a module.
-        if is_module(real_path(&self.entry))
-            && is_module(real_path(file))
-            && let Cow::Owned(rewritten) = global::rewrite(
-                &source,
-                (self.trace == Trace::Origins).then_some(&mut moves),
-            )
-        {
-            let written = std::mem::replace(&mut source, rewritten);
-            original = (self.trace != Trace::Skip).then_some(written);
-        }
-        let mut loaded = Box::new(Loaded {
-            file: real_path(file).into(),
-            source,
-            original,
-            moves,
-            next: OnceLock::new(),
-        });
-        let mut slot = &self.loaded;
-        loop {
-            let result = slot.set(loaded);
-            let current = slot.get().expect("the slot was just filled");
-            match result {
-                Ok(()) => return Ok(&current.source),
-                Err(rejected) => loaded = rejected,
-            }
-            slot = &current.next;
-        }
-    }
-
-    fn resolve(&self, specifier: &str, importer: &Path) -> io::Result<ResolveResult> {
-        if is_external(specifier) {
-            return Ok(ResolveResult::External(specifier.into()));
-        }
-        let importer = real_path(importer);
-        let found = if let Some(served) = specifier.strip_prefix('/') {
-            let inside = served
-                .strip_prefix(self.prefix)
-                .ok_or_else(|| outside(specifier))?;
-            self.locate("", inside)?
-        } else {
-            let directory = parent(importer);
-            match self.locate(directory, specifier)? {
-                None if !specifier.starts_with('.') => self.locate_package(directory, specifier)?,
-                found => found,
-            }
-        };
-        match found {
-            Some(file) => Ok(self.bundle_path(&file).into()),
-            None => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("could not resolve {specifier:?} from {importer}"),
-            )),
-        }
-    }
 }
 
 impl Files<'_> {
-    /// Every file that was read, sorted because the bundler reads them in no fixed order.
-    fn texts(&self) -> Vec<Text<'_>> {
-        let mut texts = vec![Text {
-            file: real_path(&self.entry),
-            original: self.original,
-            compiled: self.source,
-            moves: &self.moves,
-        }];
-        let mut slot = &self.loaded;
-        while let Some(loaded) = slot.get() {
-            texts.push(Text {
-                file: &loaded.file,
-                original: loaded.original.as_ref().unwrap_or(&loaded.source),
-                compiled: &loaded.source,
-                moves: &loaded.moves,
-            });
-            slot = &loaded.next;
+    fn read(&self, file: &str) -> Result<String, String> {
+        if !file.ends_with(".css") {
+            return Err(format!("expected a stylesheet, got {file:?}"));
         }
-        texts.sort_unstable_by(|a, b| a.file.cmp(b.file));
-        texts
+        let path = self.real_root.join(file);
+        self.inputs.track(&path);
+        std::fs::read_to_string(path).map_err(|error| format!("{file}: {error}"))
+    }
+
+    fn resolve(&self, importer: &str, specifier: &str) -> Result<String, String> {
+        self.resolve_file(importer, specifier)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("could not resolve {specifier:?} from {importer}"))
+    }
+
+    fn resolve_file(&self, importer: &str, specifier: &str) -> io::Result<Option<String>> {
+        if let Some(served) = specifier.strip_prefix('/') {
+            let inside = served
+                .strip_prefix(self.prefix)
+                .ok_or_else(|| outside(specifier))?;
+            self.locate("", inside)
+        } else {
+            let directory = parent(importer);
+            match self.locate(directory, specifier)? {
+                None if !specifier.starts_with('.') => self.locate_package(directory, specifier),
+                found => Ok(found),
+            }
+        }
     }
 
     /// Finds a file inside the root. The path is checked before the file system sees it, and again
@@ -387,15 +190,6 @@ impl Files<'_> {
             }
             directory = parent(directory);
         }
-    }
-
-    fn bundle_path(&self, file: &str) -> PathBuf {
-        let stem = if is_module(file) {
-            self.suffix(file)
-        } else {
-            PLAIN.into()
-        };
-        PathBuf::from(format!("{file}/{stem}.css"))
     }
 
     /// Mirrors esbuild's `CssLocalHash` and `CssLocalAppendice`, which Proscenium joins with `_`.
@@ -435,42 +229,6 @@ impl Files<'_> {
         suffix
     }
 
-    /// Replaces the printer's placeholders, which appear in the order of `dependencies`.
-    fn substitute(
-        &self,
-        code: &str,
-        dependencies: &[Dependency],
-        mut edits: Option<&mut Vec<Edit>>,
-    ) -> Result<String, String> {
-        let mut css = String::with_capacity(code.len());
-        let mut rest = code;
-        for dependency in dependencies {
-            let (placeholder, url) = match dependency {
-                Dependency::Import(import) => (&import.placeholder, import.url.clone()),
-                Dependency::Url(url) => {
-                    let file = real_path(Path::new(&url.loc.file_path));
-                    (&url.placeholder, self.rebase(file, &url.url)?)
-                }
-            };
-            let quoted = format!("\"{placeholder}\"");
-            let at = rest
-                .find(&quoted)
-                .ok_or_else(|| format!("no placeholder was printed for {url:?}"))?;
-            css.push_str(&rest[..at]);
-            let start = css.len();
-            write_string(&mut css, &url);
-            rest = &rest[at + quoted.len()..];
-            if let Some(edits) = &mut edits {
-                edits.push(Edit {
-                    end: code.len() - rest.len(),
-                    delta: (css.len() - start) as isize - quoted.len() as isize,
-                });
-            }
-        }
-        css.push_str(rest);
-        Ok(css)
-    }
-
     /// Makes a URL relative to `file` absolute, as the CSS is served from another path.
     fn rebase(&self, file: &str, url: &str) -> Result<String, String> {
         // Browsers ignore these characters, so they must not hide a `..`.
@@ -496,23 +254,12 @@ impl Files<'_> {
 
 /// The default export is Proscenium's Proxy, which scopes any name. Only names that compose others
 /// need an entry of their own. Names that are identifiers are also exported by name.
-fn facade(exports: &CssModuleExports, suffix: &str) -> Result<String, String> {
-    let compiled: HashMap<&str, &CssModuleExport> = exports
-        .values()
-        .map(|export| (export.name.as_str(), export))
-        .collect();
+fn facade(exports: &std::collections::BTreeMap<String, Vec<String>>, suffix: &str) -> String {
     let mut constants = String::new();
     let mut named = String::new();
     let mut composed = String::new();
-    for (index, (name, export)) in exports
-        .iter()
-        .collect::<BTreeMap<_, _>>()
-        .iter()
-        .enumerate()
-    {
-        let mut classes = Vec::new();
-        collect_classes(export, &compiled, &mut classes)?;
-        let value = quote(&classes.join(" ").replace(PLAIN_SUFFIX, ""));
+    for (index, (name, classes)) in exports.iter().enumerate() {
+        let value = quote(&classes.join(" "));
         if classes.len() > 1 {
             // Computed, so that `__proto__` is an ordinary key.
             let _ = write!(composed, "[{}]:{value},", quote(name));
@@ -523,59 +270,11 @@ fn facade(exports: &CssModuleExports, suffix: &str) -> Result<String, String> {
         }
     }
     let suffix = quote(&format!("_{suffix}"));
-    Ok(format!(
+    format!(
         "{constants}export{{{named}}};\n\
          export default /*#__PURE__*/new Proxy({{{composed}}},{{get(t,p,r){{\
          return p in t||typeof p===\"symbol\"?Reflect.get(t,p,r):p+{suffix}}}}});\n"
-    ))
-}
-
-/// Lists an export's own class, then everything it composes, each once.
-fn collect_classes<'a>(
-    export: &'a CssModuleExport,
-    compiled: &HashMap<&str, &'a CssModuleExport>,
-    classes: &mut Vec<&'a str>,
-) -> Result<(), String> {
-    if classes.contains(&export.name.as_str()) {
-        return Ok(());
-    }
-    classes.push(&export.name);
-    for reference in &export.composes {
-        match reference {
-            CssModuleReference::Local { name } => {
-                if let Some(local) = compiled.get(name.as_str()) {
-                    collect_classes(local, compiled, classes)?;
-                } else if !classes.contains(&name.as_str()) {
-                    classes.push(name);
-                }
-            }
-            CssModuleReference::Global { name } => {
-                if !classes.contains(&name.as_str()) {
-                    classes.push(name);
-                }
-            }
-            // The bundler resolves `from` in top-level rules only.
-            CssModuleReference::Dependency { name, specifier } => {
-                return Err(format!(
-                    "`composes: {name} from {specifier:?}` must be in a top-level rule"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn located<T: Display>(error: Error<T>) -> String {
-    match error.loc {
-        Some(loc) => format!(
-            "{}:{}:{}: {}",
-            real_path(Path::new(&loc.filename)),
-            loc.line + 1,
-            loc.column,
-            error.kind
-        ),
-        None => error.kind.to_string(),
-    }
+    )
 }
 
 fn outside(specifier: &str) -> io::Error {
@@ -593,11 +292,6 @@ fn relative(root: &Path, file: &Path) -> io::Result<String> {
         .to_str()
         .map(|s| s.replace(std::path::MAIN_SEPARATOR, "/"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "path is not UTF-8"))
-}
-
-fn real_path(bundle_path: &Path) -> &str {
-    // Every bundle path is built from a `&str` by `bundle_path`.
-    bundle_path.parent().and_then(Path::to_str).unwrap_or("")
 }
 
 fn parent(path: &str) -> &str {

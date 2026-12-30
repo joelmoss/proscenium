@@ -111,8 +111,11 @@ fn follows_imports_and_counts_utf16_columns() {
         &dir.sheet("a.css"),
         &[
             (".b{", "/b.css", ".b{"),
+            ("content:", "/b.css", "content:"),
             (".c{", "/b.css", ".c{"),
+            ("color:", "/b.css", "color:"),
             (".a{", "/a.css", ".a{"),
+            ("color:", "/a.css", "color:"),
         ],
     );
 }
@@ -136,10 +139,15 @@ fn undoes_scoping_globals_and_urls() {
         &sheet,
         &[
             (".p\\:q{", "/plain.css", ".p\\:q{"),
+            ("color:", "/plain.css", "color:"),
             (".r{", "/plain.css", ".r{"),
+            ("color:", "/plain.css", "color:"),
             (".g .h{", "/m.module.css", ":global .g .h{"),
+            ("color:", "/m.module.css", "color:"),
             (".sm\\:x_", "/m.module.css", ".sm\\:x{"),
+            ("background:", "/m.module.css", "background:"),
             (".y_", "/m.module.css", ".y{"),
+            ("color:", "/m.module.css", "color:"),
         ],
     );
 }
@@ -153,10 +161,12 @@ fn finds_declarations_beside_nested_rules() {
         &dir.sheet("a.css"),
         &[
             (".a{color", "/a.css", ".a{"),
-            (".a .b{", "/a.css", ".b{"),
+            ("color:", "/a.css", "color:"),
+            (".b{", "/a.css", ".b{"),
+            ("color:", "/a.css", "color:"),
             ("@media print{", "/a.css", "@media print{"),
-            (".a{margin", "/a.css", "margin:0"),
-            (".a{padding", "/a.css", "padding"),
+            ("margin:", "/a.css", "margin:0"),
+            ("padding", "/a.css", "padding"),
         ],
     );
 }
@@ -181,6 +191,7 @@ fn maps_import_conditions_and_ignores_embedded_maps() {
         &[
             ("@media print{", "/a.css", "@import"),
             (".b{", "/b.css", ".b{"),
+            ("color:", "/b.css", "color:"),
         ],
     );
 }
@@ -208,6 +219,33 @@ fn revision_covers_imported_source_with_or_without_a_map() {
     let after = plain(&dir);
     assert_eq!(before.code, after.code);
     assert_ne!(before.revision, after.revision);
+}
+
+#[test]
+fn expanded_declarations_lead_to_their_own_files() {
+    let dir = Dir::new(
+        "mixins",
+        &[
+            (
+                "button.module.css",
+                ".button { @mixin ring from url('./ring.css'); color: red }",
+            ),
+            (
+                "ring.css",
+                "@define-mixin ring { outline: 1px solid; @mixin offset; }\n@define-mixin offset { outline-offset: 2px }",
+            ),
+        ],
+    );
+    let sheet = dir.sheet("button.module.css");
+    assert_rules(
+        &sheet,
+        &[
+            (".button_", "/button.module.css", ".button"),
+            ("outline:", "/ring.css", "outline:"),
+            ("outline-offset:", "/ring.css", "outline-offset:"),
+            ("color:", "/button.module.css", "color:"),
+        ],
+    );
 }
 
 #[test]

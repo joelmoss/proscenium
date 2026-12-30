@@ -15,6 +15,7 @@ pub(super) enum Kind {
     Quoted,
     Url,
     Bad,
+    TooDeep,
     Other,
     Delim(u8),
 }
@@ -24,6 +25,7 @@ pub(super) struct Token {
     pub kind: Kind,
     pub start: usize,
     pub end: usize,
+    pub stop: usize,
     size: usize,
 }
 
@@ -78,7 +80,7 @@ fn ident(s: &[u8]) -> bool {
     rest.first().is_some_and(|&c| initial(c) || c == b'-') || escaped(rest)
 }
 
-fn escape(text: &str) -> (char, usize) {
+pub(super) fn escape(text: &str) -> (char, usize) {
     let bytes = text.as_bytes();
     let digits = bytes
         .iter()
@@ -157,6 +159,7 @@ pub(super) fn parse(css: &str) -> Vec<Token> {
         if stack.last().is_some_and(|&(_, close)| close == c) {
             let (index, _): (usize, u8) = stack.pop().unwrap();
             tokens[index].size = tokens.len() - index;
+            tokens[index].stop = i;
             continue;
         }
         let mut close = None;
@@ -203,6 +206,7 @@ pub(super) fn parse(css: &str) -> Vec<Token> {
                         kind: Function,
                         start,
                         end: i,
+                        stop: i,
                         size: 1,
                     };
                     let mut arg = i;
@@ -230,7 +234,13 @@ pub(super) fn parse(css: &str) -> Vec<Token> {
         if let Some(end) = close {
             // Bound subsequent recursive visitors even on malformed input.
             if stack.len() == 256 {
-                return Vec::new();
+                return vec![Token {
+                    kind: TooDeep,
+                    start,
+                    end: i,
+                    stop: i,
+                    size: 1,
+                }];
             }
             stack.push((tokens.len(), end));
         }
@@ -238,11 +248,14 @@ pub(super) fn parse(css: &str) -> Vec<Token> {
             kind,
             start,
             end: i,
+            stop: i,
             size: 1,
         });
     }
     for (index, _) in stack {
+        tokens[index].kind = Bad;
         tokens[index].size = tokens.len() - index;
+        tokens[index].stop = bytes.len();
     }
     tokens
 }

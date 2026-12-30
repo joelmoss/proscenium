@@ -1065,7 +1065,12 @@ bin/rails server
 
 Visit `/flyrail` and click "Load details". Rails serves the page and compiles each requested
 module in the same process. You don't need a watcher, an asset server or a precompile step.
-The trial serves native ES modules and CSS, including CSS Modules. It groups consecutive
+The trial serves native ES modules and CSS, including CSS Modules. Flyrail compiles
+stylesheets in Rust and leaves CSS nesting for the browser. It resolves local imports,
+rebases URLs and expands Proscenium mixins. A missing or malformed mixin fails the build
+rather than issuing a warning. Source maps point to the definition of an expanded declaration.
+
+Flyrail groups consecutive
 local stylesheets without custom link options in registration order. Static imports apply
 their CSS in dependency order before the entry runs. Lazy imports wait for their styles.
 

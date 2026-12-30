@@ -234,7 +234,11 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
     get '/node_modules/@rubygems/gem1/%6dixin.css'
 
     assert_equal 200, response.status
-    assert_includes response.body, flyrail? ? '@rubygems/gem1/mixin.css' : 'vendor/gem1/mixin.css'
+    if flyrail?
+      assert_empty response.body.strip, 'A file containing only a mixin emits no rules'
+    else
+      assert_includes response.body, 'vendor/gem1/mixin.css'
+    end
   end
 
   it 'serves javascript' do

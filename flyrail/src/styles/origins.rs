@@ -1,254 +1,58 @@
-// Follows each printed rule back to its place in the file as written. Lightning CSS reports where
-// it prints a rule and where it parsed it. Both need correcting for the changes made around it.
-use super::global::Moves;
-use super::syntax::{Kind, Values, parse};
-use super::{Style, real_path};
+//! Record each token's origin when emitting it. Only debug requests retain the sources.
+use super::Style;
 use crate::sourcemap::push_vlq;
-use parcel_sourcemap::SourceMap;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::Path;
 
-/// A file that the bundler read.
-pub(super) struct Text<'a> {
-    pub(super) file: &'a str,
-    pub(super) original: &'a str,
-    /// What was parsed, which `moves` leads back from.
-    pub(super) compiled: &'a str,
-    pub(super) moves: &'a Moves,
-}
-
-/// The logical path and text of each file that has rules in the CSS, and where those rules are.
+#[derive(Default)]
 pub(super) struct Origins {
     sources: Vec<(String, String)>,
     points: Vec<Origin>,
+    lines: Vec<Vec<usize>>,
 }
 
-#[derive(Clone, Copy, Default)]
 struct Origin {
-    /// A byte offset in the CSS. The other positions are as in a source map.
     at: usize,
     source: usize,
     line: usize,
     column: usize,
 }
 
-/// A rule's byte offset in the CSS, and the position in `compiled` that it was parsed from.
-#[derive(Clone, Copy)]
-pub(super) struct Point {
-    at: usize,
-    source: usize,
-    line: usize,
-    column: usize,
-}
-
-/// A replacement that ends at the offset `end`, and made the text `delta` bytes longer.
-pub(super) struct Edit {
-    pub(super) end: usize,
-    pub(super) delta: isize,
-}
-
-/// Moves points to where they are after `edits`. Both are in order.
-pub(super) fn shift(points: &mut [Point], edits: &[Edit]) {
-    let mut edits = edits.iter().peekable();
-    let mut moved = 0;
-    for point in points {
-        while let Some(edit) = edits.next_if(|edit| edit.end <= point.at) {
-            moved += edit.delta;
-        }
-        point.at = point.at.strict_add_signed(moved);
-    }
-}
-
-/// Reads the positions that the printer recorded while it wrote `code`.
-pub(super) fn printed(code: &str, map: &SourceMap, files: &[String], scoped: bool) -> Vec<Point> {
-    let mappings = map.get_mappings();
-    let Some(first) = mappings.first() else {
-        return Vec::new();
-    };
-    // Minified rules are all on one line, which follows the license comments.
-    let start = match first.generated_line as usize {
-        0 => 0,
-        line => memchr::memchr_iter(b'\n', code.as_bytes())
-            .nth(line - 1)
-            .map_or(code.len(), |newline| newline + 1),
-    };
-    let mut points: Vec<_> = mappings
-        .iter()
-        .filter_map(|mapping| {
-            let original = mapping.original?;
-            Some(Point {
-                at: start + mapping.generated_column as usize,
-                source: original.source as usize,
-                line: original.original_line as usize,
-                column: original.original_column as usize,
-            })
-        })
-        .collect();
-    if scoped && code[start..].contains('\\') {
-        let suffixes: Vec<_> = files
+impl Origins {
+    pub(super) fn mark(&mut self, at: usize, path: &str, text: &str, offset: usize) {
+        let source = self
+            .sources
             .iter()
-            .filter_map(|file| Path::new(file).file_stem()?.to_str())
-            .collect();
-        let mut escapes = Escapes {
-            code,
-            suffixes,
-            uncounted: 0,
-            edits: Vec::new(),
-        };
-        escapes.read();
-        shift(&mut points, &escapes.edits);
-    }
-    // A rule can print nothing. The next rule then starts at the same place, and owns the text.
-    points.retain(|point| point.at < code.len());
-    points.dedup_by(|next, kept| {
-        let same = next.at == kept.at;
-        if same {
-            *kept = *next;
-        }
-        same
-    });
-    points
-}
-
-// The printer's column leaves out the characters that escape a scoped name.
-struct Escapes<'a> {
-    code: &'a str,
-    suffixes: Vec<&'a str>,
-    uncounted: usize,
-    edits: Vec<Edit>,
-}
-
-impl Escapes<'_> {
-    fn read(&mut self) {
-        for token in parse(self.code) {
-            if !matches!(token.kind, Kind::Name | Kind::Id | Kind::Hash) {
-                continue;
-            }
-            let text = &self.code[token.start..token.end];
-            if !text.contains('\\') {
-                continue;
-            }
-            let name = token.name(self.code);
-            let escapes = text
-                .trim_start_matches('#')
-                .len()
-                .saturating_sub(name.len());
-            if escapes > 0 && self.is_scoped(&name) {
-                self.uncounted += escapes;
-                self.edits.push(Edit {
-                    end: token.end - self.uncounted,
-                    delta: escapes as isize,
-                });
-            }
-        }
-    }
-
-    fn is_scoped(&self, name: &str) -> bool {
-        self.suffixes.iter().any(|suffix| {
-            name.strip_suffix(suffix)
-                .is_some_and(|local| local.ends_with('_'))
-        })
-    }
-}
-
-/// `files` are the bundler's names, which `points` refer to by index. `texts` are sorted by file.
-pub(super) fn trace(
-    points: &[Point],
-    files: &[String],
-    texts: &[Text<'_>],
-    prefix: &str,
-) -> Origins {
-    let text_of: Vec<_> = files
-        .iter()
-        .map(|file| {
-            let file = real_path(Path::new(file));
-            texts
-                .binary_search_by(|text| text.file.cmp(file))
-                .expect("the bundler only names files that it read")
-        })
-        .collect();
-    let mut order: Vec<usize> = (0..points.len()).collect();
-    order.sort_unstable_by_key(|&index| {
-        let point = &points[index];
-        (text_of[point.source], point.line, point.column)
-    });
-
-    let mut sources = Vec::new();
-    let mut origins = vec![Origin::default(); points.len()];
-    for group in order.chunk_by(|&a, &b| text_of[points[a].source] == text_of[points[b].source]) {
-        let text = &texts[text_of[points[group[0]].source]];
-        // Each list of positions is sorted, so that the text is only read once for it.
-        let mut cursor = Cursor::new(text.compiled, true);
-        let mut offsets: Vec<_> = group
-            .iter()
-            .map(|&index| {
-                let point = &points[index];
-                cursor.advance(|cursor| (cursor.line, cursor.column) >= (point.line, point.column));
-                (cursor.at, index)
-            })
-            .collect();
-        let bytes = text.compiled.as_bytes();
-        if offsets
-            .iter()
-            .any(|&(at, _)| at > 0 && matches!(bytes[at - 1], b':' | b'{'))
-        {
-            let mut starts = HashMap::new();
-            declarations(Values(&parse(text.compiled)), None, &mut starts);
-            for (at, _) in &mut offsets {
-                *at = starts.get(&*at).copied().unwrap_or(*at);
-            }
-        }
-        for (at, _) in &mut offsets {
-            *at = text.moves.original(*at);
-        }
-        offsets.sort_unstable();
-
-        let mut cursor = Cursor::new(text.original, false);
-        for (offset, index) in offsets {
-            cursor.advance(|cursor| cursor.at >= offset);
-            origins[index] = Origin {
-                at: points[index].at,
-                source: sources.len(),
-                line: cursor.line,
-                column: cursor.column,
-            };
-        }
-        sources.push((format!("/{prefix}{}", text.file), text.original.to_owned()));
-    }
-    Origins {
-        sources,
-        points: origins,
-    }
-}
-
-// Declarations beside nested rules are reported just after the brace that opens their block, or
-// just after the colon of the first one. This leads from both to the start of the declaration.
-fn declarations(values: Values, mut open: Option<usize>, starts: &mut HashMap<usize, usize>) {
-    let mut name = None;
-    for (token, children) in values {
-        let start = token.start;
-        if let Some(open) = open.take() {
-            starts.insert(open, start);
-        }
-        let end = token.end;
-        let before = name.take();
-        match token.kind {
-            Kind::Name => name = Some(start),
-            Kind::Delim(b':') => {
-                if let Some(before) = before {
-                    starts.insert(end, before);
+            .position(|(name, _)| name == path)
+            .unwrap_or_else(|| {
+                let mut starts = vec![0];
+                for (i, c) in text.match_indices(['\r', '\n']) {
+                    if c != "\r" || !text[i + 1..].starts_with('\n') {
+                        starts.push(i + 1);
+                    }
                 }
-            }
-            Kind::Block => {
-                declarations(children, Some(end), starts);
-            }
-            _ => {}
+                self.lines.push(starts);
+                self.sources.push((path.to_owned(), text.to_owned()));
+                self.sources.len() - 1
+            });
+        let starts = &self.lines[source];
+        let line = starts.partition_point(|&start| start <= offset) - 1;
+        let column = text[starts[line]..offset].encode_utf16().count();
+        self.points.push(Origin {
+            at,
+            source,
+            line,
+            column,
+        });
+    }
+
+    pub(super) fn prepend(&mut self, bytes: usize) {
+        for point in &mut self.points {
+            point.at += bytes;
         }
     }
 }
 
-// Lines and UTF-16 columns, from a position that only moves forwards.
 struct Cursor<'a> {
     text: &'a str,
     at: usize,

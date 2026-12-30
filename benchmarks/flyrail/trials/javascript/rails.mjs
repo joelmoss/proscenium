@@ -7,6 +7,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { runInNewContext } from 'node:vm'
+import { chromium } from 'playwright'
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'flyrail-rails-')))
 const output = join(base, 'out.js')
@@ -14,7 +15,7 @@ const bin = resolve(import.meta.dirname, '../../../../tmp/flyrail-js/release', p
 const compile = (config, entry) => spawnSync(bin, ['rails', config, entry, output], { encoding: 'utf8' })
 const read = ext => readFileSync(join(base, `out.${ext}`), 'utf8')
 
-function probes() {
+async function probes() {
   function put(path, content) {
     const file = join(base, path)
     mkdirSync(dirname(file), { recursive: true })
@@ -124,10 +125,28 @@ function probes() {
   put('app/global.js', `import s from './styles/global.module.css'; export const local = s.local`)
   const globals = compile(config, 'global.js')
   assert.equal(globals.status, 0, globals.stderr)
-  assert.equal(read('css').trim().replace(/_[0-9a-f]{8}_[\w-]+/g, '_X'), '.imported{top:1px}.inner_X{top:2px}' +
-    '.panel_X{color:red}.panel_X .example{color:#00f}.panel_X .example .deep:is(.x,#id){top:3px}' +
-    '.theme .panel_X{top:4px}.panel_X .local_X{top:5px}.list_X .item{top:6px}' +
-    '.list_X .item .mine_X{top:7px}.after_X{top:8px}')
+  // Native nesting preserves the order of declarations and nested rules. Check what the
+  // browser applies rather than requiring a compiler to flatten the selectors.
+  const browser = await chromium.launch()
+  try {
+    const page = await browser.newPage()
+    const css = read('css')
+    const suffix = css.match(/\.panel(_[0-9a-f]{8}_[\w-]+)/)[1]
+    const inner = css.match(/\.inner(_[0-9a-f]{8}_[\w-]+)/)[1]
+    await page.setContent(`<style>${css}</style><main class="theme">
+      <div class="imported"></div><div class="inner${inner}"></div>
+      <div class="panel${suffix}"><div class="example"><div class="deep x"></div></div>
+        <div class="local${suffix}"></div></div>
+      <div class="list${suffix}"><div class="item"><div class="mine${suffix}"></div></div></div>
+      <div class="after${suffix}"></div></main>`)
+    const result = await page.locator('main div').evaluateAll(nodes => nodes.map(node => {
+      const style = getComputedStyle(node)
+      return [style.top, style.color]
+    }))
+    assert.deepEqual(result.map(([top]) => top), ['1px','2px','4px','auto','3px','5px','auto','6px','7px','8px'])
+    assert.equal(result[2][1], 'rgb(255, 0, 0)')
+    assert.equal(result[3][1], 'rgb(0, 0, 255)')
+  } finally { await browser.close() }
   put('app/styles/global.module.css', '.panel > :global { .example { color: blue } }')
   assert.notEqual(compile(config, 'global.js').status, 0)
   put('app/start.js', `import './bridge.js'`)
@@ -299,7 +318,7 @@ function benchmark(config) {
 try {
   const configs = process.argv.slice(2)
   if (configs.length) console.log(JSON.stringify(configs.map(benchmark)))
-  else probes()
+  else await probes()
 } finally {
   rmSync(base, { recursive: true, force: true })
 }
