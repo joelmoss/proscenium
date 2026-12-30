@@ -47,12 +47,14 @@ module Proscenium
 
     # A tag helper's source with no leading slash, looked up in the manifest's own key space:
     # `/app/...` for an app file, `@rubygems/...` for a gem's. An entry holds its outputs, the
-    # entry's own first. With no entry, the URL the middleware serves it at, as Resolver builds it.
+    # entry's own first. With no entry, the URL the middleware serves it at, as Resolver builds it,
+    # or an error where nothing would serve it (see `Manifest.page_outputs`).
     def compute_asset_path(path, options = {})
       if %i[javascript stylesheet].include?(options[:type])
         gem = path.start_with?('@rubygems/')
-        return Proscenium::Manifest[gem ? path : "/#{path}"]&.first ||
-               (gem ? "/node_modules/#{path}" : "/#{path}")
+        url_path = gem ? "/node_modules/#{path}" : "/#{path}"
+        found = Proscenium::Manifest[gem ? path : url_path]
+        return Proscenium::Manifest.page_outputs(url_path, found)&.first || url_path
       end
 
       super

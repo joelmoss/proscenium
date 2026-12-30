@@ -35,6 +35,9 @@ module Proscenium
     }
 
     config.after_initialize do |app|
+      if config.proscenium.flyrail_library
+        Proscenium::Flyrail::Settings.validate!(config.proscenium)
+      end
       config.proscenium.output_path ||=
         Pathname.new(File.join(app.config.paths['public'].first, app.config.proscenium.output_dir))
       config.proscenium.manifest_path = config.proscenium.output_path.join('.manifest.json')

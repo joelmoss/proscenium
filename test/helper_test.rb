@@ -2,6 +2,25 @@
 
 require 'test_helper'
 class Proscenium::HelperTest < ActionDispatch::IntegrationTest
+  # Assert against the actual tag, including its attributes, whether the URL is a single file,
+  # a signed module or a verified group of stylesheets.
+  def assert_asset(selector, **)
+    if Proscenium.config.flyrail_library
+      selector = selector.sub(%r{"/app/views/[^"]+"}) do |quoted|
+        path = quoted.delete('"')
+        url = if path.end_with?('.js')
+                Proscenium::Flyrail.module_url(path)
+              else
+                css_select('link[rel="stylesheet"]').map { it['href'] }.find do |href|
+                  Proscenium::Flyrail::Sheets.verify(href)&.include?(path)
+                end || path
+              end
+        %("#{url}")
+      end
+    end
+    assert_dom selector, **
+  end
+
   describe '#css_module' do
     it 'transforms class names beginning with @' do
       page = Capybara::Node::Simple.new(CssmHelperController.render(:index))
@@ -70,14 +89,53 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
       assert_includes helpers.javascript_include_tag('@rubygems/gem1/missing'),
                       'src="/node_modules/@rubygems/gem1/missing.js"'
     end
+
+    describe 'with Flyrail in production' do
+      around do |test|
+        with_flyrail_production({}) { test.call }
+      end
+
+      # Set here, as the outer `before` replaces whatever `around` sets.
+      before do
+        Proscenium::Manifest.manifest = { flyrail: true, '@rubygems/gem1/x.js' => ['/a.js'] }
+      end
+
+      it 'raises for a script or stylesheet that was not precompiled' do
+        error = assert_raises(Proscenium::Error) { helpers.javascript_include_tag('app/missing') }
+        assert_match(%r{/app/missing\.js.*config\.proscenium\.precompile}, error.message)
+        assert_raises(Proscenium::Error) { helpers.stylesheet_link_tag('app/missing') }
+      end
+
+      it "returns the output of a gem's entry" do
+        assert_includes helpers.javascript_include_tag('@rubygems/gem1/x'), 'src="/a.js"'
+      end
+
+      it 'leaves a remote URL and a file type it does not compile alone' do
+        assert_includes helpers.javascript_include_tag('https://cdn.example/x.js'),
+                        'src="https://cdn.example/x.js"'
+        assert_includes helpers.javascript_include_tag('constants.rjs', extname: false),
+                        'src="/constants.rjs"'
+      end
+
+      it 'leaves a file in the public directory alone' do
+        file = Pathname.new(Rails.configuration.paths['public'].first)
+                       .join("flyrail-public-#{Process.pid}.js")
+        file.write('')
+
+        assert_includes helpers.javascript_include_tag(file.basename.to_s),
+                        "src=\"/#{file.basename}\""
+      ensure
+        file&.delete if file&.exist?
+      end
+    end
   end
 
   describe '#include_stylesheets' do
     it 'includes side loaded stylesheets' do
       get '/'
 
-      assert_dom 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"]'
-      assert_dom 'link[rel="stylesheet"][href="/app/views/bare_pages/home.css"]'
+      assert_asset 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"]'
+      assert_asset 'link[rel="stylesheet"][href="/app/views/bare_pages/home.css"]'
     end
   end
 
@@ -85,8 +143,8 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
     it 'includes side loaded javascripts' do
       get '/'
 
-      assert_dom 'script[src="/app/views/layouts/bare.js"]'
-      assert_dom 'script[src="/app/views/bare_pages/home.js"]'
+      assert_asset 'script[src="/app/views/layouts/bare.js"]'
+      assert_asset 'script[src="/app/views/bare_pages/home.js"]'
     end
 
     # A UI gem's Select sideloads its own script `lazy: true`, to load it itself when needed: it
@@ -96,8 +154,8 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
       BarePagesController.before_action lazy
       get '/'
 
-      assert_dom 'script[src="/app/views/bare_pages/home.js"]'
-      assert_dom 'script[src="/app/views/layouts/bare.js"]', count: 0
+      assert_asset 'script[src="/app/views/bare_pages/home.js"]'
+      assert_asset 'script[src="/app/views/layouts/bare.js"]', count: 0
     ensure
       BarePagesController.skip_before_action lazy
     end
@@ -107,11 +165,11 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
     it 'includes side loaded assets' do
       get '/include_assets'
 
-      assert_dom 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"]'
-      assert_dom 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
-      assert_dom 'script[src="/app/views/pages/_side.js"]'
-      assert_dom 'script[src="/app/views/layouts/bare.js"]'
-      assert_dom 'script[src="/app/views/bare_pages/include_assets.js"]'
+      assert_asset 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"]'
+      assert_asset 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
+      assert_asset 'script[src="/app/views/pages/_side.js"]'
+      assert_asset 'script[src="/app/views/layouts/bare.js"]'
+      assert_asset 'script[src="/app/views/bare_pages/include_assets.js"]'
     end
   end
 
@@ -125,8 +183,8 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
         it 'prepends side loaded assets to the response body' do
           get '/include_assets', headers: { header => 'foo' }
 
-          assert_dom 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
-          assert_dom 'script[src="/app/views/bare_pages/include_assets.js"]'
+          assert_asset 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
+          assert_asset 'script[src="/app/views/bare_pages/include_assets.js"]'
 
           # Prepended, not injected at the placeholder: the placeholder comment survives and the
           # body opens with the asset tags.
@@ -170,11 +228,11 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
         BarePagesController.sideload_assets css: proc { params[:no_css].nil? }
 
         get '/?no_css=1'
-        assert_not_includes @response.body, '<link rel="stylesheet"'
+        assert_dom 'link[rel="stylesheet"]:not([href$=".mjs.css"])', count: 0
         assert_kind_of Proc, BarePagesController.sideload_assets_options[:css]
 
         get '/'
-        assert_dom 'link[rel="stylesheet"][href="/app/views/bare_pages/home.css"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/bare_pages/home.css"]'
       ensure
         BarePagesController.sideload_assets nil
       end
@@ -200,11 +258,11 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
     context 'false in view template, then a render that does not set it' do
       it 'includes the view template assets again' do
         get '/include_assets?sideload_view_assets=false'
-        assert_not_includes @response.body, 'bare_pages/include_assets.css'
+        assert_asset 'link[href="/app/views/bare_pages/include_assets.css"]', count: 0
 
         get '/include_assets'
-        assert_dom 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
-        assert_dom 'script[src="/app/views/bare_pages/include_assets.js"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
+        assert_asset 'script[src="/app/views/bare_pages/include_assets.js"]'
       end
     end
 
@@ -217,10 +275,10 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
       context "false in #{kind}, then a render that does not set it" do
         it "includes the #{kind} assets again" do
           get "/include_assets?#{param}=false"
-          assert_dom selector, count: 0
+          assert_asset selector, count: 0
 
           get '/include_assets'
-          assert_dom selector
+          assert_asset selector
         end
       end
     end
@@ -234,8 +292,8 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
         BarePagesController.sideload_assets proc { true }
         get '/include_assets'
 
-        assert_dom 'script[src="/app/views/pages/_side.js"]'
-        assert_dom 'link[rel="stylesheet"][href="/app/views/pages/_side_layout.css"]'
+        assert_asset 'script[src="/app/views/pages/_side.js"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/pages/_side_layout.css"]'
       ensure
         BarePagesController.sideload_assets nil
       end
@@ -246,7 +304,7 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
         BarePagesController.sideload_assets css: false
         get '/'
 
-        assert_not_includes @response.body, '<link rel="stylesheet"'
+        assert_dom 'link[rel="stylesheet"]:not([href$=".mjs.css"])', count: 0
       ensure
         BarePagesController.sideload_assets nil
       end
@@ -257,8 +315,8 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
         BarePagesController.sideload_assets css: { class: :foo }
         get '/'
 
-        assert_dom 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"][class="foo"]'
-        assert_dom 'link[rel="stylesheet"][href="/app/views/bare_pages/home.css"][class="foo"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"][class="foo"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/bare_pages/home.css"][class="foo"]'
       ensure
         BarePagesController.sideload_assets nil
       end
@@ -280,8 +338,8 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
         BarePagesController.sideload_assets js: { defer: true }
         get '/'
 
-        assert_dom 'script[src="/app/views/layouts/bare.js"][defer="defer"]'
-        assert_dom 'script[src="/app/views/bare_pages/home.js"][defer="defer"]'
+        assert_asset 'script[src="/app/views/layouts/bare.js"][defer="defer"]'
+        assert_asset 'script[src="/app/views/bare_pages/home.js"][defer="defer"]'
       ensure
         BarePagesController.sideload_assets nil
       end
@@ -292,8 +350,8 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
         BarePagesController.sideload_assets false
         get '/include_assets?sideload_view_assets=true'
 
-        assert_dom 'script[src="/app/views/bare_pages/include_assets.js"]'
-        assert_dom 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
+        assert_asset 'script[src="/app/views/bare_pages/include_assets.js"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
       ensure
         BarePagesController.sideload_assets nil
       end
@@ -304,7 +362,7 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
         BarePagesController.sideload_assets false
         get '/include_assets?sideload_partial_assets=true'
 
-        assert_dom 'script[src="/app/views/pages/_side.js"]'
+        assert_asset 'script[src="/app/views/pages/_side.js"]'
       ensure
         BarePagesController.sideload_assets nil
       end
@@ -314,10 +372,10 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
       it 'does not include template view assets' do
         get '/include_assets?sideload_view_assets=false'
 
-        assert_dom 'link[rel="stylesheet"][href="/app/views/pages/_side_layout.css"]'
-        assert_dom 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"]'
-        assert_dom 'script[src="/app/views/pages/_side.js"]'
-        assert_dom 'script[src="/app/views/layouts/bare.js"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/pages/_side_layout.css"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"]'
+        assert_asset 'script[src="/app/views/pages/_side.js"]'
+        assert_asset 'script[src="/app/views/layouts/bare.js"]'
       end
     end
 
@@ -325,10 +383,10 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
       it 'does not include template layout assets' do
         get '/include_assets?sideload_layout_assets=false'
 
-        assert_dom 'link[rel="stylesheet"][href="/app/views/pages/_side_layout.css"]'
-        assert_dom 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
-        assert_dom 'script[src="/app/views/pages/_side.js"]'
-        assert_dom 'script[src="/app/views/bare_pages/include_assets.js"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/pages/_side_layout.css"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
+        assert_asset 'script[src="/app/views/pages/_side.js"]'
+        assert_asset 'script[src="/app/views/bare_pages/include_assets.js"]'
       end
     end
 
@@ -336,11 +394,11 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
       it 'does not include partial assets' do
         get '/include_assets?sideload_partial_assets=false'
 
-        assert_dom 'link[rel="stylesheet"][href="/app/views/pages/_side_layout.css"]'
-        assert_dom 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"]'
-        assert_dom 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
-        assert_dom 'script[src="/app/views/layouts/bare.js"]'
-        assert_dom 'script[src="/app/views/bare_pages/include_assets.js"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/pages/_side_layout.css"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
+        assert_asset 'script[src="/app/views/layouts/bare.js"]'
+        assert_asset 'script[src="/app/views/bare_pages/include_assets.js"]'
       end
     end
 
@@ -348,11 +406,11 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
       it 'does not include partial layout assets' do
         get '/include_assets?sideload_partial_layout_assets=false'
 
-        assert_dom 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"]'
-        assert_dom 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
-        assert_dom 'script[src="/app/views/pages/_side.js"]'
-        assert_dom 'script[src="/app/views/layouts/bare.js"]'
-        assert_dom 'script[src="/app/views/bare_pages/include_assets.js"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/layouts/bare.css"]'
+        assert_asset 'link[rel="stylesheet"][href="/app/views/bare_pages/include_assets.css"]'
+        assert_asset 'script[src="/app/views/pages/_side.js"]'
+        assert_asset 'script[src="/app/views/layouts/bare.js"]'
+        assert_asset 'script[src="/app/views/bare_pages/include_assets.js"]'
       end
     end
   end

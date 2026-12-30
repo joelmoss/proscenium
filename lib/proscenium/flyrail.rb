@@ -8,6 +8,7 @@ module Proscenium
   # far. A dependency request can go to a different worker from its importer.
   module Flyrail
     autoload :Sheets, 'proscenium/flyrail/sheets'
+    autoload :Settings, 'proscenium/flyrail/settings'
     autoload :Publication, 'proscenium/flyrail/publication'
     LOCK = Mutex.new
     PREFIX = '/_flyrail/'

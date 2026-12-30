@@ -129,11 +129,48 @@ class Proscenium::ImporterTest < ActiveSupport::TestCase
     end
   end
 
+  describe '.import with Flyrail in production' do
+    it 'raises for a local file that was not precompiled, and imports nothing' do
+      with_flyrail_production({ flyrail: true }) do
+        %w[x.js x.css x.module.css].each do |name|
+          file = Rails.root.join('app', name).to_s
+          error = assert_raises(Proscenium::Error) { subject.import file }
+          assert_includes error.message, "/app/#{name}"
+        end
+      end
+
+      assert_empty subject.imported
+    end
+
+    it 'imports the output of an app file, a gem file and a package' do
+      gem_file = Proscenium.root.join('lib/proscenium/runtime/bun.js').to_s
+      # What the compiler answers for a package: its key is the specifier, its entry is by URL.
+      Proscenium::Resolver.resolved['pkg/x.js'] =
+        ['pkg/x.js', '/node_modules/pkg/x.js', Rails.root.join('node_modules/pkg/x.js').to_s]
+
+      with_flyrail_production({ flyrail: true,
+                                '/app/x.js' => ['/assets/x-1.js'],
+                                '@rubygems/proscenium/runtime/bun.js' => ['/assets/bun-1.js'],
+                                '/node_modules/pkg/x.js' => ['/assets/pkg-1.js'] }) do
+        [Rails.root.join('app/x.js').to_s, gem_file, 'pkg/x.js'].each { subject.import it }
+      end
+
+      assert_equal %w[/assets/x-1.js /assets/bun-1.js /assets/pkg-1.js], subject.imported.keys
+    end
+
+    it 'imports remote files as they are' do
+      urls = %w[https://cdn.example/x.js //cdn.example/x.css https://cdn.example/x.module.css]
+      with_flyrail_production({ flyrail: true }) { urls.each { subject.import it } }
+
+      assert_equal urls, subject.imported.keys
+    end
+  end
+
   # Public: apps call these to write their own tags.
   describe '.each_stylesheet and .each_javascript' do
     before do
-      subject.import '/app/views/a.css'
-      subject.import '/app/views/a.js', type: :module
+      subject.import Rails.root.join('app/views/a.css').to_s
+      subject.import Rails.root.join('app/views/a.js').to_s, type: :module
     end
 
     it 'yields each stylesheet and, with delete: true, removes it from the imports' do

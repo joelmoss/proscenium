@@ -32,14 +32,17 @@ module Proscenium
       #   or a URL, which has no file on disk. Should be the actual asset file, eg. app.css,
       #   some/component.js.
       # @return [String|nil] the digest of the imported file path if a css module (*.module.css).
+      # @raise [Proscenium::Error] if Flyrail serves production and the file was not precompiled.
       #
       # @api public: an extension point for component gems (README, "Extending Proscenium").
       def import(filepath, sideloaded: false, **)
         self.imported ||= {}
 
+        manifest_path, url_path, abs_path = Resolver.resolve(filepath, as_array: true)
+        outputs = Array(Manifest.page_outputs(url_path, manifest_path) || url_path)
+
         if filepath.end_with?('.module.css')
-          manifest_path, non_manifest_path, abs_path = Resolver.resolve(filepath, as_array: true)
-          filepath = Array(manifest_path || non_manifest_path)[0]
+          filepath = outputs.first
 
           # A URL has no file on disk, so the URL is the module's identity. Taken after the
           # reassignment above, so the digest and the suffix cache below agree on it. An entry the
@@ -68,7 +71,7 @@ module Proscenium
 
           "#{digest}#{transformed_path}"
         else
-          Array(Resolver.resolve(filepath)).each { |fp| store(fp, sideloaded, **) }
+          outputs.each { |fp| store(fp, sideloaded, **) }
         end
       end
 

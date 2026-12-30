@@ -328,6 +328,14 @@ impl Project<'_> {
         if file.extension().is_some_and(|ext| ext == "cjs") {
             return Err(format!("{path}: {}", super::COMMONJS));
         }
+        if matches!(
+            file.extension().and_then(|ext| ext.to_str()),
+            Some("ts" | "tsx")
+        ) {
+            return Err(format!(
+                "{path}: TypeScript is unsupported. Supply JavaScript (.js) or JSX (.jsx) instead"
+            ));
+        }
         inputs.resolved(file);
         let source = fs::read_to_string(&file).map_err(|e| format!("{path}: {e}"))?;
         let source = match file.extension().and_then(|ext| ext.to_str()) {

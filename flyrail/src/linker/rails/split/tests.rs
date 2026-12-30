@@ -67,6 +67,19 @@ fn linked_packages_require_a_matching_installation() {
     );
 }
 
+#[test]
+fn unsupported_source_names_the_file_and_supported_alternative() {
+    let dir = Dir::new(
+        "unsupported-source",
+        &[("x.ts", ""), ("x.tsx", ""), ("x.cjs", "")],
+    );
+    let snapshot = load(&dir, "");
+    for (path, hint) in [("/x.ts", ".js"), ("/x.tsx", ".jsx"), ("/x.cjs", "ESM")] {
+        let error = module(&snapshot, path).unwrap_err().to_string();
+        assert!(error.contains(path) && error.contains(hint), "{error}");
+    }
+}
+
 fn emitted(snapshot: &Snapshot, file: &str) -> (String, Vec<Source>) {
     let project = snapshot.project().unwrap();
     let mut deps = Vec::new();

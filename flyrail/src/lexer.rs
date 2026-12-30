@@ -66,7 +66,14 @@ impl<'a> Names<'a> {
         let known = self.known.get_or_insert_with(|| {
             // The parser and resolver compare names with these, even if the source never
             // spells them without an escape.
-            let fixed = RESERVED.iter().copied().chain(["constructor", "require"]);
+            let fixed = RESERVED.iter().copied().chain([
+                "constructor",
+                "require",
+                "module",
+                "exports",
+                "__dirname",
+                "__filename",
+            ]);
             let letters = (0..LETTERS.len()).map(|i| &LETTERS[i..=i]);
             let words = self
                 .source

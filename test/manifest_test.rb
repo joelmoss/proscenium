@@ -81,6 +81,46 @@ class Proscenium::ManifestTest < ActiveSupport::TestCase
     end
   end
 
+  # Boot loads the manifest before assets:precompile can replace it, so a manifest from the other
+  # backend may only fail once a page needs it.
+  describe 'a manifest loaded by a production Flyrail app' do
+    def load_manifest(data)
+      dir = Pathname.new(Dir.mktmpdir('manifest'))
+      orig = Proscenium.config.manifest_path
+      Proscenium.config.manifest_path = dir.join('.manifest.json')
+      Proscenium.config.manifest_path.write(data.to_json)
+      with_flyrail_production({}) do
+        Proscenium::Manifest.load!
+        yield
+      end
+    ensure
+      Proscenium.config.manifest_path = orig if orig
+      FileUtils.rm_rf(dir) if dir
+    end
+
+    let(:outputs) do
+      { "#{Rails.root}/public/assets/x-1.js" => { entryPoint: "#{Rails.root}/app/x.js" } }
+    end
+
+    it 'loads one written by esbuild, and refuses its outputs when a page needs them' do
+      load_manifest({ outputs: }) do
+        found = Proscenium::Manifest['/app/x.js']
+        assert_equal ['/assets/x-1.js'], found
+
+        error = assert_raises(Proscenium::Error) do
+          Proscenium::Manifest.page_outputs('/app/x.js', found)
+        end
+        assert_match(/written by esbuild.*assets:precompile/, error.message)
+      end
+    end
+
+    it 'returns the outputs of one written by Flyrail' do
+      load_manifest({ flyrail: true, outputs: }) do
+        assert_equal ['/assets/x-1.js'], Proscenium::Manifest.page_outputs('/app/x.js', nil)
+      end
+    end
+  end
+
   describe '.load! with a gem entry point' do
     around do |test|
       @dir = Pathname.new(Dir.mktmpdir('manifest'))

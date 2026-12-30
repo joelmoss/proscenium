@@ -8,6 +8,25 @@ class Proscenium::FlyrailTest < ActiveSupport::TestCase
   before { @saved = ENV.to_h }
   after { ENV.replace(@saved) }
 
+  describe Proscenium::Flyrail::Settings do
+    it 'reports incompatible options together before compiling anything' do
+      config = Proscenium.config.dup
+      config.bundle = config.code_splitting = false
+      config.debug = true
+      config.esbuild_source_maps = 'none'
+      config.flyrail_source_maps = 'false'
+      config.external = ['pkg/*/*.js']
+      config.aliases = { react: nil }
+
+      error = assert_raises(ArgumentError) { Proscenium::Flyrail::Settings.validate!(config) }
+      names = %w[bundle code_splitting debug esbuild_source_maps flyrail_source_maps
+                 external aliases]
+      names.each do |name|
+        assert_includes error.message, name
+      end
+    end
+  end
+
   describe '.configuration' do
     it 'uses the actual Rails environment, custom ones included' do
       %w[test staging].each do |name|

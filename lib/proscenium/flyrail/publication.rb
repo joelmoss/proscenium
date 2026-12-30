@@ -97,7 +97,9 @@ module Proscenium
         # a build that is no longer live.
         latest = maps_root.join('latest.json')
         FileUtils.rm_f(latest) unless index
-        File.atomic_write(config.manifest_path) { it.write(JSON.generate(outputs:)) }
+        File.atomic_write(config.manifest_path) do |file|
+          file.write(JSON.generate(flyrail: true, outputs:))
+        end
         File.atomic_write(latest) { it.write(index) } if index
       end
 

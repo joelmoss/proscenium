@@ -35,12 +35,13 @@ app.config.root = Pathname(directory).realpath
 config = app.config.proscenium
 # Neither compiler's assets name their maps, so the served code is comparable in both modes.
 maps = ENV['PRIVATE_MAPS'] == '1'
-config.esbuild_source_maps = maps ? 'external' : 'none'
 if backend == 'flyrail'
   config.flyrail_source_maps = maps
   config.flyrail_library = File.expand_path(
     "../../../../tmp/flyrail-js/release/#{FFI.map_library_name('flyrail_js')}", __dir__
   )
+else
+  config.esbuild_source_maps = maps ? 'external' : 'none'
 end
 config.aliases = { 'react/jsx-runtime' => '/app/runtime.js' }
 config.aliases['react/jsx-dev-runtime'] = '/app/dev-runtime.js' if Rails.env.development?

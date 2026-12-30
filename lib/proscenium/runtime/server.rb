@@ -165,7 +165,7 @@ module Proscenium
         # into the bundle and rewrites the call to `Promise.resolve().then(...)`. Every other
         # module is byte-identical, so the one thing `bun test` cannot cover is the fetch itself -
         # which is a system test's job anyway.
-        Proscenium.config.code_splitting = false
+        Proscenium.config.code_splitting = false unless flyrail?
 
         # One daemon per test run, so this clears materialised modules between runs - including
         # after a run that died without shutting down. Cleared at boot rather than at exit so the

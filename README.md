@@ -950,11 +950,11 @@ You can define import aliases via the `config.proscenium.aliases` config option.
 ```ruby
 config.proscenium.aliases = {
   "utils": "/lib/utils.js",
-  "components": "/app/components"
+  "components/header": "/app/components/header.jsx"
 }
 ```
 
-You can then import using the alias:
+Aliases match the whole import specifier. You can then import using the alias:
 
 ```js
 import utils from "utils";
@@ -1103,14 +1103,24 @@ The maps contain source code. Keep `tmp/flyrail/maps` private. Its `latest.json`
 each asset path and its map file. Keep `builds/<build>.json` and the files it names to
 debug an older build, even if only comments changed between builds.
 
-The trial does not support TypeScript or CommonJS conversion.
+Flyrail takes JavaScript and JSX, not TypeScript. For a CommonJS dependency, choose an ES
+module or configure an explicit alias. Flyrail does not replace dependencies for you.
+Use `new URL("./asset", import.meta.url)` for a URL relative to the served module, not
+`__dirname` or `__filename`.
+
+Remove esbuild overrides for `bundle`, `code_splitting`, `debug` and `esbuild_source_maps`
+before switching. Flyrail groups production modules automatically and keeps dynamic imports
+lazy. Each `external` pattern can contain at most one `*`.
+
 For production, set `config.proscenium.precompile` as
 described above and run `RAILS_ENV=production bin/rails assets:precompile`. Flyrail groups
 the scripts together where their imports allow it. Each chunk's URL depends on its content
 and imports. Rails preloads static dependencies. Flyrail also publishes groups of up to 16 stylesheets in path
 order. Rails uses a group only when the page requests all its members consecutively in
 that order without custom link options. Otherwise it uses individual files. Serve the output as static
-files. Production does not compile missing files on demand. Unsupported modules fail rather than
+files. Rebuild the manifest when switching compilers. If a page requests a local entry missing
+from the Flyrail manifest, Rails reports which file to add to `config.proscenium.precompile`.
+Production does not compile missing files on demand. Unsupported modules fail rather than
 falling back to esbuild. Remove the setting to use esbuild again.
 
 ### Running tests

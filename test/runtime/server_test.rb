@@ -847,7 +847,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
     it "restores the app's own setting on shutdown" do
       was = Proscenium.config.code_splitting
 
-      started { refute Proscenium.config.code_splitting, 'start did not turn splitting off' }
+      started { assert_equal FLYRAIL && was, Proscenium.config.code_splitting }
 
       # Left set, this decides the build settings of every test that runs after this one.
       assert_equal was, Proscenium.config.code_splitting

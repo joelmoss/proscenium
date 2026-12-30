@@ -10,6 +10,8 @@ mod environment;
 mod names;
 mod optimize;
 mod syntax;
+#[cfg(all(test, feature = "rails"))]
+mod tests;
 pub(crate) use environment::Environment;
 use names::Bindings;
 
@@ -121,6 +123,7 @@ const TEMPLATE_IMPORT: u16 = 8192;
 const ENV_TARGET: u16 = 16384;
 const GROUP: u16 = 32768;
 const COMPUTED: &str = "computed dynamic import needs a known module URL";
+const NODE_PATHS: &str = "FLYRAIL002: __dirname and __filename do not exist in browser ES modules. Use import.meta.url or write the path as a string";
 // In the order of `Helper`. The runtime module exports all of them except the last, which its
 // package exports.
 const HELPERS: [&str; 5] = ["jsx", "jsxs", "Fragment", "jsxDEV", "createElement"];
@@ -851,14 +854,15 @@ impl<'a> Plan<'a> {
                 scope = self.scopes[scope].parent;
             }
             if scope == 0 {
-                if (self.native || self.link.is_some())
-                    && matches!(name, "require" | "module" | "exports")
-                {
-                    return Err(format!(
-                        "{}: free {name} at byte {}",
-                        crate::linker::COMMONJS,
-                        t.offset
-                    ));
+                if self.native || self.link.is_some() {
+                    let advice = match name {
+                        "require" | "module" | "exports" => Some(crate::linker::COMMONJS),
+                        "__dirname" | "__filename" => Some(NODE_PATHS),
+                        _ => None,
+                    };
+                    if let Some(advice) = advice {
+                        return Err(format!("{advice}: free {name} at byte {}", t.offset));
+                    }
                 }
                 t.scope = 0; // Free read: reserve even a single letter across the bundle.
             }
