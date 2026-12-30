@@ -55,17 +55,27 @@ pub(crate) fn link_with_env(
     jsx: bool,
     environment: Option<&str>,
 ) -> Result<crate::linker::Unit> {
+    link_group(source, jsx, environment, |_| {
+        Err("only static ES module dependencies can be bundled".into())
+    })
+}
+
+pub(crate) fn link_group(
+    source: &str,
+    jsx: bool,
+    environment: Option<&str>,
+    resolve: impl FnMut(&str) -> Result<String>,
+) -> Result<crate::linker::Unit> {
     phase!(module);
     let mut parser = program(source, jsx, Some(TokenBuffer::default()), Output::Bundle)?;
-    // Resolve require as an identifier first: a local function can have that name.
-    if parser.edges.iter().any(|e| e.kind == "dynamic") {
-        return Err("only static ES module dependencies can be bundled".into());
-    }
     let mut plan = parser.lex.plan.take().unwrap();
     phase!(module, PARSE);
     plan.resolve(&mut parser.lex.names)?;
     if let Some(env) = environment {
         plan.define_environment(env)?;
+    }
+    if parser.edges.iter().any(|edge| edge.kind == "dynamic") {
+        plan.resolve_lazy(resolve)?;
     }
     phase!(print);
     let unit = plan.linked();
@@ -763,15 +773,10 @@ impl<'a> Parser<'a> {
     }
 
     fn import_expr(&mut self) -> Result<()> {
-        if self
-            .lex
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.link.is_some())
-        {
-            return Err("dynamic import and import.meta need separate module URLs".into());
-        }
         if self.lex.eat(".")? {
+            if self.records().is_some() {
+                return Err("import.meta needs a separate module URL".into());
+            }
             self.lex.expect("meta")
         } else {
             self.dependency("dynamic")
@@ -808,6 +813,18 @@ impl<'a> Parser<'a> {
                 plan.dynamic_template(start, end)?;
             }
             return Ok(());
+        }
+        if kind == "dynamic"
+            && let Some(plan) = &mut self.lex.plan
+            && plan.link.is_some()
+        {
+            let Literal(raw) = argument else {
+                return Err("computed dynamic import needs a native module".into());
+            };
+            if extra {
+                return Err("dynamic import options need a loader".into());
+            }
+            plan.specifier(raw);
         }
         if let Literal(raw) = argument
             && (!extra || kind == "dynamic")

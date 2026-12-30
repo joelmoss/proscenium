@@ -96,7 +96,10 @@ const site = {
     export { jsx as jsxs }`,
   'app/bad.svg': '<svg><g></svg>',
   'group/a.js': `import { n, inc } from './shared.js'; export { n, inc }
-    export const open = () => import('./lazy.js')`,
+    export { open } from './private.js'`,
+  'group/private.js': `import './setup.js'
+    export function open() { return import('./lazy.js') }`,
+  'group/setup.js': `globalThis.setupCount = (globalThis.setupCount || 0) + 1`,
   'group/b.js': `export { n, inc } from './relay.js'`,
   'group/relay.js': `export { n, inc } from './shared.js'`,
   'json/main.js': `import obj from './object.json'; import list from './list.json'
@@ -552,6 +555,7 @@ async function grouped(browser) {
   assert.deepEqual(ruby, Object.fromEntries(files.map(path => [path, load(path)])))
   await visit(browser, load, entries[0], async (page, requested) => {
     requested([entries[0], 'group/shared.js'], ['/'])
+    assert.equal(await page.evaluate(() => globalThis.setupCount), 1)
     const state = await page.evaluate(async ([a, b]) => {
       const first = await import(a)
       const second = await import(b)

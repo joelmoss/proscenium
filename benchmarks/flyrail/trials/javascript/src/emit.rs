@@ -277,6 +277,22 @@ impl<'a> Plan<'a> {
         token.flags |= SPECIFIER;
     }
 
+    // Static specifiers live in Records. Only literal import() operands remain in a linked body.
+    pub(crate) fn resolve_lazy(
+        &mut self,
+        mut resolve: impl FnMut(&str) -> Result<String, String>,
+    ) -> Result<(), String> {
+        for token in &mut self.tokens {
+            if token.flags & SPECIFIER != 0
+                && let Text::Source(s) = token.text
+            {
+                let path = crate::lexer::cook(&s[1..s.len() - 1])?;
+                token.text = Text::Quoted(Cow::Owned(resolve(&path)?));
+            }
+        }
+        Ok(())
+    }
+
     // Only a whole, single-interpolation template is bounded. A concatenation or a second
     // substitution would require another matching rule. Keep the expression itself untouched.
     fn template(&self, start: usize) -> Option<(&'a str, &'a str, usize)> {

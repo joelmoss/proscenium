@@ -23,6 +23,7 @@ struct Cached {
     raw: String,
     requests: Vec<String>,
     deps: Vec<Source>,
+    lazy_urls: Vec<String>,
     code: String,
     css: Option<String>,
     eligible: bool,
@@ -75,10 +76,25 @@ impl Cache {
         let mut requests = Vec::new();
         let mut deps = Vec::new();
         // Link authored JS directly. Only native boundaries need the browser printer.
-        let mut unit = flyrail::link_with_env(
+        let mut lazy_urls = Vec::new();
+        let mut unit = flyrail::link_group(
             &input.source,
             input.path.ends_with(".jsx"),
             Some(&project.config.environment),
+            |request| {
+                let Source::File(file) = source else {
+                    return Err("expected a file for a dynamic import".into());
+                };
+                if project.external(request) || request == "proscenium/i18n" {
+                    return Err("use the native resolver".into());
+                }
+                let path = project.locate(file, request)?;
+                let url = project.module_url(&project.identity(&path)?.1)?;
+                requests.push(request.to_owned());
+                deps.push(Source::File(path));
+                lazy_urls.push(url.clone());
+                Ok(url)
+            },
         )
         .ok()
         .filter(|unit| {
@@ -90,6 +106,17 @@ impl Cache {
                     .all(|s| s != "proscenium/i18n" && !project.external(s))
         });
         let eligible = unit.is_some();
+        // Only commit speculative edges if the whole module can be linked. A native fallback
+        // discovers its own dependencies, possibly including computed imports.
+        if eligible {
+            for dep in &deps {
+                enqueue(dep.clone());
+            }
+        } else {
+            requests.clear();
+            deps.clear();
+            lazy_urls.clear();
+        }
         let code = if let Some(unit) = &mut unit {
             if let Source::File(file) = source {
                 for request in &mut unit.records.requests {
@@ -143,6 +170,7 @@ impl Cache {
                 locations,
                 requests,
                 deps,
+                lazy_urls,
                 code: code.clone(),
                 css,
                 eligible,
@@ -321,10 +349,12 @@ fn link(
             unit
         } else {
             // A sibling changed after the previous link consumed this unit.
-            let mut unit = flyrail::link_with_env(
+            let mut urls = original.lazy_urls.iter();
+            let mut unit = flyrail::link_group(
                 &input.source,
                 input.path.ends_with(".jsx.mjs"),
                 Some(&config.environment),
+                |_| Ok(urls.next().unwrap().clone()),
             )?;
             for (request, &dep) in unit.records.requests.iter_mut().zip(&nodes[id].deps) {
                 request.clone_from(&nodes[dep].input.path);
@@ -371,7 +401,8 @@ pub(crate) fn compile(
             pending.push_back((source, None::<usize>));
         }
     }
-    let roots: HashSet<_> = (0..ids.len()).collect();
+    let mut roots: HashSet<_> = (0..ids.len()).collect();
+    let mut queue: VecDeque<_> = (0..ids.len()).collect();
     let mut nodes: Vec<Node> = Vec::new();
     while let Some((file, parent)) = pending.pop_front() {
         let path = project.module_url(&project.logical(&file)?)?;
@@ -401,6 +432,13 @@ pub(crate) fn compile(
                 chain.join(" -> ")
             })?;
         let cached = &cache.modules[&file];
+        // Each lazy target needs its own native namespace, even if also imported eagerly.
+        // Keep these edges out of static postorder, including for a warm cache hit.
+        for target in deps.drain(..cached.lazy_urls.len()) {
+            if roots.insert(target) {
+                queue.push_back(target);
+            }
+        }
         nodes.push(Node {
             input: Input { path, source },
             file,
@@ -422,7 +460,6 @@ pub(crate) fn compile(
     }
     let mut files = BTreeMap::new();
     let mut visited = HashSet::new();
-    let mut queue: VecDeque<_> = (0..roots.len()).collect();
     while let Some(id) = queue.pop_front() {
         if !visited.insert(id) {
             continue;
