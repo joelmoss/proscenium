@@ -32,6 +32,10 @@ async function observe(browser, origin) {
     assert.deepEqual(before.rows[3], ['Item 3', 'rgb(33, 66, 99)', '3px', '3'])
     assert.deepEqual(before.effects, ['rgb(0, 0, 255)', 'start'])
     assert.equal(before.color, 'rgb(0, 0, 255)')
+    await page.route('**/*.css', route => route.abort(), { times: 1 })
+    const failed = await page.evaluate(() => globalThis.loadDetails().catch(error => error.message))
+    assert.match(failed, /^Stylesheet failed:/)
+    assert.deepEqual(await snapshot(), before)
     await page.getByRole('button', { name: 'Item 3', exact: true }).click()
     await page.waitForFunction(() => document.title === 'Details for 3')
     const after = await snapshot()
@@ -63,6 +67,7 @@ export async function compare(browser, generate) {
     appendFileSync(file('index.js'), `
       import './observer.js'; import './blue.css'; import {n} from './state.js'
       globalThis.readState = () => n
+      globalThis.loadDetails = () => import('./details.js')
       globalThis.effects.push('start')
       globalThis.fail = () => import('./failure.js')`)
     appendFileSync(file('details.js'), `
