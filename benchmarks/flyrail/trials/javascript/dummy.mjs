@@ -118,7 +118,7 @@ if (process.argv.includes('--compare')) {
             const revalidate = phase === 'repeat' || phase === 'warmup'
             for (const asset of assets) {
               assert.ok(asset.status() === 200 || (revalidate && asset.status() === 304), asset.url())
-              assert.match(asset.url(), /\/[a-f0-9]{64}\/[a-f0-9]{64}\./)
+              assert.match(asset.url(), /\/(?:styles\/[a-f0-9]{64}\.css|[a-f0-9]{64}\/[a-f0-9]{64}(?:\.jsx)?\.mjs)$/)
             }
           }
           page.off('response', collect)

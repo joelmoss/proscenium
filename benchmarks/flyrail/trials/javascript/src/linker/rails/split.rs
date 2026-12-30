@@ -2,6 +2,7 @@
 //! The two delivery modes differ only in which resolved modules the caller asks us to emit.
 pub(crate) mod check;
 pub(crate) mod group;
+mod versions;
 use super::{Project, Snapshot, flyrail};
 use crate::emit::Request;
 use std::collections::{HashMap, VecDeque};

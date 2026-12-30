@@ -39,9 +39,9 @@ if backend == 'flyrail'
   )
 end
 config.aliases = { 'react/jsx-runtime' => '/app/runtime.js' }
-config.precompile = Set['./app/catalog/index.js', './app/catalog/index.css']
+config.precompile = Dir.glob('./app/*/index.{js,css}', base: app.config.root).to_set
 app.initialize!
-app.routes.draw { get '/:page', to: 'flyrail/pages#index', constraints: { page: /catalog/ } }
+app.routes.draw { get '/:page', to: 'flyrail/pages#index', constraints: { page: /catalog|board/ } }
 app.load_tasks
 Rake::Task['environment'].invoke
 before = ResidentMemory.peak_bytes

@@ -1,11 +1,9 @@
 // node production.mjs [build rounds] [row counts...]. Run from the repository root.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { once } from 'node:events'
+import { publish } from './publish.mjs'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { text } from 'node:stream/consumers'
 import { gzipSync } from 'node:zlib'
 import { buildSync } from 'esbuild'
 import { chromium } from 'playwright'
@@ -93,18 +91,12 @@ async function visit(browser, origin, count) {
 async function build(root, backend, browser, count) {
   const output = join(root, 'public/assets')
   rmSync(output, { recursive: true, force: true })
-  const child = spawn('bundle', ['exec', 'ruby', join(import.meta.dirname, 'production.rb'), backend, root], {
-    env: { ...process.env, RAILS_ENV: 'production' }, stdio: ['pipe', 'ignore', 'inherit', 'pipe']
-  })
-  const exited = once(child, 'exit')
-  try {
-    const { port, build_ms, before_bytes, peak_bytes, ...runtime } = JSON.parse(await text(child.stdio[3]))
+  return publish(root, backend, async (origin, { build_ms, before_bytes, peak_bytes, ...runtime }) => {
     const files = readdirSync(output, { recursive: true }).filter(file => /\.(m?js|css)$/.test(file))
     const gzip = files.reduce((sum, file) => sum + gzipSync(readFileSync(join(output, file))).length, 0)
     const result = { build_ms, before_mib: before_bytes / 2**20, peak_mib: peak_bytes / 2**20, files: files.length, gzip }
     if (browser) {
       console.log(backend, runtime)
-      const origin = `http://127.0.0.1:${port}`
       for (let i = 0; i < 30; i++) {
         const page = await fetch(`${origin}/catalog`)
         assert.ok(page.ok)
@@ -115,10 +107,7 @@ async function build(root, backend, browser, count) {
       console.log(backend, 'fresh browser medians', summary(visits))
     }
     return result
-  } finally {
-    child.stdin.end()
-    assert.equal((await exited)[0], 0)
-  }
+  })
 }
 
 const browser = await chromium.launch()

@@ -21,15 +21,16 @@ module Proscenium
 
         styles, scripts = entries.partition { it.end_with?('.css') }
         files = scripts.empty? ? {} : compiler.group(*scripts)
+        chunks = files.keys.index_by { File.basename(it) }
         names = scripts.to_h do |path|
           suffix = path.end_with?('.jsx') ? '.jsx.mjs' : '.mjs'
-          name = "./#{Digest::SHA256.hexdigest(path)}#{suffix}"
-          files.fetch(name)
-          [path, name]
+          [path, chunks.fetch("#{Digest::SHA256.hexdigest(path)}#{suffix}")]
         end
         styles.each do |path|
-          name = "./#{Digest::SHA256.hexdigest(path)}.css"
-          files[name] = compiler.stylesheet(path)
+          sheet = compiler.stylesheet(path)
+          digest = Digest::SHA256.new.update(path).update("\0").update(sheet)
+          name = "/styles/#{digest.hexdigest}.css"
+          files[name] = sheet
           names[path] = name
         end
 
@@ -43,26 +44,25 @@ module Proscenium
           sheets = files.fetch_values(*members)
           next unless Sheets.combinable?(sheets)
 
-          name = "./#{Digest::SHA256.hexdigest(members.join)}.css"
+          name = "/styles/#{Digest::SHA256.hexdigest(members.join)}.css"
           files[name] = sheets.join("\n")
           groups[name] = members.map { File.basename(it) }
         end
 
-        # One version for the whole graph keeps relative imports valid through cycles and lets
-        # previously loaded pages request lazy modules from the same build.
-        digest = Digest::SHA256.new
-        files.each { |name, code| digest << name << code.bytesize.to_s << ':' << code }
-        directory = config.output_path.join(digest.hexdigest)
-        directory.mkpath
-        files.each do |name, code|
-          target = directory.join(File.basename(name))
-          File.atomic_write(target) { it.binmode.write(code) } unless target.exist?
+        # Publish dependency versions first. An open page can still request its old lazy chunks.
+        targets = files.to_h do |name, code|
+          target = config.output_path.join(name.delete_prefix('/'))
+          unless target.exist?
+            target.dirname.mkpath
+            File.atomic_write(target) { it.binmode.write(code) }
+          end
+          [name, target.to_s]
         end
         outputs = names.to_h do |path, name|
-          [directory.join(File.basename(name)).to_s, { entryPoint: Rails.root.to_s + path }]
+          [targets.fetch(name), { entryPoint: Rails.root.to_s + path }]
         end
         groups.each do |name, members|
-          outputs[directory.join(File.basename(name)).to_s] = { stylesheets: members }
+          outputs[targets.fetch(name)] = { stylesheets: members }
         end
         File.atomic_write(config.manifest_path) { it.write(JSON.generate(outputs:)) }
       end

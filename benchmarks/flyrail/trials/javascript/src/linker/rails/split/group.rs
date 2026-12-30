@@ -528,5 +528,8 @@ pub(crate) fn compile(
     }
     cache.modules.retain(|key, _| ids.contains_key(key));
     *snapshot.cache.lock().unwrap() = cache;
+    if project.config.relative_modules {
+        files = super::versions::publish(files)?;
+    }
     Ok(files)
 }
