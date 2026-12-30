@@ -604,9 +604,35 @@ pub(crate) fn asset(
     maps: bool,
 ) -> Result<(String, String, Option<String>), Box<dyn Error>> {
     let project = snapshot.project()?;
+    let grouped = entry.strip_prefix("group:");
+    let entry = grouped.unwrap_or(entry);
     let source = project.entry(entry)?;
     if project.logical(&source)? != entry {
         return Err("asset path changed during resolution".into());
+    }
+    if grouped.is_some() {
+        let url = project.module_url(entry)?;
+        let mut files = group::development(snapshot, entry)?;
+        if let Some(body) = files.remove(&url) {
+            let json = files.remove(&format!("{url}.map"));
+            let revision = json.as_ref().map_or_else(String::new, |map| {
+                format!(
+                    "{:x}",
+                    Sha256::new()
+                        .chain_update(body.as_bytes())
+                        .chain_update([0])
+                        .chain_update(map.as_bytes())
+                        .finalize()
+                )
+            });
+            return Ok((body, revision, json.filter(|_| maps)));
+        }
+        // Import the canonical URL rather than serving a second copy of a cyclic entry.
+        return Ok((
+            format!("import {};", serde_json::to_string(&url)?),
+            String::new(),
+            None,
+        ));
     }
     if stylesheet {
         let sheet = project.mapped_sheet(source, &snapshot.sheets, maps)?;

@@ -86,12 +86,13 @@ module Proscenium
       project = Contexts::Map.project_root
       environment = Rails.env.to_s
       published = Rails.env.production? && external.empty?
+      source_maps = Rails.env.development? || (published && Proscenium.config.flyrail_source_maps)
       JSON.generate(root: Rails.root.to_s, project_root: project, gems: BundledGems.paths,
                     contexts: Contexts::Map.config(project, generation).fetch(:DependencyContexts),
                     environment:, conditions: [environment], env_vars:, precompiled:,
                     jsx_dev: Rails.env.development?,
                     relative_modules: published,
-                    source_maps: Rails.env.production? && Proscenium.config.flyrail_source_maps,
+                    source_maps:,
                     signing_key: published ? nil : key,
                     aliases: Proscenium.config.aliases,
                     external: Proscenium.config.external.to_a + external)

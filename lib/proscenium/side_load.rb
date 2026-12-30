@@ -61,6 +61,9 @@ module Proscenium
         out = []
         hints = Set.new if Proscenium.flyrail?
         roots = [] if hints && !Rails.env.production?
+        # Independently linking two roots could evaluate a shared dependency twice.
+        group = roots && Rails.env.development? && !fragments &&
+                Importer.imported.one? { |path, _| path.end_with?(*Importer::JS_EXTENSIONS) }
         Proscenium::Importer.each_javascript(delete: true) do |path, opts|
           next if opts.delete(:lazy)
 
@@ -75,7 +78,7 @@ module Proscenium
             elsif (sheet = assets.stylesheet) && hints.add?(sheet)
               out << helpers.stylesheet_link_tag(sheet, extname: false, preload_links_header: false)
             end
-            path = assets.src
+            path = group && assets.module_script ? "#{assets.src}?group" : assets.src
             opts = opts.merge(type: 'module') if assets.module_script
           end
           opts = opts.merge(preload_links_header: false) if fragments

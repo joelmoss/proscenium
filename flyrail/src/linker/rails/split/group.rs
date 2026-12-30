@@ -432,6 +432,21 @@ pub(crate) fn compile(
     snapshot: &Snapshot,
     entries: Vec<String>,
 ) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    compile_graph(snapshot, entries, false)
+}
+
+pub(super) fn development(
+    snapshot: &Snapshot,
+    entry: &str,
+) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    compile_graph(snapshot, vec![entry.to_owned()], true)
+}
+
+fn compile_graph(
+    snapshot: &Snapshot,
+    entries: Vec<String>,
+    development: bool,
+) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
     if entries.is_empty() {
         return Err("missing entry".into());
     }
@@ -457,29 +472,36 @@ pub(crate) fn compile(
         let path = project.module_url(&project.logical(&file)?)?;
         let id = nodes.len();
         let mut deps = Vec::new();
-        cache
-            .module(&project, &file, |dep: Source| {
-                let next = ids.len();
-                let dep = *ids.entry(dep).or_insert_with_key(|key| {
-                    pending.push_back((key.clone(), Some(id)));
-                    next
-                });
-                deps.push(dep);
-            })
-            .map_err(|error| {
-                let mut chain = vec![error];
-                let mut current = parent;
-                while let Some(p) = current {
-                    chain.push(nodes[p].path.clone());
-                    current = nodes[p].parent;
-                }
-                chain.reverse();
-                chain.join(" -> ")
-            })?;
+        let loaded = cache.module(&project, &file, |dep: Source| {
+            let next = ids.len();
+            let dep = *ids.entry(dep).or_insert_with_key(|key| {
+                pending.push_back((key.clone(), Some(id)));
+                next
+            });
+            deps.push(dep);
+        });
+        // Group discovery can reach a broken lazy dependency. Keep its failure at import()
+        // rather than preventing the eager entry from running.
+        if development && loaded.is_err() {
+            return Ok(BTreeMap::new());
+        }
+        loaded.map_err(|error| {
+            let mut chain = vec![error];
+            let mut current = parent;
+            while let Some(p) = current {
+                chain.push(nodes[p].path.clone());
+                current = nodes[p].parent;
+            }
+            chain.reverse();
+            chain.join(" -> ")
+        })?;
         let cached = &cache.modules[&file];
         // Each lazy target needs its own native namespace, even if also imported eagerly.
         // Keep these edges out of static postorder, including for a warm cache hit.
         for target in deps.drain(..cached.lazy_urls.len()) {
+            if development && target == 0 {
+                return Ok(BTreeMap::new());
+            }
             if roots.insert(target) {
                 queue.push_back(target);
             }
@@ -491,7 +513,7 @@ pub(crate) fn compile(
             runtime: cached.runtime,
             opaque: cached.opaque,
             unchanged: cached.unchanged,
-            css: if project.config.relative_modules {
+            css: if project.config.relative_modules || development {
                 None
             } else {
                 cached.css.clone()
@@ -544,6 +566,10 @@ pub(crate) fn compile(
         } else {
             region(&nodes, id, &roots)
         };
+        if development && (plan.is_none() || !nodes[id].parents.is_empty()) {
+            *snapshot.cache.lock().unwrap() = cache;
+            return Ok(files);
+        }
         let script = if let Some(Region { order, imports }) = plan {
             queue.extend(&imports);
             let members: Vec<_> = order.iter().map(|&i| nodes[i].path.clone()).collect();
@@ -618,6 +644,9 @@ pub(crate) fn compile(
             maps.insert(path.clone(), map);
         }
         files.insert(path.clone(), script.code);
+        if development {
+            break;
+        }
     }
     cache.modules.retain(|key, _| ids.contains_key(key));
     *snapshot.cache.lock().unwrap() = cache;
@@ -632,7 +661,16 @@ pub(crate) fn compile(
             }
         }
     }
-    if project.config.relative_modules {
+    if development {
+        let path = &nodes[0].path;
+        let mut map = maps.remove(path);
+        super::sheets::gate(files.get_mut(path).unwrap(), map.as_mut(), |url| {
+            Ok(url.starts_with("/_flyrail/").then(|| format!("{url}.css")))
+        })?;
+        if let Some(map) = map {
+            files.insert(format!("{path}.map"), String::from_utf8(map.json(false)?)?);
+        }
+    } else if project.config.relative_modules {
         use sha2::{Digest, Sha256};
         let mut sheets = BTreeMap::new();
         let mut urls = HashMap::new();

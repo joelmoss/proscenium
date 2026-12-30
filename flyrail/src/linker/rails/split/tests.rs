@@ -21,6 +21,25 @@ fn signed_assets_recheck_the_file_and_import_resolution() {
     assert!(read().0.contains("changed"));
 }
 
+#[test]
+fn development_group_tracks_edits_and_serves_a_separate_map() {
+    let dir = Dir::new(
+        "dev-link",
+        &[("main.js", "import './leaf.js'"), ("leaf.js", "show(42)")],
+    );
+    let snapshot = load(&dir, r#","signing_key":"k","source_maps":true"#);
+    let read = |maps| asset(&snapshot, "group:/main.js", false, maps).unwrap();
+    let first = read(false);
+    assert!(first.0.contains("42") && first.2.is_none());
+    let traced = read(true);
+    assert_eq!(first.1, traced.1);
+    assert!(traced.2.unwrap().contains("/leaf.js"));
+    dir.write("leaf.js", "show(43)");
+    assert!(read(false).0.contains("43"));
+    dir.write("leaf.js", "import './main.js'");
+    assert!(read(false).0.contains("/main.js.mjs"));
+}
+
 const ICON: &str = r#"<svg class="mark"><path d="M0"/></svg>"#;
 const TEXT: &str = r#"export default "<svg class=\"mark\"><path d=\"M0\"/></svg>";"#;
 
