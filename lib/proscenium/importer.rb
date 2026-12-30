@@ -10,6 +10,7 @@ module Proscenium
 
     # Views import once per class name. Compute the readable suffix only once per module.
     SUFFIXES = Concurrent::Map.new
+    Script = Data.define(:src, :stylesheet, :preloads, :module_script)
 
     # Holds the JS and CSS files to include in the current request.
     #
@@ -163,6 +164,21 @@ module Proscenium
           end
         end
         delete ? imported.delete_if(&blk) : imported.each(&blk)
+      end
+
+      # @api public: custom tag renderers pass the path yielded by each_javascript.
+      def javascript_assets(path)
+        unless Proscenium.flyrail? && path.start_with?('/') && !path.start_with?('//')
+          return Script.new(path, nil, [], false)
+        end
+
+        if Rails.env.production?
+          sheet, imports = Manifest[[:flyrail, path]]
+          Script.new(path, sheet, imports || [], true)
+        else
+          src = Flyrail.module_url(path)
+          Script.new(src, "#{src}.css", [], true)
+        end
       end
 
       def css_imported?

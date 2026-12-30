@@ -1004,6 +1004,7 @@ only with a note in the release.
 | `Proscenium::SideLoad.merge_options(base, override, receiver)` | Merges side load options as Proscenium does for views: a new Hash, keys symbolized at every depth, any `css`/`js` Proc evaluated against `receiver`. |
 | `Proscenium::Importer.import(path, sideloaded: false, **options)` | Imports one asset for the current request, once, merging repeat options (later ones win). A truthy `sideloaded` sends a `sideload.proscenium` notification. |
 | `Proscenium::Importer.each_stylesheet(delete: false)`, `each_javascript(delete: false)` | Yield each imported stylesheet or script with its options, for an app that writes its own tags. `delete: true` also removes each one from the imports, so it is written only once. |
+| `Proscenium::Importer.javascript_assets(path)` | Pass the path from `each_javascript`. Emit `preloads` as module preload links and `stylesheet` if present, then use `src` for the script and `type="module"` when `module_script` is true. |
 | `Proscenium::Importer.sideload(path, **options)` | Imports the script and stylesheet beside the Ruby file at `path`, an absolute `Pathname` (anything else raises `ArgumentError`). Does nothing when side loading is off, or `js:` and `css:` are both `false`. `lazy: true` imports a script but writes no tag for it, for a component that loads it itself. |
 | `Proscenium::CssModule` | Included into a component, against its `css_module_path`: `css_module` transforms every name, `class_names` only `@`-prefixed ones and paths (a name with a `/`, such as `/lib/users@name`), and the private `cssm` is the component's `Transformer`. |
 | `Proscenium::CssModule::Path` | Extended by a component class: `css_module_path` is the `.module.css` beside its source file, else the nearest ancestor's. |
@@ -1115,6 +1116,9 @@ order. Rails uses a group only when the page requests all its members consecutiv
 that order without custom link options. Otherwise it uses individual files. Serve the output as static
 files. Rebuild the manifest when switching compilers. If a page requests a local entry missing
 from the Flyrail manifest, Rails reports which file to add to `config.proscenium.precompile`.
+
+To precompile a gem entry, use a pattern such as `@rubygems/widgets/app/components/**/*.js`
+or `node_modules/@rubygems/widgets/app/components/**/*.js`. Both search the installed gem.
 
 Flyrail uses logical asset paths for CSS Module classes and manifest entries. You can move
 a precompiled app to another directory without changing its class names or rebuilding its

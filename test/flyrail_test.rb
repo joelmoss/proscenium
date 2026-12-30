@@ -102,8 +102,9 @@ class Proscenium::FlyrailTest < ActiveSupport::TestCase
       saved = config.slice(:precompile, :output_path, :manifest_path)
       root = Rails.root
       Dir.mktmpdir('flyrail-moved', root.join('public')) do |dir|
-        config.precompile = %w[lib/foo.js vendor/gem1/lib/gem1/console.js
-                               vendor/gem1/styles.module.css node_modules/pkg/one.module.css]
+        config.precompile = %w[lib/foo.js node_modules/@rubygems/gem1/lib/gem1/con*.js
+                               @rubygems/gem1/styles.module.css node_modules/pkg/one.module.css
+                               app/components/css_module_import.js]
         config.output_path = Pathname(dir)
         config.manifest_path = config.output_path.join('.manifest.json')
         with_rails_env('production') do
@@ -120,6 +121,16 @@ class Proscenium::FlyrailTest < ActiveSupport::TestCase
           [*members, group].each do |url|
             assert_path_exists root.join('public', url.delete_prefix('/'))
           end
+
+          Proscenium::Importer.import('/app/components/css_module_import.js')
+          Proscenium::Importer.each_javascript do |path, _|
+            assets = Proscenium::Importer.javascript_assets(path)
+            assert assets.module_script
+            assert_path_exists root.join('public', assets.src.delete_prefix('/'))
+            css = root.join('public', assets.stylesheet.delete_prefix('/')).read
+            assert_includes css, 'css_module_import-module'
+          end
+          assert_predicate Proscenium::Importer, :js_imported?
 
           refute_includes config.manifest_path.read, root.to_s
           Rails.configuration.root = '/srv/moved'

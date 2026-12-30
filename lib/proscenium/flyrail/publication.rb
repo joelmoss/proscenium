@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'active_support/core_ext/file/atomic'
+require_relative 'entries'
 
 module Proscenium
   module Flyrail
@@ -14,9 +15,7 @@ module Proscenium
 
         config = Proscenium.config
         compiler = Flyrail.compiler(precompiled: true)
-        entries = config.precompile.flat_map do |pattern|
-          Dir.glob(pattern, base: Rails.root).map { "/#{it.delete_prefix('./')}" }
-        end.uniq
+        entries = config.precompile.flat_map { Entries.expand(it) }.uniq
         raise Error, 'No Flyrail entries matched config.proscenium.precompile' if entries.empty?
 
         styles, scripts = entries.partition { it.end_with?('.css') }

@@ -64,20 +64,16 @@ module Proscenium
           next if opts.delete(:lazy)
 
           opts = opts[:js].is_a?(Hash) ? opts[:js] : {}
-          if Proscenium.flyrail? && path.start_with?('/') && !path.start_with?('//')
-            if Rails.env.production?
-              sheet, imports = Manifest[[:flyrail, path]]
-              imports&.each do |href|
-                out << helpers.tag.link(rel: 'modulepreload', href:) if hints.add?(href)
-              end
-            else
-              path = Flyrail.module_url(path)
-              sheet = "#{path}.css"
+          if hints
+            assets = Importer.javascript_assets(path)
+            path = assets.src
+            assets.preloads.each do |href|
+              out << helpers.tag.link(rel: 'modulepreload', href:) if hints.add?(href)
             end
-            if sheet && hints.add?(sheet)
+            if (sheet = assets.stylesheet) && hints.add?(sheet)
               out << helpers.stylesheet_link_tag(sheet, extname: false, preload_links_header: false)
             end
-            opts = opts.merge(type: 'module')
+            opts = opts.merge(type: 'module') if assets.module_script
           end
           opts = opts.merge(preload_links_header: false) if fragments
 
