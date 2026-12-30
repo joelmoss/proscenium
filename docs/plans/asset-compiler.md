@@ -3505,3 +3505,36 @@ in this layout. Its 42,437 byte response passed the same tooltip checks.
 This used local sources and a compiler setting, not a production Rails app.
 The development middleware medians were 10.401 ms for Proscenium and
 4.058 ms clean or 1.191 ms warm for Flyrail.
+
+### Browser delivery with module preloads
+
+Run `node benchmarks/flyrail/trials/javascript/delivery.mjs /path/to/node_modules 24 7`
+with the Rails trial binary built, OpenSSL, Playwright Chromium and a Tippy
+installation with Popper. Replace 24 with 1 for the smaller graph.
+The [benchmark](../../benchmarks/flyrail/trials/javascript/delivery.mjs)
+generates one module per card using the same tooltip dependency as the
+Rails layout. These are synthetic pages, not application page timings.
+
+Chromium 161 loaded gzip responses over local HTTPS with HTTP/2, a 20 Mbps
+download limit and either zero or 50 ms of added latency. Every static
+module had a preload hint. Each round used a fresh context, then a warm
+navigation, then a change to one card and the URL of its importer.
+The browser showed the expected tooltip after each navigation. The table
+gives median milliseconds over seven rotating rounds from navigation start
+until all cards initialized, before hover. Builds ran outside the timer.
+
+| Cards | Delivery | Cold JS requests | Local cold / warm / edit | 50 ms cold / warm / edit |
+| --- | --- | ---: | --- | --- |
+| 1 | Native | 60 | 49.3 / 6.6 / 6.9 | 157.3 / 59.7 / 112.2 |
+| 1 | Group packages only | 3 | 17.5 / 4.0 / 5.0 | 126.4 / 57.9 / 109.8 |
+| 1 | Automatic groups | 1 | 15.0 / 6.5 / 10.8 | 124.1 / 58.2 / 117.8 |
+| 24 | Native | 83 | 65.2 / 9.2 / 10.8 | 173.3 / 64.0 / 115.2 |
+| 24 | Group packages only | 26 | 32.9 / 6.4 / 6.8 | 140.0 / 59.8 / 114.6 |
+| 24 | Automatic groups | 1 | 17.2 / 4.7 / 12.9 | 125.7 / 58.1 / 120.7 |
+
+The 24 card page transferred 754 compressed body bytes after the edit
+with grouped packages versus 16,300 with one group, including HTML but
+not headers. All warm navigations fetched only HTML. Grouping everything
+won cold loads here. Keeping packages separate avoided downloading them
+after a local edit. The fixture has one shared package entry, no lazy
+imports and no stylesheet requests. It cannot establish a general cutoff.
