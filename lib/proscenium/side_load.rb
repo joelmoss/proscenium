@@ -60,24 +60,34 @@ module Proscenium
 
         out = []
         hints = Set.new if Proscenium.flyrail?
+        roots = [] if hints && !Rails.env.production?
         Proscenium::Importer.each_javascript(delete: true) do |path, opts|
           next if opts.delete(:lazy)
 
           opts = opts[:js].is_a?(Hash) ? opts[:js] : {}
           if hints
             assets = Importer.javascript_assets(path)
-            path = assets.src
             assets.preloads.each do |href|
               out << helpers.tag.link(rel: 'modulepreload', href:) if hints.add?(href)
             end
-            if (sheet = assets.stylesheet) && hints.add?(sheet)
+            if roots && assets.module_script
+              roots << path
+            elsif (sheet = assets.stylesheet) && hints.add?(sheet)
               out << helpers.stylesheet_link_tag(sheet, extname: false, preload_links_header: false)
             end
+            path = assets.src
             opts = opts.merge(type: 'module') if assets.module_script
           end
           opts = opts.merge(preload_links_header: false) if fragments
 
           out << helpers.javascript_include_tag(path, extname: false, **opts)
+        end
+
+        if roots&.any?
+          links = Flyrail::Sheets.companions(roots).map do |href|
+            helpers.stylesheet_link_tag(href, extname: false, preload_links_header: false)
+          end
+          out.unshift(*links)
         end
 
         if fragments

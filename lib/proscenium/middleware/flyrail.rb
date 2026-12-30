@@ -10,9 +10,9 @@ module Proscenium
         if path.start_with?(MAPS)
           new(request).source_map(path)
         elsif path.start_with?(Engine::PREFIX)
-          if path.end_with?('.mjs.css')
-            entry = Engine.verified_path(path.delete_suffix('.css'))
-            new(request).asset(entry, 'css') if entry
+          if path.end_with?('.mjs.css') &&
+             (entry = Engine.verified_path(path.delete_suffix('.css')))
+            new(request).asset(entry, 'css')
           elsif path.end_with?('.css')
             paths = Engine::Sheets.verify(path)
             new(request).asset(path, 'group', paths:) if paths

@@ -53,15 +53,33 @@ module Proscenium
         end
       end
 
+      # Collect only eager script roots. The stylesheet request still discovers imports on
+      # demand, so rendering a Rails view never needs to walk the JavaScript graph.
+      def companions(paths)
+        bytes = 0
+        groups = paths.slice_before do |path|
+          split = bytes + path.bytesize > MAX_BYTES
+          bytes = 0 if split
+          bytes += path.bytesize + 1
+          split
+        end
+        groups.map { url(it) }
+      end
+
+      def single(path)
+        path.end_with?('.css') ? path : "#{Flyrail.module_url(path)}.css"
+      end
+
       def url(paths)
-        return paths.first if paths.one?
+        return single(paths.first) if paths.one?
 
         token = Base64.urlsafe_encode64(paths.join("\0"), padding: false)
-        "#{PREFIX}#{Flyrail.signature(token)}/#{token}.css"
+        suffix = paths.first.end_with?('.css') ? '.css' : '.mjs.css'
+        "#{PREFIX}#{Flyrail.signature(token)}/#{token}#{suffix}"
       end
 
       def verify(url)
-        match = %r{\A/_flyrail/([0-9a-f]{64})/([\w-]+)\.css\z}.match(url)
+        match = %r{\A/_flyrail/([0-9a-f]{64})/([\w-]+)(?:\.mjs)?\.css\z}.match(url)
         return unless match && Rack::Utils.secure_compare(match[1], Flyrail.signature(match[2]))
 
         Base64.urlsafe_decode64(match[2]).force_encoding(Encoding::UTF_8).split("\0")
@@ -72,7 +90,7 @@ module Proscenium
         # An external import after a style rule is ignored. Namespaces are scoped to a sheet.
         # Preserve those boundaries by asking the browser to load the originals in order.
         unless combinable?(sheets)
-          return [paths.map { "@import #{JSON.generate(it)};" }.join("\n"), '', nil]
+          return [paths.map { "@import #{JSON.generate(single(it))};" }.join("\n"), '', nil]
         end
 
         revision = Digest::SHA256.hexdigest(revisions.join("\0")) unless revisions.all?(&:empty?)

@@ -49,6 +49,7 @@ await withRails(async origin => {
     assert.ok(!assets.some(r => r.url().includes('details.json')))
     const sheets = assets.filter(r => r.request().resourceType() === 'stylesheet' && !r.url().endsWith('.mjs.css'))
     assert.equal(sheets.length, 1)
+    assert.equal(assets.filter(r => r.url().endsWith('.mjs.css')).length, 1)
     sheetURL = new URL(sheets[0].url()).pathname
     sheetText = await sheets[0].text()
     // The view registers its CSS Module before Rails renders the enclosing layout.

@@ -1085,7 +1085,8 @@ rebases URLs and expands Proscenium mixins. A missing or malformed mixin fails t
 rather than issuing a warning. Source maps point to the definition of an expanded declaration.
 
 Flyrail groups consecutive local stylesheets without custom link options in registration
-order. Static imports apply their CSS in dependency order before the entry runs. Lazy imports
+order. In development, eager scripts share a stylesheet request when their paths fit in
+one URL. Static imports apply their CSS in dependency order before the entry runs. Lazy imports
 wait for their styles. Put external `@import` rules before local imports. If combining sheets
 would put an external import after style rules or inside a conditional block, Flyrail reports
 an error rather than letting the browser silently ignore it.
