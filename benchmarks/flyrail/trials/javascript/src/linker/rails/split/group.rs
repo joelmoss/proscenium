@@ -1,6 +1,9 @@
 //! A closed static region can use the scope linker. Everything outside it keeps its native URL.
 use super::{Snapshot, Source, url};
-use crate::{Input, flyrail, linker::assemble_ordered};
+use crate::{
+    Input, flyrail,
+    linker::{Binding, Records, Sites, Unit, assemble_ordered},
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     error::Error,
@@ -24,6 +27,7 @@ struct Cached {
     css: Option<String>,
     eligible: bool,
     runtime: Option<usize>,
+    opaque: bool,
     unchanged: bool,
 }
 
@@ -119,6 +123,14 @@ impl Cache {
         self.modules.insert(
             source.clone(),
             Cached {
+                opaque: unit.as_ref().is_some_and(|u| {
+                    !u.records.stars.is_empty()
+                        || u.records
+                            .imports
+                            .values()
+                            .chain(u.records.exports.values())
+                            .any(|binding| matches!(binding, Binding::Namespace(_)))
+                }),
                 runtime: unit.as_ref().and_then(|u| u.records.runtime),
                 unit,
                 native: None,
@@ -146,6 +158,7 @@ struct Node {
     input: Input,
     eligible: bool,
     runtime: Option<usize>,
+    opaque: bool,
     unchanged: bool,
     css: Option<String>,
     deps: Vec<usize>,
@@ -160,9 +173,14 @@ fn style(css: &str) -> String {
     )
 }
 
-// Compute the region in evaluation order. Any edge entering below the root would make a
-// second copy observable. Keep the parent native in that case and try its children instead.
-fn region(nodes: &[Node], root: usize, entries: &HashSet<usize>) -> Option<Vec<usize>> {
+struct Region {
+    order: Vec<usize>,
+    imports: Vec<usize>,
+}
+
+// A shared dependency can stay native when it evaluates before all group bodies.
+// Never lift it across effects, including CSS, or synthesize a namespace for it.
+fn region(nodes: &[Node], root: usize, entries: &HashSet<usize>) -> Option<Region> {
     let mut seen = HashSet::new();
     let mut order = Vec::new();
     let mut stack = vec![(root, false)];
@@ -173,9 +191,6 @@ fn region(nodes: &[Node], root: usize, entries: &HashSet<usize>) -> Option<Vec<u
         }
         if !seen.insert(id) {
             continue;
-        }
-        if id != root && entries.contains(&id) {
-            return None;
         }
         // A synthetic namespace must never stand in for the native entry namespace.
         if !nodes[id].eligible || nodes[id].deps.contains(&root) {
@@ -188,19 +203,91 @@ fn region(nodes: &[Node], root: usize, entries: &HashSet<usize>) -> Option<Vec<u
             stack.push((nodes[id].deps[runtime], false));
         }
     }
-    if order.len() == 1
-        || order
-            .iter()
-            .any(|&id| id != root && nodes[id].parents.iter().any(|p| !seen.contains(p)))
+    if order.len() == 1 {
+        return None;
+    }
+    let mut outside = HashSet::new();
+    for &id in order.iter().rev() {
+        if id != root
+            && (entries.contains(&id)
+                || nodes[id]
+                    .parents
+                    .iter()
+                    .any(|p| !seen.contains(p) || outside.contains(p)))
+        {
+            outside.insert(id);
+        }
+    }
+    if outside.is_empty() {
+        return Some(Region {
+            order,
+            imports: Vec::new(),
+        });
+    }
+    let split = outside.len();
+    if order.len() - split < 2 || !order[..split].iter().all(|id| outside.contains(id)) {
+        return None;
+    }
+    // Back edges can cross the proposed cut even when postorder looks safe.
+    if order[..split]
+        .iter()
+        .any(|&id| nodes[id].deps.iter().any(|d| !outside.contains(d)))
     {
         return None;
     }
-    Some(order)
+    let mut imports = Vec::new();
+    for &id in &order[split..] {
+        for &dep in &nodes[id].deps {
+            if outside.contains(&dep) {
+                if nodes[id].opaque {
+                    return None;
+                }
+                if !imports.contains(&dep) {
+                    imports.push(dep);
+                }
+            }
+        }
+    }
+    order.drain(..split);
+    Some(Region { order, imports })
+}
+
+// Feed imported bindings through the normal slot allocator. The browser owns the
+// live binding, including subsequent mutations and initialization checks.
+fn boundary(path: &str, units: &[Result<Unit, String>]) -> Unit {
+    let mut records = Records::default();
+    let mut sites = Sites::default();
+    let mut body = String::from("import{");
+    for unit in units.iter().flatten() {
+        let source = &unit.records;
+        for binding in source.imports.values().chain(source.exports.values()) {
+            if let Binding::Named(index, key) = binding
+                && source.requests[*index] == path
+                && !records.exports.contains_key(key)
+            {
+                let local = format!("*import{}*", records.exports.len());
+                body.push_str(&serde_json::to_string(key).unwrap());
+                body.push_str(" as ");
+                sites.put(&mut body, &local, 0);
+                body.push(',');
+                records.exports.insert(key.clone(), Binding::Local(local));
+            }
+        }
+    }
+    body.push_str("}from");
+    body.push_str(&serde_json::to_string(path).unwrap());
+    Unit {
+        records,
+        sites,
+        body,
+        locations: Vec::new(),
+    }
 }
 
 fn link(
     nodes: &mut [Node],
     order: &[usize],
+    imports: &[usize],
     cache: &mut Cache,
     config: &crate::linker::rails::Config,
 ) -> Result<String, String> {
@@ -246,6 +333,14 @@ fn link(
         };
         inputs.push(input);
         units.push(Ok(unit));
+    }
+    for &id in imports {
+        let path = nodes[id].input.path.clone();
+        units.push(Ok(boundary(&path, &units)));
+        inputs.push(Input {
+            path,
+            source: String::new(),
+        });
     }
     let mut bundle = assemble_ordered(&inputs, units, true, |_| {})?;
     if config.source_maps {
@@ -311,6 +406,7 @@ pub(crate) fn compile(
             file,
             eligible: cached.eligible,
             runtime: cached.runtime,
+            opaque: cached.opaque,
             unchanged: cached.unchanged,
             css: cached.css.clone(),
             deps,
@@ -331,7 +427,8 @@ pub(crate) fn compile(
         if !visited.insert(id) {
             continue;
         }
-        let code = if let Some(order) = region(&nodes, id, &roots) {
+        let code = if let Some(Region { order, imports }) = region(&nodes, id, &roots) {
+            queue.extend(&imports);
             let members: Vec<_> = order.iter().map(|&i| nodes[i].input.path.clone()).collect();
             let path = nodes[id].input.path.clone();
             let code = if let Some((old, code)) = previous.remove(&path)
@@ -340,7 +437,7 @@ pub(crate) fn compile(
             {
                 code
             } else {
-                link(&mut nodes, &order, &mut cache, project.config)?
+                link(&mut nodes, &order, &imports, &mut cache, project.config)?
             };
             cache.groups.insert(path, (members, code.clone()));
             code

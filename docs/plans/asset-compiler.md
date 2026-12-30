@@ -3610,8 +3610,32 @@ HTML. Both modes fetched just one script on the next visit to the second
 page. The small repetitive components compress well, so these figures
 understate the potential cost of invalidating a large real section.
 
-The next grouping experiment should keep dependencies shared by several
-entries as native imports from a group, rather than rejecting the whole
-group. Preserve lazy boundaries and test shared identity and evaluation
-order. This trial does not show that a fixed module count is the right
-boundary or that the consumer application can run unchanged.
+### Automatic groups with shared imports
+
+The [group linker](../../benchmarks/flyrail/trials/javascript/src/linker/rails/split/group.rs)
+now leaves shared dependencies as native imports when they evaluate before
+the group's own code. That keeps one JSX runtime across pages and preserves
+live bindings. It declines a cut that would move a shared dependency ahead
+of earlier effects or split a cycle. Namespace and star imports at the cut
+also keep their native boundaries. The caller supplies entries together,
+not a list of bundles.
+
+Repeating the same seven rounds at 50 ms latency gave these cold medians:
+
+| Scale | Native ms | Packages only ms | Automatic ms | Sections ms |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 289.7 | 257.8 | 151.8 | 149.5 |
+| Double | 401.7 | 370.6 | 155.6 | 155.8 |
+
+Both automatic builds produced nine files across three pages. Each cold
+load fetched seven scripts including the host. Each later page needed
+one new script. Opening the panel took one request and 55.1 or 55.9 ms.
+A warm visit made no script requests. Both local and shared edits fetched
+two scripts. On the original graph those edits transferred 1,897 and
+2,847 compressed body bytes respectively, including HTML.
+
+The Rails trial now accepts nested `:global` selector blocks and excludes
+test files from implicit template matches. Explicit imports still work.
+The local layout and three component entries all stopped at the same
+transitive CommonJS dependency. No dependency was replaced. These are
+still fixture measurements, not timings of the unchanged application.

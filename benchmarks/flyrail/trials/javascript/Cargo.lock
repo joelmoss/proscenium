@@ -393,6 +393,7 @@ name = "flyrail-js"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "cssparser",
  "lightningcss",
  "memchr",
  "oxc_allocator",

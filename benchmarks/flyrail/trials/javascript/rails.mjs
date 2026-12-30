@@ -90,6 +90,22 @@ function probes() {
   const classes = runInNewContext(`${read('js')};FlyrailBundle.card`).split(' ')
   assert.equal(classes.length, 2)
   for (const name of classes) assert.ok(read('css').includes(`.${name}{`), name)
+  put('app/styles/inner.module.css', ':global { .imported { top: 1px } } .inner { top: 2px }')
+  put('app/styles/global.module.css', `@import "./inner.module.css";
+    .panel { color: red;
+      :global { .example { color: blue; .deep:is(.x, #id) { top: 3px } } .theme & { top: 4px } }
+      .local { top: 5px } }
+    .list :global { .item { top: 6px; :local(.mine) { top: 7px } } }
+    .after { top: 8px }`)
+  put('app/global.js', `import s from './styles/global.module.css'; export const local = s.local`)
+  const globals = compile(config, 'global.js')
+  assert.equal(globals.status, 0, globals.stderr)
+  assert.equal(read('css').trim().replace(/_[0-9a-f]{8}_[\w-]+/g, '_X'), '.imported{top:1px}.inner_X{top:2px}' +
+    '.panel_X{color:red}.panel_X .example{color:#00f}.panel_X .example .deep:is(.x,#id){top:3px}' +
+    '.theme .panel_X{top:4px}.panel_X .local_X{top:5px}.list_X .item{top:6px}' +
+    '.list_X .item .mine_X{top:7px}.after_X{top:8px}')
+  put('app/styles/global.module.css', '.panel > :global { .example { color: blue } }')
+  assert.notEqual(compile(config, 'global.js').status, 0)
   put('app/start.js', `import './bridge.js'`)
   put('app/bridge.js', `import 'legacy'`)
   for (const [file, source] of [

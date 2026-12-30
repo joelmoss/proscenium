@@ -1,7 +1,8 @@
 //! BENCHMARK ONLY: an original CSS module compiler experiment, not shipping code.
 //!
-//! Appends a suffix to the class names in selectors, unwraps `:global(...)` and expands `@mixin`
-//! calls. Everything else is copied byte for byte. It is not a full CSS parser.
+//! Appends a suffix to the class names in selectors, unwraps `:global(...)`, applies `:global` to
+//! the rest of its rule and expands `@mixin` calls. Everything else is copied byte for byte. It is
+//! not a full CSS parser.
 //!
 //! A statement is scanned once to find what ends it, which tells a rule from a declaration. Only
 //! rule selectors are then walked again. Unedited bytes are copied in runs that can span many
@@ -47,6 +48,7 @@ pub unsafe extern "C" fn flyrail_compile(
 
     let mut compiler = Compiler {
         definitions, suffix, output, written: 0, open: [0; MAX_OPEN_CALLS], depth: 0, expansions: 0,
+        global: false, nested: false,
     };
     match compiler.statements(source) {
         Ok(()) => compiler.written as i64,
@@ -71,6 +73,10 @@ struct Compiler<'a> {
     open: [usize; MAX_OPEN_CALLS],
     depth: usize,
     expansions: usize,
+    /// Whether a bare `:global` applies here. A mixin body inherits this and `nested` from its call.
+    global: bool,
+    /// Whether this is inside a style rule, where `&` stands for its selector.
+    nested: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -79,11 +85,15 @@ impl<'a> Compiler<'a> {
         let mut copied = 0;
         let mut braces = 0usize;
         let mut at = 0;
+        // How many braces were open where `global` and `nested` were set, if it was in this call.
+        let mut global_from = None;
+        let mut nested_from = None;
 
         loop {
             let start = skip_trivia(css, at)?;
             let (end, terminator) = statement_end(css, start)?;
             let prelude = &css[..end];
+            let global = self.global;
 
             if let Some(after) = at_keyword(prelude, start, b"@mixin") {
                 if terminator != Some(b';') {
@@ -100,8 +110,27 @@ impl<'a> Compiler<'a> {
             }
 
             match terminator {
-                Some(b'{') => braces += 1,
-                Some(b'}') => braces = braces.checked_sub(1).ok_or(MALFORMED)?,
+                Some(b'{') => {
+                    if self.global && !global {
+                        global_from = Some(braces);
+                    }
+                    if !self.nested && prelude.get(start) != Some(&b'@') {
+                        self.nested = true;
+                        nested_from = Some(braces);
+                    }
+                    braces += 1;
+                }
+                Some(b'}') => {
+                    braces = braces.checked_sub(1).ok_or(MALFORMED)?;
+                    if global_from == Some(braces) {
+                        self.global = false;
+                        global_from = None;
+                    }
+                    if nested_from == Some(braces) {
+                        self.nested = false;
+                        nested_from = None;
+                    }
+                }
                 Some(_) => {}
                 None if braces == 0 => return self.write(&css[copied..]),
                 None => return Err(MALFORMED),
@@ -111,13 +140,17 @@ impl<'a> Compiler<'a> {
     }
 
     /// Scopes the selector that runs from `at` to the end of `css`. Returns the new `copied`.
+    /// Sets `global` at a bare `:global`, which the caller resets at the end of the rule.
     fn selector(&mut self, css: &[u8], mut at: usize, mut copied: usize) -> Result<usize> {
+        // The first byte of the last token that was not trivia. A brace marks the start.
+        let mut last = b'{';
         while let Some(&byte) = css.get(at) {
+            let mut token = byte;
             match byte {
                 b'.' => {
                     let name = at + 1;
                     at = ident_end(css, name)?;
-                    if at > name && !css[name].is_ascii_digit() {
+                    if !self.global && at > name && !css[name].is_ascii_digit() {
                         self.write(&css[copied..at])?;
                         self.write(self.suffix)?;
                         copied = at;
@@ -128,10 +161,18 @@ impl<'a> Compiler<'a> {
                     let element = css.get(at + 1) == Some(&b':');
                     let name = at + 1 + usize::from(element);
                     at = ident_end(css, name)?;
+                    let global = !element && css[name..at] == *b"global";
                     if css.get(at) != Some(&b'(') || element {
+                        if global {
+                            self.write(&css[copied..colon])?;
+                            self.switch(last, css.get(skip_trivia(css, at)?))?;
+                            copied = at;
+                        } else {
+                            last = byte;
+                        }
                         continue; // The arguments of a pseudo-element are skipped as a block.
                     }
-                    if css[name..at] == *b"global" {
+                    if global {
                         let argument = at + 1;
                         at = block_end(css, at)?;
                         self.write(&css[copied..colon])?;
@@ -139,13 +180,36 @@ impl<'a> Compiler<'a> {
                         copied = at;
                     } else if takes_selectors(&css[name..at]) {
                         at += 1;
+                        token = b'(';
                     }
                 }
                 b'[' | b'(' => at = block_end(css, at)?,
-                _ => at = token_end(css, at)?,
+                _ => {
+                    at = token_end(css, at)?;
+                    if is_space(byte) || byte == b'/' {
+                        token = last;
+                    }
+                }
             }
+            last = token;
         }
         Ok(copied)
+    }
+
+    /// Replaces a bare `:global` between the tokens `last` and `next`. A selector with nothing else
+    /// in it becomes `&`. Outside a style rule that would match descendants of the root element
+    /// only, so a block of global rules becomes a group that always applies.
+    fn switch(&mut self, last: u8, next: Option<&u8>) -> Result<()> {
+        self.global = true;
+        if !matches!(next, None | Some(b',' | b')')) {
+            return Ok(());
+        }
+        match last {
+            b'{' if next.is_none() && !self.nested => self.write(b"@media all"),
+            b'{' | b',' | b'(' => self.write(b"&"),
+            b'>' | b'+' | b'~' => Err(MALFORMED), // The combinator has nothing to select.
+            _ => Ok(()),
+        }
     }
 
     fn call(&mut self, name: &[u8]) -> Result<()> {
@@ -383,4 +447,49 @@ fn is_ident(byte: u8) -> bool {
         table
     };
     IDENT[byte as usize]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile(css: &str, definitions: &str) -> Result<String> {
+        let mut output = vec![0u8; 1024];
+        // SAFETY: every pointer comes from a live slice of the given length.
+        let written = unsafe {
+            flyrail_compile(
+                css.as_ptr(), css.len(), definitions.as_ptr(), definitions.len(),
+                b"_X".as_ptr(), 2, output.as_mut_ptr(), output.len(),
+            )
+        };
+        output.truncate(usize::try_from(written).map_err(|_| written)?);
+        Ok(String::from_utf8(output).unwrap())
+    }
+
+    #[test]
+    fn global_blocks_end_with_their_rule() {
+        for (css, expected) in [
+            (".a{color:red;:global{.b{top:0;.c:is(.d){top:0}}.e &{top:0}}.f{top:0}}.g{}",
+             ".a_X{color:red;&{.b{top:0;.c:is(.d){top:0}}.e &{top:0}}.f_X{top:0}}.g_X{}"),
+            (":global /* x */ {.b{top:0}}.a{}", "@media all /* x */ {.b{top:0}}.a_X{}"),
+            ("@media print{:global{.b{}}.a{}}", "@media print{@media all{.b{}}.a_X{}}"),
+            (".a{@media print{:global{.b{}}.c{}}}", ".a_X{@media print{&{.b{}}.c_X{}}}"),
+            (".a{:global{:global{.b{}}.c{}}.d{}}", ".a_X{&{&{.b{}}.c{}}.d_X{}}"),
+            (".a :global{.b{}}.c:global .d{}.e{}", ".a_X {.b{}}.c_X .d{}.e_X{}"),
+            (".a{& :global{.b{}}:global,.c{}}", ".a_X{& {.b{}}&,.c{}}"),
+            (":global(.a) .b{.c{}}", ".a .b_X{.c_X{}}"),
+        ] {
+            assert_eq!(compile(css, "").as_deref(), Ok(expected), "{css}");
+        }
+        assert_eq!(compile(".a > :global{.b{}}", ""), Err(MALFORMED));
+    }
+
+    #[test]
+    fn mixins_inherit_and_contain_global_blocks() {
+        let definitions = "@define-mixin m{& .b{}}@define-mixin g{:global{.b{}}}";
+        assert_eq!(
+            compile(".a{:global{@mixin m;}@mixin m;@mixin g;.c{}}@mixin g;", definitions).as_deref(),
+            Ok(".a_X{&{& .b{}}& .b_X{}&{.b{}}.c_X{}}@media all{.b{}}"),
+        );
+    }
 }

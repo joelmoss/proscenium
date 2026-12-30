@@ -10,11 +10,12 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 profile = []
-rails = ["dep:oxc_resolver", "dep:lightningcss", "dep:sha1", "dep:roxmltree", "dep:serde_yaml_ng", "dep:base64"]
+rails = ["dep:oxc_resolver", "dep:lightningcss", "dep:cssparser", "dep:sha1", "dep:roxmltree", "dep:serde_yaml_ng", "dep:base64"]
 
 [dependencies]
 base64 = { version = "=0.23.1", optional = true }
 memchr = "2"
+cssparser = { version = "=0.37.0", optional = true }
 lightningcss = { version = "=1.0.0-alpha.72", optional = true, default-features = false, features = ["bundler"] }
 oxc_resolver = { version = "=11.25.1", optional = true }
 roxmltree = { version = "=0.21.3", optional = true }

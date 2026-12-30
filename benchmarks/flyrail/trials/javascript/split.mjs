@@ -79,6 +79,9 @@ const site = {
     export const late = () => import('/data/late.rjs')
     state.increment()
     evaluations.push('two')`,
+  // These match main.js's template. Compiling either fails: nothing resolves bun:test.
+  'app/lazy/one.test.js': `import { test } from 'bun:test'; test('one', () => {})`,
+  'app/lazy/deep/two.spec.js': `import { test } from 'bun:test'; test('two', () => {})`,
   'app/lazy/view.jsx': `import Icon from './icon.svg'
     const svg = Icon()
     if (svg !== Icon() || svg.type !== 'svg' || svg.props.className !== 'test' ||
@@ -94,7 +97,14 @@ const site = {
   'app/bad.svg': '<svg><g></svg>',
   'group/a.js': `import { n, inc } from './shared.js'; export { n, inc }
     export const open = () => import('./lazy.js')`,
-  'group/b.js': `export { n, inc } from './shared.js'`,
+  'group/b.js': `export { n, inc } from './relay.js'`,
+  'group/relay.js': `export { n, inc } from './shared.js'`,
+  'effects/main.js': `import './before.js'; import './common.js'; import './after.js'`,
+  'effects/before.js': `evaluations.push('before')`,
+  'effects/common.js': `evaluations.push('common')`,
+  'effects/after.js': `evaluations.push('after')`,
+  'effects/other.js': `import './common.js'; import './last.js'`,
+  'effects/last.js': `evaluations.push('last')`,
   'group/shared.js': `export { n, inc } from './store.js'`,
   'group/store.js': `export let n=1; export function inc(){n++}
     export function unused(){return 'unused sentinel'}`,
@@ -126,6 +136,17 @@ const site = {
   'order/blue.css': 'body {color:blue}',
   'order/runtime.js': `globalThis.seen = getComputedStyle(document.body).color
     export function jsx(type, props) { return {type, props} }`,
+  'discovery/main.js': `export { label } from './parts/static.test.js'
+    export const direct = () => import('./parts/direct.spec.js')
+    export const load = name => import(\`./parts/\${name}.js\`)
+    export const spec = name => import(\`./parts/\${name}.spec.js\`)`,
+  'discovery/parts/static.test.js': `export const label = 'static'`,
+  'discovery/parts/direct.spec.js': `export const label = 'direct'`,
+  'discovery/parts/plain.js': `export const label = 'plain'`,
+  'discovery/parts/latest.js': `export const label = 'latest'`,
+  'discovery/parts/one.test.js': `import { test } from 'bun:test'; test('one', () => {})`,
+  'discovery/parts/one_test.js': `import { test } from 'bun:test'; test('one', () => {})`,
+  'discovery/parts/one_spec.js': `import { test } from 'bun:test'; test('one', () => {})`,
   'cycle/a.js': `export { check } from './b.js'`,
   'cycle/b.js': `import * as root from './a.js'; export const check = x => x === root`,
   'config/locales/a.yml': 'en:\n  title: One\n  user_names:\n    - first-name: Ada\n',
@@ -563,6 +584,39 @@ function mapped() {
   }
 }
 
+// Templates skip test files. Literal imports, and templates that name the marker, still reach them.
+async function discovery(browser) {
+  const entry = 'discovery/main.js'
+  const config = join(base, 'site/config.json')
+  const lazy = ['direct.spec', 'latest', 'plain'].map(name => `discovery/parts/${name}.js`)
+  const split = directory('discovery-split')
+  emitted(compile('split', entry, split), entry)
+  assert.deepEqual(list(split), [entry, 'discovery/parts/static.test.js', ...lazy].map(urlFor).sort())
+  const group = directory('discovery-group')
+  execFileSync(bin, ['group', config, group, entry])
+  assert.deepEqual(list(group), list(split))
+  const demand = demandLoader(directory('discovery-demand'))
+  for (const load of [splitLoader(split), splitLoader(group), demand.load]) {
+    await visit(browser, load, entry, async page => {
+      assert.deepEqual(await page.evaluate(async url => {
+        const main = await import(url)
+        const label = promise => promise.then(module => module.label, error => error.name)
+        return {
+          explicit: [main.label, await label(main.direct()), await label(main.spec('direct'))],
+          found: [await label(main.load('plain')), await label(main.load('latest'))],
+          skipped: await Promise.all(['static.test', 'direct.spec', 'one.test', 'one_test', 'one_spec']
+            .map(name => label(main.load(name)))),
+        }
+      }, urlFor(entry)), {
+        explicit: ['static', 'direct', 'direct'],
+        found: ['plain', 'latest'],
+        skipped: Array(5).fill('TypeError'),
+      })
+    })
+  }
+  assert.deepEqual(demand.failures, [])
+}
+
 let browser
 try {
   const split = directory('split')
@@ -591,6 +645,15 @@ try {
   mapped()
   browser = await chromium.launch()
   await grouped(browser)
+  const effects = directory('effects')
+  execFileSync(bin, ['group', join(base, 'site/config.json'), effects, 'effects/main.js', 'effects/other.js'])
+  await visit(browser, splitLoader(effects), 'effects/main.js', async page => {
+    assert.deepEqual(await page.evaluate(async url => {
+      await import(url)
+      return evaluations
+    }, urlFor('effects/other.js')), ['before', 'common', 'after', 'last'])
+  })
+  await discovery(browser)
   for (const [i, target] of ['process.env.NODE_ENV = "x"', '(process.env.NODE_ENV) ||= "x"',
     '++process.env.NODE_ENV', 'process.env.NODE_ENV--', 'delete process.env.NODE_ENV',
     '[process.env.NODE_ENV] = ["x"]'].entries()) {

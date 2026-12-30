@@ -17,6 +17,16 @@ fn url(logical: &str) -> Result<String, String> {
 
 const LOCALES: &str = "/@proscenium/i18n";
 
+// Bun's test file names. A template that spells out the marker, like `./${name}.test.js`, asks
+// for test files, so only the part it leaves open is checked.
+fn implicit_test(open: &str, suffix: &str) -> bool {
+    suffix.starts_with('.')
+        && !suffix.ends_with(".css")
+        && [".test", ".spec", "_test", "_spec"]
+            .iter()
+            .any(|marker| open.ends_with(marker))
+}
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum Source {
     File(PathBuf),
@@ -116,7 +126,9 @@ impl Project<'_> {
                         .to_str()
                         .ok_or("non-UTF8 asset path")?
                         .replace(std::path::MAIN_SEPARATOR, "/");
-                    if rel.ends_with(suffix) {
+                    if let Some(open) = rel.strip_suffix(suffix)
+                        && !implicit_test(open, suffix)
+                    {
                         keys.push(format!("{prefix}{rel}"));
                     }
                 }

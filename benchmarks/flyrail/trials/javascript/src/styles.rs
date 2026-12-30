@@ -3,6 +3,8 @@
 // Lightning CSS has one name pattern for a whole bundle, but Proscenium's suffix depends on the file.
 // The pattern's `[name]` is the stem of the path the provider returns, so a file is known to the
 // bundler as `<path from root>/<suffix>.css`. Its parent is the real path.
+mod global;
+
 use crate::inputs::Inputs;
 use lightningcss::bundler::{Bundler, ResolveResult, SourceProvider};
 use lightningcss::css_modules::{
@@ -13,6 +15,7 @@ use lightningcss::error::Error;
 use lightningcss::stylesheet::{ParserOptions, PrinterOptions};
 use lightningcss::targets::{Features, Targets};
 use sha1::{Digest, Sha1};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Display, Write};
 use std::io;
@@ -47,13 +50,18 @@ pub(crate) fn compile(
         .filter(|prefix| !prefix.split('/').any(|part| part == ".."))
         .ok_or_else(|| format!("{logical}: is not a URL path ending in {file}"))?;
 
+    let source = if is_module(&file) {
+        global::rewrite(source)
+    } else {
+        source.into()
+    };
     let mut files = Files {
         app,
         root,
         real_root,
         prefix,
         entry: PathBuf::new(),
-        source,
+        source: &source,
         inputs,
         loaded: OnceLock::new(),
     };
@@ -124,7 +132,14 @@ impl SourceProvider for Files<'_> {
         }
         let path = self.real_root.join(real_path(file));
         self.inputs.track(&path);
-        let source = std::fs::read_to_string(path)?;
+        let mut source = std::fs::read_to_string(path)?;
+        // Lightning CSS only knows `:global` when the entry is a module.
+        if is_module(real_path(&self.entry))
+            && is_module(real_path(file))
+            && let Cow::Owned(rewritten) = global::rewrite(&source)
+        {
+            source = rewritten;
+        }
         let mut loaded = Box::new(Loaded {
             source,
             next: OnceLock::new(),
