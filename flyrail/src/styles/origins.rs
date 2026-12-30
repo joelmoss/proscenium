@@ -1,9 +1,9 @@
 // Follows each printed rule back to its place in the file as written. Lightning CSS reports where
 // it prints a rule and where it parsed it. Both need correcting for the changes made around it.
-use super::global::{Moves, inside};
+use super::global::Moves;
+use super::syntax::{Kind, Values, parse};
 use super::{Style, real_path};
 use crate::sourcemap::push_vlq;
-use cssparser::{Parser, ParserInput, Token};
 use parcel_sourcemap::SourceMap;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -96,8 +96,7 @@ pub(super) fn printed(code: &str, map: &SourceMap, files: &[String], scoped: boo
             uncounted: 0,
             edits: Vec::new(),
         };
-        let mut input = ParserInput::new(code);
-        escapes.read(&mut Parser::new(&mut input));
+        escapes.read();
         shift(&mut points, &escapes.edits);
     }
     // A rule can print nothing. The next rule then starts at the same place, and owns the text.
@@ -121,30 +120,26 @@ struct Escapes<'a> {
 }
 
 impl Escapes<'_> {
-    fn read(&mut self, parser: &mut Parser) {
-        loop {
-            let start = parser.position().byte_index();
-            let Ok(token) = parser.next_including_whitespace_and_comments().cloned() else {
-                return;
-            };
-            match token {
-                Token::Ident(name) | Token::Hash(name) | Token::IDHash(name) => {
-                    let end = parser.position().byte_index();
-                    let text = &self.code[start..end];
-                    let escapes = text.trim_start_matches('#').len() - name.len();
-                    if escapes > 0 && self.is_scoped(&name) {
-                        self.uncounted += escapes;
-                        self.edits.push(Edit {
-                            end: end - self.uncounted,
-                            delta: escapes as isize,
-                        });
-                    }
-                }
-                Token::Function(_)
-                | Token::ParenthesisBlock
-                | Token::SquareBracketBlock
-                | Token::CurlyBracketBlock => inside(parser, |parser| self.read(parser)),
-                _ => {}
+    fn read(&mut self) {
+        for token in parse(self.code) {
+            if !matches!(token.kind, Kind::Name | Kind::Id | Kind::Hash) {
+                continue;
+            }
+            let text = &self.code[token.start..token.end];
+            if !text.contains('\\') {
+                continue;
+            }
+            let name = token.name(self.code);
+            let escapes = text
+                .trim_start_matches('#')
+                .len()
+                .saturating_sub(name.len());
+            if escapes > 0 && self.is_scoped(&name) {
+                self.uncounted += escapes;
+                self.edits.push(Edit {
+                    end: token.end - self.uncounted,
+                    delta: escapes as isize,
+                });
             }
         }
     }
@@ -199,8 +194,7 @@ pub(super) fn trace(
             .any(|&(at, _)| at > 0 && matches!(bytes[at - 1], b':' | b'{'))
         {
             let mut starts = HashMap::new();
-            let mut input = ParserInput::new(text.compiled);
-            declarations(&mut Parser::new(&mut input), None, &mut starts);
+            declarations(Values(&parse(text.compiled)), None, &mut starts);
             for (at, _) in &mut offsets {
                 *at = starts.get(&*at).copied().unwrap_or(*at);
             }
@@ -230,30 +224,24 @@ pub(super) fn trace(
 
 // Declarations beside nested rules are reported just after the brace that opens their block, or
 // just after the colon of the first one. This leads from both to the start of the declaration.
-fn declarations(parser: &mut Parser, mut open: Option<usize>, starts: &mut HashMap<usize, usize>) {
+fn declarations(values: Values, mut open: Option<usize>, starts: &mut HashMap<usize, usize>) {
     let mut name = None;
-    loop {
-        let start = parser.position().byte_index();
-        let Ok(token) = parser.next_including_whitespace_and_comments().cloned() else {
-            return;
-        };
-        if matches!(token, Token::WhiteSpace(_) | Token::Comment(_)) {
-            continue;
-        }
+    for (token, children) in values {
+        let start = token.start;
         if let Some(open) = open.take() {
             starts.insert(open, start);
         }
-        let end = parser.position().byte_index();
+        let end = token.end;
         let before = name.take();
-        match token {
-            Token::Ident(_) => name = Some(start),
-            Token::Colon => {
+        match token.kind {
+            Kind::Name => name = Some(start),
+            Kind::Delim(b':') => {
                 if let Some(before) = before {
                     starts.insert(end, before);
                 }
             }
-            Token::CurlyBracketBlock => {
-                inside(parser, |parser| declarations(parser, Some(end), starts));
+            Kind::Block => {
+                declarations(children, Some(end), starts);
             }
             _ => {}
         }

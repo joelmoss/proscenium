@@ -589,7 +589,13 @@ pub(crate) fn compile(
                 (project.sheet((*source).clone(), &snapshot.sheets)?, None)
             };
             let url = (!css.is_empty()).then(|| {
-                let digest = Sha256::digest(css.as_bytes());
+                // Identical CSS can have different origins. Keep companion identities stable
+                // across map settings without sharing a map between unrelated roots.
+                let digest = Sha256::new()
+                    .chain_update(path)
+                    .chain_update([0])
+                    .chain_update(css.as_bytes())
+                    .finalize();
                 if let Some(map) = map {
                     sheets.insert(format!("/styles/{digest:x}.css.map"), map);
                 }

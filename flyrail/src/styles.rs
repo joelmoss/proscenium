@@ -5,6 +5,7 @@
 // bundler as `<path from root>/<suffix>.css`. Its parent is the real path.
 mod global;
 mod origins;
+mod syntax;
 #[cfg(test)]
 pub(crate) mod tests;
 

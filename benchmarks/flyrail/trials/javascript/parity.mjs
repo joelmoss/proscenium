@@ -85,6 +85,8 @@ export async function compare(browser, generate) {
     put('red.css', 'body { color: red }')
     put('blue.css', 'body { color: blue }')
     put('green.css', '/* lazy */\n  body { color: green }')
+    put('twin.css', 'body { color: green }')
+    put('twin.js', `import './twin.css'; export const twin = true`)
     put('row3.module.css', '/* row */\n  .item { --row: 3; padding: 3px; color: #214263 }')
     put('index.css', '/* grid */\n  main { display: grid; grid-template-columns: repeat(4, 1fr) }')
     // The page never loads this one. It gives the published stylesheet group a second member.
@@ -97,6 +99,7 @@ export async function compare(browser, generate) {
       import './observer.js'; import './blue.css'; import {n} from './state.js'
       globalThis.readState = () => n
       globalThis.loadDetails = () => import('./details.js')
+      globalThis.loadTwin = () => import('./twin.js')
       globalThis.effects.push('start')
       globalThis.fail = () => import('./failure.js')
       globalThis.trail = [() => import('./details.js'), () => import('./failure.js'), 'map-tail']`)
@@ -126,6 +129,9 @@ export async function compare(browser, generate) {
       assert.ok(!readFileSync(join(assets, name), 'utf8').includes('sourceMappingURL='), name)
     }
     const index = enabled && readIndex(maps, assets)
+    const twins = files.filter(name => name.endsWith('.css') &&
+      readFileSync(join(assets, name), 'utf8').trim() === 'body{color:green}')
+    assert.equal(twins.length, 2)
     const mapFor = (build, name) => JSON.parse(readFileSync(join(maps, build.assets[`/${name}`]), 'utf8'))
     let mapped = false
     let tail
@@ -155,10 +161,11 @@ export async function compare(browser, generate) {
       // Expected positions of the selectors above, wherever a published sheet includes them.
       const rules = [
         [/\.[\w-]+\s*\{\s*--row:\s*3;/, ['/app/catalog/row3.module.css', 1, 2]],
-        [/body\s*\{\s*color:\s*green/, ['/app/catalog/green.css', 1, 2]],
         [/main\s*\{/, ['/app/catalog/index.css', 1, 2]],
         [/aside\s*\{/, ['/app/extra/index.css', 2, 4]]
       ]
+      const origins = twins.map(name => trace(readFileSync(join(assets, name), 'utf8'), mapFor(index, name), 0))
+      assert.deepEqual(origins.sort(), [['/app/catalog/green.css', 1, 2], ['/app/catalog/twin.css', 0, 0]])
       const found = rules.map(() => 0)
       let grouped = false
       for (const name of files.filter(name => name.endsWith('.css'))) {
@@ -171,7 +178,7 @@ export async function compare(browser, generate) {
           found[i]++
           return true
         })
-        grouped ||= hits[2] && hits[3]
+        grouped ||= hits[1] && hits[2]
       }
       assert.ok(found.every(Boolean), `Unmapped rules: ${found}`)
       assert.ok(grouped, 'Missing the published stylesheet group')
