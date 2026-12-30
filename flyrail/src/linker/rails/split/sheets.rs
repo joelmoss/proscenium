@@ -69,7 +69,7 @@ impl Project<'_> {
     pub(super) fn sheet(&self, root: Source, cache: &Cache) -> Result<String, String> {
         let nodes = self.style_nodes(root, cache, false)?;
         let styles = nodes.iter().filter_map(|node| node.css.as_ref());
-        Ok(crate::styles::concat(styles, true))
+        crate::styles::concat(styles, true)
     }
 
     // The production file of a single stylesheet has no newline at its end.
@@ -83,7 +83,7 @@ impl Project<'_> {
             self.config.relative_modules && matches!(&root, Source::File(file) if is_css(file));
         let nodes = self.style_nodes(root, cache, maps)?;
         let styles: Vec<_> = nodes.iter().filter_map(|node| node.css.as_ref()).collect();
-        Ok(Sheet::new(&styles, !standalone, maps))
+        Sheet::new(&styles, !standalone, maps)
     }
 
     // The stylesheets that `root` loads, in order. Follow only static edges. A lazy root gets its

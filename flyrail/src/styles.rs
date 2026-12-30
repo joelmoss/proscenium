@@ -7,8 +7,11 @@ mod scope;
 mod syntax;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(feature = "css-bench")]
+pub mod trial;
 
 use crate::inputs::Inputs;
+pub(crate) use compiler::check_imports;
 use origins::Origins;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -47,8 +50,8 @@ pub(crate) struct Sheet {
 
 impl Sheet {
     /// Every style needs a revision, and also its origins when `maps` is set.
-    pub(crate) fn new(styles: &[&Style], newline: bool, maps: bool) -> Self {
-        let code = concat(styles.iter().copied(), newline);
+    pub(crate) fn new(styles: &[&Style], newline: bool, maps: bool) -> Result<Self, String> {
+        let code = concat(styles.iter().copied(), newline)?;
         let mut digest = Sha256::new();
         let mut mapped = false;
         for revision in styles.iter().filter_map(|style| style.revision) {
@@ -56,23 +59,27 @@ impl Sheet {
             mapped = true;
         }
         if !mapped {
-            return Self {
+            return Ok(Self {
                 code,
                 revision: String::new(),
                 map: None,
-            };
+            });
         }
         digest.update(&code);
-        Self {
+        Ok(Self {
             revision: format!("{:x}", digest.finalize()),
             map: maps.then(|| origins::json(&code, styles)),
             code,
-        }
+        })
     }
 }
 
 /// Joins stylesheets, with a newline after each one if `newline` is set, else only between them.
-pub(crate) fn concat<'a>(styles: impl Iterator<Item = &'a Style>, newline: bool) -> String {
+/// Fails if that would leave an external import where browsers ignore it.
+pub(crate) fn concat<'a>(
+    styles: impl Iterator<Item = &'a Style>,
+    newline: bool,
+) -> Result<String, String> {
     let mut code = String::new();
     for style in styles {
         code.push_str(&style.css);
@@ -81,7 +88,8 @@ pub(crate) fn concat<'a>(styles: impl Iterator<Item = &'a Style>, newline: bool)
     if !newline {
         code.pop();
     }
-    code
+    check_imports(&code)?;
+    Ok(code)
 }
 
 /// Compiles the stylesheet at `path` to a JS facade and the CSS to serve with it.
@@ -259,7 +267,10 @@ fn facade(exports: &std::collections::BTreeMap<String, Vec<String>>, suffix: &st
     let mut named = String::new();
     let mut composed = String::new();
     for (index, (name, classes)) in exports.iter().enumerate() {
-        let value = quote(&classes.join(" "));
+        let value = match classes.as_slice() {
+            [class] => quote(class),
+            _ => quote(&classes.join(" ")),
+        };
         if classes.len() > 1 {
             // Computed, so that `__proto__` is an ordinary key.
             let _ = write!(composed, "[{}]:{value},", quote(name));
@@ -370,5 +381,5 @@ fn write_string(css: &mut String, text: &str) {
 }
 
 fn quote(text: &str) -> String {
-    serde_json::Value::from(text).to_string()
+    serde_json::to_string(text).expect("a string is valid JSON")
 }

@@ -10,7 +10,12 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 profile = []
+css-bench = ["rails"]
 rails = ["dep:oxc_resolver", "dep:sha1", "dep:roxmltree", "dep:serde_yaml_ng", "dep:base64", "dep:hmac", "dep:sha2"]
+
+[[example]]
+name = "css"
+required-features = ["css-bench"]
 
 [dependencies]
 hmac = { version = "0.12", optional = true }

@@ -1,16 +1,29 @@
 //! Prints one selector, at-rule prelude or declaration without its comments and spare whitespace,
 //! and rebases its URLs. Whitespace is dropped only where it is known to mean nothing. Other tokens
 //! are copied as written.
-use super::syntax::{Kind, Token, escape, parse};
+#[cfg(test)]
+use super::syntax::parse;
+use super::syntax::{Kind, Token, escape};
 
-/// `selector` is set for a selector or an at-rule prelude, and not for a declaration.
-pub(super) fn compact(
-    files: &super::Files<'_>,
-    file: &str,
-    text: &str,
-    selector: bool,
-) -> Result<String, String> {
-    print(file, text, selector, |url| files.rebase(file, url))
+/// Reuse the nesting stack across statements. Token offsets refer to the original file, so
+/// `text` starts at byte zero and ends just after this statement, before its delimiter.
+#[derive(Default)]
+pub(super) struct Scratch(Vec<Group>);
+
+impl Scratch {
+    pub fn compact(
+        &mut self,
+        out: &mut String,
+        files: &super::Files<'_>,
+        file: &str,
+        text: &str,
+        tokens: &[Token],
+        selector: bool,
+    ) -> Result<(), String> {
+        print_into(out, self, file, text, tokens, selector, |url| {
+            files.rebase(file, url)
+        })
+    }
 }
 
 /// Decodes a quoted string, or a `url()` whose argument has no quotes.
@@ -103,9 +116,9 @@ struct Group {
 
 struct Printer<'a> {
     text: &'a str,
-    out: String,
+    out: &'a mut String,
     top: Mode,
-    groups: Vec<Group>,
+    groups: &'a mut Vec<Group>,
     /// What was printed last, and what was skipped since.
     left: Side,
     comment: bool,
@@ -117,13 +130,15 @@ struct Printer<'a> {
     value: Option<usize>,
 }
 
-fn print(
+fn print_into(
+    out: &mut String,
+    scratch: &mut Scratch,
     file: &str,
     text: &str,
+    tokens: &[Token],
     selector: bool,
     rebase: impl Fn(&str) -> Result<String, String>,
-) -> Result<String, String> {
-    let tokens = parse(text);
+) -> Result<(), String> {
     let first = tokens.first();
     let top = if selector {
         Mode::Selector
@@ -139,16 +154,17 @@ fn print(
     let colon = tokens
         .iter()
         .find(|token| !selector && token.kind == Kind::Delim(b':'));
+    let start = first.map_or(0, |t| t.start);
     let mut printer = Printer {
         text,
-        out: String::with_capacity(text.len()),
+        out,
         top,
-        groups: Vec::new(),
+        groups: &mut scratch.0,
         left: Side::Edge,
         comment: false,
         space: false,
-        start: 0,
-        end: 0,
+        start,
+        end: start,
         value: colon.map(|token| token.end),
     };
     let located = |error: String| format!("{file}: {error}");
@@ -176,11 +192,11 @@ fn print(
             }
             Kind::Url => {
                 printer.out.push_str("url(");
-                super::write_string(&mut printer.out, &resolve(raw)?);
+                super::write_string(printer.out, &resolve(raw)?);
                 printer.out.push(')');
             }
             Kind::Quoted if printer.groups.last().is_some_and(|group| group.links) => {
-                super::write_string(&mut printer.out, &resolve(raw)?);
+                super::write_string(printer.out, &resolve(raw)?);
             }
             _ => printer.out.push_str(raw),
         }
@@ -197,7 +213,7 @@ fn print(
     {
         printer.out.push(' ');
     }
-    Ok(printer.out)
+    Ok(())
 }
 
 impl Printer<'_> {
@@ -339,6 +355,25 @@ impl Printer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn print(
+        file: &str,
+        text: &str,
+        selector: bool,
+        rebase: impl Fn(&str) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let mut out = String::new();
+        print_into(
+            &mut out,
+            &mut Scratch::default(),
+            file,
+            text,
+            &parse(text),
+            selector,
+            rebase,
+        )?;
+        Ok(out)
+    }
 
     fn run(text: &str, selector: bool) -> Result<String, String> {
         print("a.css", text, selector, |url| {

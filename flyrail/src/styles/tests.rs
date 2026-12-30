@@ -22,17 +22,19 @@ impl Dir {
     }
 
     fn compile(&self, file: &str, trace: Trace) -> Style {
+        self.try_compile(file, trace).unwrap()
+    }
+
+    fn try_compile(&self, file: &str, trace: Trace) -> Result<Style, String> {
         let path = self.0.join(file);
         let source = fs::read_to_string(&path).unwrap();
         let logical = format!("/{file}");
         let inputs = Default::default();
-        compile(&path, &logical, &source, &self.0, &self.0, &inputs, trace)
-            .unwrap()
-            .1
+        compile(&path, &logical, &source, &self.0, &self.0, &inputs, trace).map(|(_, style)| style)
     }
 
     fn sheet(&self, file: &str) -> Sheet {
-        Sheet::new(&[&self.compile(file, Trace::Origins)], true, true)
+        Sheet::new(&[&self.compile(file, Trace::Origins)], true, true).unwrap()
     }
 }
 
@@ -207,7 +209,7 @@ fn revision_covers_imported_source_with_or_without_a_map() {
     );
     let plain = |dir: &Dir| {
         let style = dir.compile("a.module.css", Trace::Revision);
-        Sheet::new(&[&style], true, false)
+        Sheet::new(&[&style], true, false).unwrap()
     };
     let before = plain(&dir);
     assert_eq!(before.revision.len(), 64);
@@ -246,6 +248,114 @@ fn expanded_declarations_lead_to_their_own_files() {
             ("color:", "/button.module.css", "color:"),
         ],
     );
+}
+
+#[test]
+fn same_line_mixin_jumps_back_and_then_resumes_after_unicode() {
+    let dir = Dir::new(
+        "same-line",
+        &[(
+            "a.css",
+            "@define-mixin label { content: '😀' } .a { @mixin label; color:red } .b { @mixin label; display:grid }",
+        )],
+    );
+    assert_rules(
+        &dir.sheet("a.css"),
+        &[
+            (".a{", "/a.css", ".a {"),
+            ("content:", "/a.css", "content:"),
+            ("color:", "/a.css", "color:"),
+            (".b{", "/a.css", ".b {"),
+            ("content:", "/a.css", "content:"),
+            ("display:", "/a.css", "display:"),
+        ],
+    );
+}
+
+#[test]
+fn printing_a_token_slice_preserves_escaped_and_custom_property_spaces() {
+    let dir = Dir::new(
+        "spaces",
+        &[(
+            "a.css",
+            r".a\  { --gap: ; font-family: A\ ; --theme:{a:b;c:d}; color:var(--ink) }",
+        )],
+    );
+    assert_eq!(
+        dir.sheet("a.css").code.trim_end(),
+        r".a\ {--gap: ;font-family:A\ ;--theme:{a:b;c:d};color:var(--ink)}"
+    );
+}
+
+#[test]
+fn keeps_external_imports_that_lead() {
+    let dir = Dir::new(
+        "leading-imports",
+        &[
+            ("fonts.css", "@import url(https://x.test/a;b.css) print;"),
+            ("empty.css", "/* nothing */"),
+            ("base.css", ".base{color:red}"),
+        ],
+    );
+    for (source, expected) in [
+        (
+            "/*! @import */ @charset 'utf-8'; @layer a, b; @layer c;\n\
+             @IMPORT 'https://x.test/a.css' layer(a); @import '//x.test/b.css'; @layer d; .a{color:red}",
+            "/*! @import */\n@layer a,b;@layer c;@import 'https://x.test/a.css' layer(a);\
+             @import '//x.test/b.css';@layer d;.a{color:red}",
+        ),
+        (
+            "@import './empty.css'; @import './fonts.css'; @import 'https://x.test/c.css';\
+             @import './base.css';",
+            "@import url(https://x.test/a;b.css) print;@import 'https://x.test/c.css';\
+             .base{color:red}",
+        ),
+        (
+            "@define-mixin fonts { @import 'https://x.test/a.css'; } @mixin fonts; .a{color:red}",
+            "@import 'https://x.test/a.css';.a{color:red}",
+        ),
+    ] {
+        dir.write("a.css", source);
+        let style = dir.compile("a.css", Trace::Skip);
+        assert_eq!(style.css.trim_end_matches(';'), expected, "{source}");
+    }
+}
+
+#[test]
+fn rejects_external_imports_that_browsers_would_ignore() {
+    let dir = Dir::new(
+        "late-imports",
+        &[
+            ("base.css", ".base{color:red}"),
+            ("empty.css", ""),
+            ("fonts.css", "@import 'https://x.test/a.css';"),
+            ("nested.css", "@import './base.css'; @import './fonts.css';"),
+        ],
+    );
+    for source in [
+        "@import './base.css'; @import 'https://x.test/a.css';",
+        ".a{color:red} @\\69mport 'https://x.test/a.css';",
+        "@import './fonts.css' print;",
+        "@import './fonts.css' layer(a);",
+        "@import './fonts.css' supports(display: grid);",
+        "@import './empty.css' layer(a); @import 'https://x.test/a.css';",
+        "@import './nested.css';",
+        "@layer a{} @import 'https://x.test/a.css';",
+        "@namespace url(http://www.w3.org/1999/xhtml); @import 'https://x.test/a.css';",
+        "@import 'https://x.test/b.css'; @layer a; @import 'https://x.test/a.css';",
+        "@media print{@import 'https://x.test/a.css';}",
+    ] {
+        dir.write("a.css", source);
+        let error = dir.try_compile("a.css", Trace::Skip).err().expect(source);
+        assert!(
+            error.contains("browsers would ignore `@import 'https://x.test/a.css'`"),
+            "{source}: {error}"
+        );
+    }
+
+    dir.write("a.css", "@media print{@import './base.css';}");
+    let error = dir.try_compile("a.css", Trace::Skip).err().unwrap();
+    assert!(error.contains("not at the top level"), "{error}");
 }
 
 #[test]

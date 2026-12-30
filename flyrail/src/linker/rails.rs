@@ -348,6 +348,7 @@ pub(crate) fn build(config: &Path, entry: &str, output: &Path) -> Result<(), Box
             css.push('\n');
         }
     })?;
+    styles::check_imports(&css)?;
     bundle.map.finish(&bundle.code, true);
     let map = bundle.map.json(true)?;
     fs::write(output.with_added_extension("map"), map)?;

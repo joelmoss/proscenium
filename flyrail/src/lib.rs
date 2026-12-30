@@ -30,6 +30,8 @@ mod profile;
 mod sourcemap;
 #[cfg(feature = "rails")]
 mod styles;
+#[cfg(feature = "css-bench")]
+pub use styles::trial as css_trial;
 #[cfg(feature = "rails")]
 mod svg;
 

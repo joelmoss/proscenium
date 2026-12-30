@@ -328,6 +328,10 @@ fn link(
     let mut first = None;
     for &id in order {
         if let Some(css) = &nodes[id].css {
+            // Browsers ignore an external import that follows the rules of another sheet.
+            if css.contains("@import") {
+                first = None;
+            }
             let sheet = sheets
                 .entry(*first.get_or_insert(id))
                 .or_insert_with(String::new);

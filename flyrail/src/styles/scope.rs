@@ -73,7 +73,7 @@ impl Scope {
     }
 
     /// Takes a declaration, with its property.
-    pub fn declaration(&mut self, text: &str) -> String {
+    pub fn declaration<'a>(&mut self, text: &'a str) -> std::borrow::Cow<'a, str> {
         let head = text.split(':').next().unwrap_or_default().trim();
         let plain = head.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-');
         if self.suffix.is_none() || (plain && Property::parse(head).is_none()) {
@@ -107,7 +107,11 @@ impl Scope {
                 }
             }
         }
-        rewriter.finish(text.len())
+        rewriter.finish(text.len()).into()
+    }
+
+    pub fn scoped(&self) -> bool {
+        self.suffix.is_some()
     }
 
     fn write(&mut self, out: &mut String, name: &str) {
@@ -291,17 +295,6 @@ fn skip(css: &str, mut at: usize) -> usize {
     }
 }
 
-/// The end of a token, including its children and closing bracket.
-fn end_of(css: &str, token: &Token, children: Values) -> usize {
-    if !matches!(token.kind, Function | Parens | Brackets | Block) {
-        return token.end;
-    }
-    let content = children.fold(token.end, |_, (token, children)| {
-        end_of(css, token, children)
-    });
-    css.len().min(skip(css, content) + 1)
-}
-
 /// What comes after the first comma of a `var()`.
 fn fallback(mut values: Values) -> Values {
     values.find(|(token, _)| token.kind == Delim(b','));
@@ -447,8 +440,7 @@ impl<'a, 's> Rewriter<'a, 's> {
                     let list = siblings.any(|(token, _)| token.kind == Delim(b','));
                     let element = matches!(first.kind, Name | Delim(b'*' | b'|'));
                     let joins = next.is_some_and(|next| {
-                        matches!(next.kind, Name | Function | Other)
-                            && next.start == end_of(css, token, children)
+                        matches!(next.kind, Name | Function | Other) && next.start == token.stop
                     });
                     // Without `:is()`, these would lose their grouping or join the text beside them.
                     let wrap = (list && !alone) || (element && glued) || joins;
@@ -479,7 +471,7 @@ impl<'a, 's> Rewriter<'a, 's> {
                             .to_ascii_lowercase()
                             .starts_with("view-transition");
                     end = if transition {
-                        end_of(css, token, children)
+                        token.stop
                     } else {
                         let inner = Place {
                             relative: true,
@@ -493,7 +485,7 @@ impl<'a, 's> Rewriter<'a, 's> {
                     last = Last::Other;
                 }
                 (Brackets, _) => {
-                    end = end_of(css, token, children);
+                    end = token.stop;
                     last = Last::Other;
                 }
                 (Block, _) => return Err(self.error("has an unexpected `{`")),

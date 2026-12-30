@@ -91,6 +91,69 @@ fn only_a_standalone_production_stylesheet_omits_the_last_newline() {
 }
 
 #[test]
+fn joins_external_imports_only_while_they_lead() {
+    let dir = Dir::new(
+        "joined-imports",
+        &[
+            (
+                "good.js",
+                "import './layers.css'; import './a.css'; import './b.css';",
+            ),
+            ("bad.js", "import './b.css'; import './a.css';"),
+            ("layers.css", "@layer x;"),
+            ("a.css", "/*! license */ @import 'https://x.test/a.css';"),
+            (
+                "b.css",
+                "@import 'https://x.test/b.css'; .b{content:'@import'}",
+            ),
+        ],
+    );
+    let production = snapshot(&dir, true);
+    let good = mapped(&production, "/good.js", true);
+    assert_eq!(good.code, plain(&production, "/good.js"));
+    let a = good.code.find("@import 'https://x.test/a.css'").unwrap();
+    let b = good.code.find("@import 'https://x.test/b.css'").unwrap();
+    assert!(a < b, "{}", good.code);
+
+    let project = production.project().unwrap();
+    let root = || project.entry("/bad.js").unwrap();
+    let errors = [
+        project.sheet(root(), &production.sheets).err(),
+        project.mapped_sheet(root(), &production.sheets, true).err(),
+    ];
+    for error in errors {
+        let error = error.expect("the import comes after a rule");
+        assert!(
+            error.contains("`@import 'https://x.test/a.css'`"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn grouped_modules_start_a_new_style_element_for_an_external_import() {
+    let dir = Dir::new(
+        "grouped-imports",
+        &[
+            (
+                "index.js",
+                "import './b.css'; import './a.css'; import './c.css';",
+            ),
+            ("a.css", "@import 'https://x.test/a.css';"),
+            ("b.css", ".b{color:red}"),
+            ("c.css", ".c{color:red}"),
+        ],
+    );
+    let entries = vec!["/index.js".into()];
+    let files = super::super::group::compile(&snapshot(&dir, false), entries).unwrap();
+    let code: String = files.into_values().collect();
+    assert!(
+        code.contains(r#"s.textContent="@import 'https://x.test/a.css'"#),
+        "{code}"
+    );
+}
+
+#[test]
 fn a_module_without_styles_has_an_empty_revision() {
     let dir = Dir::new("no-styles", &[("index.js", "export default 1;")]);
     let sheet = mapped(&snapshot(&dir, false), "/index.js", true);

@@ -148,9 +148,12 @@ fn literal(css: &str, mut i: usize, stop: u8) -> (Kind, usize) {
 }
 
 pub(super) fn parse(css: &str) -> Vec<Token> {
+    #[cfg(all(feature = "css-bench", feature = "profile"))]
+    super::trial::PARSED_BYTES.fetch_add(css.len(), std::sync::atomic::Ordering::Relaxed);
     use Kind::*;
     let bytes = css.as_bytes();
-    let mut tokens: Vec<Token> = Vec::new();
+    // Most values contain a few bytes per token. Cap the estimate for long strings and data URLs.
+    let mut tokens: Vec<Token> = Vec::with_capacity((css.len() / 3).min(4096));
     let mut stack = Vec::new();
     let mut i = 0;
     while let Some(&c) = bytes.get(i) {

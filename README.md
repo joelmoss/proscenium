@@ -1070,9 +1070,11 @@ stylesheets in Rust and leaves CSS nesting for the browser. It resolves local im
 rebases URLs and expands Proscenium mixins. A missing or malformed mixin fails the build
 rather than issuing a warning. Source maps point to the definition of an expanded declaration.
 
-Flyrail groups consecutive
-local stylesheets without custom link options in registration order. Static imports apply
-their CSS in dependency order before the entry runs. Lazy imports wait for their styles.
+Flyrail groups consecutive local stylesheets without custom link options in registration
+order. Static imports apply their CSS in dependency order before the entry runs. Lazy imports
+wait for their styles. Put external `@import` rules before local imports. If combining sheets
+would put an external import after style rules or inside a conditional block, Flyrail reports
+an error rather than letting the browser silently ignore it.
 
 In development and test, Rails sends a `SourceMap` header for JavaScript and CSS. Flyrail
 builds the map only when a debugger requests it. If you edit the source before the request,
