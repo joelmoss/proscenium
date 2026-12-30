@@ -42,14 +42,18 @@ config.aliases = { 'react/jsx-runtime' => '/app/runtime.js' }
 config.precompile = Dir.glob('./app/*/index.{js,css}', base: app.config.root).to_set
 app.initialize!
 app.routes.draw { get '/:page', to: 'flyrail/pages#index', constraints: { page: /catalog|board/ } }
-app.load_tasks
-Rake::Task['environment'].invoke
 before = ResidentMemory.peak_bytes
-started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-Rake::Task['assets:precompile'].invoke
-elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+elapsed = 0
+if Rails.env.production?
+  app.load_tasks
+  Rake::Task['environment'].invoke
+  before = ResidentMemory.peak_bytes
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  Rake::Task['assets:precompile'].invoke
+  elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  Proscenium::Manifest.load!
+end
 peak = ResidentMemory.peak_bytes
-Proscenium::Manifest.load!
 server = Puma::Server.new(app.instance, nil, { min_threads: 1, max_threads: 4 })
 server.add_tcp_listener('127.0.0.1', 0)
 server.run

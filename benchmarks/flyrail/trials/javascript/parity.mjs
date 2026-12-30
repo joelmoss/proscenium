@@ -1,0 +1,74 @@
+// node benchmarks/flyrail/trials/javascript/production.mjs --parity
+import assert from 'node:assert/strict'
+import { appendFileSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { publish } from './publish.mjs'
+
+async function observe(browser, origin) {
+  const page = await browser.newPage()
+  page.setDefaultTimeout(5000)
+  const errors = []
+  page.on('pageerror', e => errors.push(e.message))
+  page.on('response', r => { if (!r.ok()) errors.push(`${r.status()} ${r.url()}`) })
+  try {
+    await page.goto(`${origin}/catalog`)
+    assert.deepEqual(errors, [])
+    const snapshot = () => page.evaluate(() => ({
+      html: document.querySelector('main').innerHTML,
+      rows: [...document.querySelectorAll('button')].map(button => {
+        const style = getComputedStyle(button)
+        return [button.textContent, style.color, style.padding, style.getPropertyValue('--row').trim()]
+      }),
+      title: document.title, effects: [...globalThis.effects], state: globalThis.readState(),
+      color: getComputedStyle(document.body).color
+    }))
+    const before = await snapshot()
+    assert.equal(before.rows.length, 12)
+    assert.deepEqual(before.rows[3], ['Item 3', 'rgb(33, 66, 99)', '3px', '3'])
+    assert.deepEqual(before.effects, ['rgb(255, 0, 0)', 'start'])
+    assert.equal(before.color, 'rgb(0, 0, 255)')
+    await page.getByRole('button', { name: 'Item 3', exact: true }).click()
+    await page.waitForFunction(() => document.title === 'Details for 3')
+    const after = await snapshot()
+    assert.equal(after.state, 1)
+    assert.equal(after.color, 'rgb(0, 128, 0)')
+    const failures = await page.evaluate(async () => {
+      const first = await globalThis.fail().catch(error => error)
+      const second = await globalThis.fail().catch(error => error)
+      return [first.name, first.message, first === second, globalThis.effects]
+    })
+    assert.deepEqual(failures, ['TypeError', 'bad panel', true, ['rgb(255, 0, 0)', 'start', 'detail', 'failed']])
+    assert.deepEqual(errors, [])
+    return { before, after, failures }
+  } finally { await page.close() }
+}
+
+export async function compare(browser, generate) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'flyrail-parity-')))
+  try {
+    generate(root, 12)
+    const file = name => join(root, 'app/catalog', name)
+    const put = (name, body) => writeFileSync(file(name), body)
+    put('red.css', 'body { color: red }')
+    put('blue.css', 'body { color: blue }')
+    put('green.css', 'body { color: green }')
+    put('observer.js', `import './red.css'; globalThis.effects = [getComputedStyle(document.body).color]`)
+    put('state.js', `export let n = 0; export function inc(){ n++ }
+      export function unused(){ throw new Error('unused export') }`)
+    appendFileSync(file('index.js'), `
+      import './observer.js'; import './blue.css'; import {n} from './state.js'
+      globalThis.readState = () => n
+      globalThis.effects.push('start')
+      globalThis.fail = () => import('./failure.js')`)
+    appendFileSync(file('details.js'), `
+      import './green.css'; import {inc} from './state.js'; inc(); globalThis.effects.push('detail')`)
+    put('failure.js', `globalThis.effects.push('failed'); throw new TypeError('bad panel')`)
+    const run = origin => observe(browser, origin)
+    const development = await publish(root, 'flyrail', run, 'development')
+    assert.equal(existsSync(join(root, 'public/assets')), false)
+    const production = await publish(root, 'flyrail', run)
+    assert.deepEqual(production, development)
+    console.log('Rails parity passed: React DOM, CSS order, live state, lazy effects and cached rejection')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}

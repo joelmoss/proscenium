@@ -8,7 +8,8 @@ import { gzipSync } from 'node:zlib'
 import { buildSync } from 'esbuild'
 import { chromium } from 'playwright'
 
-const [rounds = 3, ...sizes] = process.argv.slice(2).map(Number)
+const parity = process.argv[2] === '--parity'
+const [rounds = 3, ...sizes] = process.argv.slice(parity ? 3 : 2).map(Number)
 if (!sizes.length) sizes.push(100, 400)
 assert([rounds, ...sizes].every(n => Number.isSafeInteger(n) && n > 0))
 const median = values => values.sort((a, b) => a - b)[values.length >> 1]
@@ -112,8 +113,13 @@ async function build(root, backend, browser, count) {
 
 const browser = await chromium.launch()
 try {
-  console.log({ chromium: browser.version(), rounds, host_gzip: gzipSync(host).length })
-  for (const count of sizes) {
+  if (parity) {
+    const { compare } = await import('./parity.mjs')
+    await compare(browser, generate)
+  } else {
+    console.log({ chromium: browser.version(), rounds, host_gzip: gzipSync(host).length })
+  }
+  for (const count of parity ? [] : sizes) {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'flyrail-production-')))
     try {
       generate(root, count)

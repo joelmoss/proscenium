@@ -4,9 +4,9 @@ import { once } from 'node:events'
 import { join } from 'node:path'
 import { text } from 'node:stream/consumers'
 
-export async function publish(root, backend, run) {
+export async function publish(root, backend, run, environment = 'production') {
   const child = spawn('bundle', ['exec', 'ruby', join(import.meta.dirname, 'production.rb'), backend, root], {
-    env: { ...process.env, RAILS_ENV: 'production' }, stdio: ['pipe', 'ignore', 'inherit', 'pipe']
+    env: { ...process.env, RAILS_ENV: environment }, stdio: ['pipe', 'ignore', 'inherit', 'pipe']
   })
   const exited = once(child, 'exit')
   try {
