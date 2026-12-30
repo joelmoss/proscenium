@@ -88,6 +88,39 @@ impl Source {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Scripts(std::sync::Mutex<HashMap<Source, std::sync::Arc<CachedScript>>>);
+
+#[derive(Default)]
+struct CachedScript {
+    inputs: crate::inputs::Inputs,
+    requests: Vec<String>,
+    deps: Vec<Source>,
+    jsx: Option<crate::emit::Jsx>,
+    code: String,
+    revision: String,
+}
+
+impl CachedScript {
+    fn fresh(&self, project: &Project<'_>, source: &Source) -> bool {
+        self.inputs.fresh()
+            && self
+                .jsx
+                .as_ref()
+                .is_none_or(|jsx| project.jsx_unchanged(source, jsx))
+            && self.requests.len() == self.deps.len()
+            && self.requests.iter().zip(&self.deps).all(|(request, dep)| {
+                let Source::File(file) = source else {
+                    return false;
+                };
+                !request.is_empty()
+                    && (matches!(dep, Source::Locales)
+                        || (matches!(project.browser_url(file, request), Ok(None))
+                            && project.target(file, request).as_ref() == Ok(dep)))
+            })
+    }
+}
+
 #[derive(Clone, Default)]
 struct Script {
     code: String,
@@ -437,9 +470,11 @@ impl Project<'_> {
         source: &Source,
         enqueue: impl FnMut(Source),
         maps: bool,
-        revision: Option<&mut String>,
+        mut record: Option<&mut CachedScript>,
     ) -> Result<Script, String> {
-        let (input, css) = self.input(source, &Default::default())?;
+        let untracked = Default::default();
+        let inputs = record.as_ref().map_or(&untracked, |r| &r.inputs);
+        let (input, css) = self.input(source, inputs)?;
         if let Some(css) = css {
             let code = if self.config.signing_key.is_some() {
                 input.source
@@ -453,11 +488,14 @@ impl Project<'_> {
             return Ok(Script { code, map: None });
         }
         let mut locations = Vec::new();
+        if let Some(r) = record.as_mut() {
+            r.jsx = self.jsx(source, &input)?;
+        }
         let code = self.emit(
             source,
             &input,
             enqueue,
-            None,
+            record.as_mut().map(|r| &mut r.requests),
             (maps && source.authored()).then_some(&mut locations),
         )?;
         let Script { mut code, mut map } = Script::new(&input, code, locations);
@@ -468,7 +506,7 @@ impl Project<'_> {
                     .then(|| format!("{path}.css")))
             })?;
         }
-        if let Some(revision) = revision
+        if let Some(record) = record
             && source.authored()
         {
             // Both matter: a comment can move a source line without changing the code,
@@ -478,7 +516,7 @@ impl Project<'_> {
             hash.update(input.source.len().to_le_bytes());
             hash.update(input.source.as_bytes());
             hash.update(code.as_bytes());
-            write!(revision, "{:x}", hash.finalize()).unwrap();
+            write!(record.revision, "{:x}", hash.finalize()).unwrap();
         }
         Ok(Script { code, map })
     }
@@ -529,6 +567,11 @@ impl Project<'_> {
             return self.module_url(LOCALES);
         }
         if let Some(url) = self.browser_url(file, request)? {
+            if self.config.remote_path_aliases
+                && let Some(list) = requests
+            {
+                list.push(String::new());
+            }
             return Ok(url);
         }
         if let Some(list) = requests {
@@ -569,8 +612,36 @@ pub(crate) fn asset(
         let sheet = project.mapped_sheet(source, &snapshot.sheets, maps)?;
         return Ok((sheet.code, sheet.revision, sheet.map));
     }
-    let mut revision = String::new();
-    let script = project.module(&source, |_| {}, maps, Some(&mut revision))?;
+    // Map requests still trace the current source and check its revision. Never hold the
+    // shared lock during filesystem checks, resolution or compilation.
+    let cache = !maps && project.config.signing_key.is_some();
+    if cache {
+        let hit = snapshot.scripts.0.lock().unwrap().get(&source).cloned();
+        if let Some(hit) = hit
+            && hit.fresh(&project, &source)
+        {
+            return Ok((hit.code.clone(), hit.revision.clone(), None));
+        }
+    }
+    let mut record = CachedScript::default();
+    if cache {
+        record.inputs = crate::inputs::Inputs::recording();
+    }
+    let mut deps = Vec::new();
+    let script = project.module(&source, |dep| deps.push(dep), maps, Some(&mut record))?;
+    if cache {
+        record.deps = deps;
+        record.code = script.code.clone();
+        let revision = record.revision.clone();
+        snapshot
+            .scripts
+            .0
+            .lock()
+            .unwrap()
+            .insert(source, std::sync::Arc::new(record));
+        return Ok((script.code, revision, None));
+    }
+    let revision = record.revision;
     let map = script
         .map
         .map(|map| map.json(false))

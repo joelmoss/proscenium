@@ -2,6 +2,25 @@ use super::{Script, Snapshot, Source, asset, check, group, module};
 use crate::styles::tests::Dir;
 use std::path::Path;
 
+#[test]
+fn signed_assets_recheck_the_file_and_import_resolution() {
+    let dir = Dir::new(
+        "warm-script",
+        &[("a.js", "import './b'"), ("b.jsx", "export {}")],
+    );
+    let snapshot = load(&dir, r#","signing_key":"k""#);
+    let read = || asset(&snapshot, "/a.js", false, false).unwrap();
+    let first = read();
+    assert!(first.0.contains("b.jsx.mjs"));
+    assert_eq!(first, read());
+    dir.write("b.js", "export {}");
+    let second = read();
+    assert!(second.0.contains("b.js.mjs"));
+    assert_ne!(second.1, first.1);
+    dir.write("a.js", "export const changed = 1");
+    assert!(read().0.contains("changed"));
+}
+
 const ICON: &str = r#"<svg class="mark"><path d="M0"/></svg>"#;
 const TEXT: &str = r#"export default "<svg class=\"mark\"><path d=\"M0\"/></svg>";"#;
 

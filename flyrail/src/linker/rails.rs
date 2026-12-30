@@ -61,6 +61,7 @@ fn development() -> String {
 pub(crate) struct Snapshot {
     cache: std::sync::Mutex<split::group::Cache>,
     sheets: split::sheets::Cache,
+    scripts: split::Scripts,
     config: Config,
     contexts: Contexts,
 }
@@ -109,6 +110,7 @@ impl Snapshot {
             contexts,
             cache: Default::default(),
             sheets: Default::default(),
+            scripts: Default::default(),
         })
     }
 
