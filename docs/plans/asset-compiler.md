@@ -3538,3 +3538,80 @@ not headers. All warm navigations fetched only HTML. Grouping everything
 won cold loads here. Keeping packages separate avoided downloading them
 after a local edit. The fixture has one shared package entry, no lazy
 imports and no stylesheet requests. It cannot establish a general cutoff.
+
+### Three pages sharing React components
+
+The previous trial had no shared JSX runtime. In the [three page trial](../../benchmarks/flyrail/trials/javascript/pages.mjs)
+the runtime is a dependency of every JSX component. The current linker
+cannot combine a region if another module imports one of its children.
+That protects shared state, but here it leaves the application split. The
+automatic and package-only modes both requested 187 scripts on first load.
+
+Run `node benchmarks/flyrail/trials/javascript/pages.mjs /path/to/node_modules 7 1`
+with the same prerequisites as the previous trial and the benchmark's
+React dependencies. Change the last argument to `2` for twice as many
+application files per section.
+
+The fixture uses counts from a local import inventory of three account
+screens. We started with each React entry and its common Rails layout,
+followed static imports and counted each local file once per page. The
+counts include imports that a compiler might remove. They exclude packages,
+unresolved generated resources and lazy imports. The browser discovers
+the entry from the HTML at DOMContentLoaded. This models a server rendered
+page that knows which component it needs before the client boots.
+
+| Local inputs | JS and JSX | CSS | SVG |
+| --- | ---: | ---: | ---: |
+| First page | 132 | 38 | 13 |
+| Second page | 100 | 24 | 8 |
+| Third page | 105 | 26 | 14 |
+| Shared by all three | 95 | 23 | 8 |
+| Additional files for one lazy panel | 30 | 14 | 4 |
+
+The fixture recreates those overlaps, not the private code, file sizes or
+exact import chains. Each section has an index and small React components.
+The test host supplies one React instance and JSX runtime for every mode.
+Flyrail compiles the JSX, CSS Modules, SVG and Tippy dependency graph.
+The native graph has 314 files across all pages, or 566 at double scale.
+Both counts exclude the host script.
+
+A fourth mode links each section separately. Only a small adapter to the
+host React instance is repeated. The benchmark chooses these boundaries,
+not Flyrail. It would be incorrect to apply this shortcut to a module with
+state or side effects.
+
+| 50 ms latency, original scale | Cold requests | Cold ms | Lazy ms | Second ms | Third ms | Warm ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native | 244 | 290.9 | 176.9 | 115.0 | 121.3 | 71.5 |
+| Packages only | 187 | 258.8 | 175.6 | 113.2 | 124.6 | 67.6 |
+| Automatic | 187 | 257.9 | 176.4 | 112.8 | 125.8 | 68.8 |
+| Sections | 6 | 148.8 | 54.6 | 114.7 | 111.6 | 59.4 |
+
+| Double scale | Cold requests | Cold ms, local | Cold ms, 50 ms latency | Lazy ms, 50 ms latency |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 427 | 295.9 | 402.3 | 185.4 |
+| Packages only | 370 | 264.1 | 371.2 | 184.2 |
+| Automatic | 370 | 265.4 | 370.0 | 185.3 |
+| Sections | 6 | 44.0 | 154.1 | 56.9 |
+
+These are medians of seven rotating rounds in Chromium 161 over local
+HTTPS with HTTP/2, 64 concurrent streams, gzip and a 20 Mbps download
+limit. Each round starts with an empty cache. All eager modules get
+preload hints. The cold request count includes the host script but not the
+HTML. Timers end after React commits, not at paint. The lazy timer starts
+in the click handler. Builds and Rails request handling are outside the
+timer. The browser checks rendered content, scoped styles, icons, tooltip
+interaction, lazy loading, warm cache hits and edits across pages.
+
+With the original counts, changing one page component transferred 1,865
+compressed body bytes with sections versus 1,697 with packages only.
+Changing a shared component transferred 2,814 versus 2,191. These include
+HTML. Both modes fetched just one script on the next visit to the second
+page. The small repetitive components compress well, so these figures
+understate the potential cost of invalidating a large real section.
+
+The next grouping experiment should keep dependencies shared by several
+entries as native imports from a group, rather than rejecting the whole
+group. Preserve lazy boundaries and test shared identity and evaluation
+order. This trial does not show that a fixed module count is the right
+boundary or that the consumer application can run unchanged.
