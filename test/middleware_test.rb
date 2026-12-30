@@ -17,12 +17,35 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
   let(:subject) { Proscenium::Middleware }
   let(:app) { subject.new DummyApp }
 
-  ['js', 'mjs', 'ts', 'jsx', 'tsx', 'css', 'js.map', 'mjs.map', 'jsx.map', 'ts.map', 'tsx.map',
-   'css.map'].each do |extension|
+  def flyrail? = Proscenium.config.flyrail_library.present?
+
+  %w[js mjs jsx css].each do |extension|
     it "serves .#{extension}" do
       get "/lib/extensions/foo.#{extension}"
 
       assert_equal 200, response.status
+    end
+  end
+
+  %w[ts tsx].each do |extension|
+    it "handles .#{extension} according to compiler support" do
+      path = "/lib/extensions/foo.#{extension}"
+      if flyrail?
+        error = assert_raises(Proscenium::Builder::BuildError) { get path }
+        assert_includes error.message, "unsupported asset: #{path}"
+      else
+        get path
+
+        assert_equal 200, response.status
+      end
+    end
+  end
+
+  %w[js mjs jsx ts tsx css].each do |extension|
+    it "handles separate .#{extension}.map requests" do
+      get "/lib/extensions/foo.#{extension}.map"
+
+      assert_equal(flyrail? ? 404 : 200, response.status)
     end
   end
 
@@ -31,6 +54,7 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
       get "/#{path}"
 
       assert_equal 200, response.status
+      assert_includes response.body, 'pkg/index.js' if path == 'node_modules/pkg/index.js'
     end
   end
 
@@ -85,7 +109,7 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
     it 'builds local without package.json' do
       get '/node_modules/@rubygems/gem3/lib/gem3/gem3.js'
 
-      assert_includes response.body, 'console.log("gem3");'
+      assert_gem_console('gem3')
     end
 
     # focus
@@ -107,7 +131,7 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
       it 'serves assets from allowed dirs at /[GEM_NAME]/*' do
         get '/node_modules/@rubygems/gem4/lib/gem4/gem4.js'
 
-        assert_includes response.body, 'console.log("gem4");'
+        assert_gem_console('gem4')
       end
     end
 
@@ -187,7 +211,7 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
       get '/lib/a%2520b.js'
 
       assert_equal 200, response.status
-      assert_includes response.body, 'console.log("literal");'
+      assert_includes response.body, flyrail? ? 'console.log("literal")' : 'console.log("literal");'
     ensure
       literal.delete if literal.exist?
     end
@@ -210,40 +234,66 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
     get '/node_modules/@rubygems/gem1/%6dixin.css'
 
     assert_equal 200, response.status
-    assert_includes response.body, 'vendor/gem1/mixin.css'
+    assert_includes response.body, flyrail? ? '@rubygems/gem1/mixin.css' : 'vendor/gem1/mixin.css'
   end
 
   it 'serves javascript' do
     get '/lib/foo.js'
 
     assert_equal 'application/javascript', response.headers['Content-Type']
-    assert_includes response.body.squish, %(
-      console.log("/lib/foo.js");
-      //# sourceMappingURL=foo.js.map
-    ).squish
+    if flyrail?
+      assert_includes response.body, "console.log('/lib/foo.js')"
+    else
+      assert_includes response.body.squish, %(
+        console.log("/lib/foo.js");
+        //# sourceMappingURL=foo.js.map
+      ).squish
+    end
   end
 
   it 'serves javascript source map' do
-    get '/lib/foo.js.map'
+    if flyrail?
+      get '/lib/foo.js'
 
-    assert_equal 'application/json', response.headers['Content-Type']
-    assert_includes response.body, %("sources": ["../../../lib/foo.js"])
+      encoded = response.body.match(%r{//# sourceMappingURL=data:application/json;.*?base64,(\S+)})
+      assert encoded
+      map = JSON.parse(Base64.strict_decode64(encoded[1]))
+      assert_equal ['/lib/foo.js'], map.fetch('sources')
+      assert_equal [Rails.root.join('lib/foo.js').read], map.fetch('sourcesContent')
+      refute_empty map.fetch('mappings')
+    else
+      get '/lib/foo.js.map'
+
+      assert_equal 'application/json', response.headers['Content-Type']
+      assert_includes response.body, %("sources": ["../../../lib/foo.js"])
+    end
   end
 
   it 'serves css' do
     get '/lib/foo.css'
 
-    assert_includes response.body.squish, %(
-      .body { color: red; }
-      /*# sourceMappingURL=foo.css.map */
-    ).squish
+    if flyrail?
+      assert_equal '.body{color:red}', response.body.strip
+    else
+      assert_includes response.body.squish, %(
+        .body { color: red; }
+        /*# sourceMappingURL=foo.css.map */
+      ).squish
+    end
   end
 
-  it 'serves css source map' do
-    get '/lib/foo.css.map'
+  it 'only advertises a CSS source map when it can serve one' do
+    if flyrail?
+      get '/lib/foo.css'
 
-    assert_equal 'application/json', response.headers['Content-Type']
-    assert_includes response.body, %("sources": ["../../../lib/foo.css"])
+      assert_nil response.headers['SourceMap']
+      refute_includes response.body, 'sourceMappingURL'
+    else
+      get '/lib/foo.css.map'
+
+      assert_equal 'application/json', response.headers['Content-Type']
+      assert_includes response.body, %("sources": ["../../../lib/foo.css"])
+    end
   end
 
   describe 'css modules' do
@@ -251,28 +301,47 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
       get '/lib/styles.module.css'
 
       assert_equal 'text/css', response.headers['Content-Type']
-      assert_match Regexp.new(".myClass_#{CSS_MODULE_DIGEST} \\{"),
-                   response.body
+      assert_scoped_style
     end
 
     test 'from external gem' do
       get '/node_modules/@rubygems/gem2/styles.module.css'
 
       assert_equal 'text/css', response.headers['Content-Type']
-      assert_match Regexp.new(".myClass_#{CSS_MODULE_DIGEST} \\{"),
-                   response.body
+      assert_scoped_style
     end
 
     test 'from vendored gem' do
       get '/node_modules/@rubygems/gem1/styles.module.css'
 
       assert_equal 'text/css', response.headers['Content-Type']
-      assert_match Regexp.new(".myClass_#{CSS_MODULE_DIGEST} \\{"),
-                   response.body
+      assert_scoped_style
     end
   end
 
   private
+
+  def assert_scoped_style
+    if flyrail?
+      assert_match(/\.myClass_#{CSS_MODULE_DIGEST}\{color:pink\}/o, response.body)
+    else
+      assert_match Regexp.new(".myClass_#{CSS_MODULE_DIGEST} \\{"), response.body
+    end
+  end
+
+  def assert_gem_console(gem_name)
+    if flyrail?
+      path = "/node_modules/@rubygems/#{gem_name}/lib/#{gem_name}/console.js"
+      url = Proscenium::Flyrail.module_url(path)
+      assert_includes response.body, url
+      get url
+
+      assert_equal 200, response.status
+      assert_includes response.body, %(console.log("#{gem_name}"))
+    else
+      assert_includes response.body, %(console.log("#{gem_name}");)
+    end
+  end
 
   def get(path)
     @response = Rack::MockRequest.new(app).request('GET', path)

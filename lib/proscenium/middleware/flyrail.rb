@@ -23,6 +23,9 @@ module Proscenium
 
           new(request).serve(entry, stylesheet: false)
         elsif type && !path.end_with?('.map') && type.new(request).renderable!
+          # A public package path can be a pnpm symlink. Only direct requests may resolve
+          # to another identity. Signed imports above must still match their original target.
+          path = Proscenium::Flyrail.resolve(path).first if path.start_with?('/node_modules/')
           new(request).serve(path, stylesheet: path.end_with?('.css'))
         end
       end
