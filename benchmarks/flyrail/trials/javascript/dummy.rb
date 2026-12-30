@@ -12,7 +12,7 @@ else
 end
 require_relative '../../../../fixtures/dummy/config/application'
 
-if ARGV.first == 'published'
+if ARGV.first.start_with?('published')
   require 'tmpdir'
   directory = Dir.mktmpdir('flyrail-', Rails.root.join('public'))
   at_exit { FileUtils.remove_entry(directory) }
@@ -23,10 +23,16 @@ if ARGV.first == 'published'
   Rails.application.config.before_initialize { Rails.application.config.eager_load = false }
 end
 require_relative '../../../../fixtures/dummy/config/environment'
-if ARGV.first == 'published'
+if ARGV.first.start_with?('published')
   require 'rake'
   Rails.application.load_tasks
   Rake::Task['assets:precompile'].invoke
+  if ARGV.first == 'published-separate'
+    path = Proscenium.config.manifest_path
+    manifest = JSON.parse(path.read)
+    manifest.fetch('outputs').delete_if { |_, output| output.key?('stylesheets') }
+    path.write(JSON.generate(manifest))
+  end
   Proscenium::Manifest.load!
 end
 

@@ -33,8 +33,7 @@ module Proscenium
         return if !fragments && !included_comment
 
         out = []
-        group = Proscenium.config.flyrail_library && !Rails.env.production?
-        styles = group ? Flyrail::Sheets : Importer
+        styles = Proscenium.config.flyrail_library ? Flyrail::Sheets : Importer
         styles.each_stylesheet(delete: true) do |path, opts|
           opts = opts[:css].is_a?(Hash) ? opts[:css] : {}
           opts = opts.merge(data: opts[:data] || {})

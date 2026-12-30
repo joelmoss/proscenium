@@ -10,7 +10,9 @@ module Proscenium
 
       module_function
 
-      def each_stylesheet(delete:)
+      def each_stylesheet(delete:, &)
+        return published(delete:, &) if Rails.env.production?
+
         paths = []
         bytes = 0
         Importer.each_stylesheet(delete:) do |path, options|
@@ -32,6 +34,25 @@ module Proscenium
         yield url(paths), {} unless paths.empty?
       end
 
+      def published(delete:)
+        registrations = {}
+        Importer.each_stylesheet(delete:) { |path, options| registrations[path] = options }
+        paths = registrations.keys
+        index = 0
+        while index < paths.size
+          path = paths[index]
+          members, group = Manifest[[:stylesheets, path]]
+          if members && paths[index, members.size] == members &&
+             members.none? { registrations[it][:css].is_a?(Hash) }
+            yield group, {}
+            index += members.size
+          else
+            yield path, registrations[path]
+            index += 1
+          end
+        end
+      end
+
       def url(paths)
         return paths.first if paths.one?
 
@@ -50,11 +71,13 @@ module Proscenium
         sheets = paths.map { Flyrail.build(it, stylesheet: true) }
         # An external import after a style rule is ignored. Namespaces are scoped to a sheet.
         # Preserve those boundaries by asking the browser to load the originals in order.
-        if sheets.any? { it.match?(/@(?:import|namespace)\b/i) }
-          return paths.map { "@import #{JSON.generate(it)};" }.join("\n")
-        end
+        return sheets.join("\n") if combinable?(sheets)
 
-        sheets.join("\n")
+        paths.map { "@import #{JSON.generate(it)};" }.join("\n")
+      end
+
+      def combinable?(sheets)
+        sheets.none? { it.match?(/@(?:import|namespace)\b/i) }
       end
     end
   end

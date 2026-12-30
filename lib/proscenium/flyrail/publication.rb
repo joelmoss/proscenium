@@ -33,6 +33,21 @@ module Proscenium
           names[path] = name
         end
 
+        # Keep individual files for pages that register only part of a group or a different
+        # cascade. Bound the extra output to one more copy of each stylesheet.
+        groups = {}
+        styles.sort.each_slice(16) do |paths|
+          next if paths.one?
+
+          members = paths.map { names.fetch(it) }
+          sheets = files.fetch_values(*members)
+          next unless Sheets.combinable?(sheets)
+
+          name = "./#{Digest::SHA256.hexdigest(members.join)}.css"
+          files[name] = sheets.join("\n")
+          groups[name] = members.map { File.basename(it) }
+        end
+
         # One version for the whole graph keeps relative imports valid through cycles and lets
         # previously loaded pages request lazy modules from the same build.
         digest = Digest::SHA256.new
@@ -45,6 +60,9 @@ module Proscenium
         end
         outputs = names.to_h do |path, name|
           [directory.join(File.basename(name)).to_s, { entryPoint: Rails.root.to_s + path }]
+        end
+        groups.each do |name, members|
+          outputs[directory.join(File.basename(name)).to_s] = { stylesheets: members }
         end
         File.atomic_write(config.manifest_path) { it.write(JSON.generate(outputs:)) }
       end

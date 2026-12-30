@@ -14,9 +14,13 @@ module Proscenium
 
       if Proscenium.config.manifest_path.exist?
         JSON.parse(Proscenium.config.manifest_path.read)['outputs'].each do |outpath, details|
-          next if !details.key?('entryPoint')
-
           outpath = fs_path(outpath).delete_prefix "#{public_path}/"
+          if (members = details['stylesheets'])
+            paths = members.map { File.join('/', File.dirname(outpath), it) }
+            entries[[:stylesheets, paths.first]] = [paths, "/#{outpath}"]
+            next
+          end
+          next unless details.key?('entryPoint')
 
           ep = fs_path(details['entryPoint'])
           ep = BundledGems.virtual_path(ep) || ep.delete_prefix(Rails.root.to_s)

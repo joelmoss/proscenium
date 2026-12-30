@@ -7,7 +7,7 @@ import { chromium } from 'playwright'
 
 async function withRails(run, backend = 'flyrail') {
   const child = spawn('bundle', ['exec', 'ruby', join(import.meta.dirname, 'dummy.rb'), backend], {
-    env: { ...process.env, RAILS_ENV: backend === 'published' ? 'production' : 'development',
+    env: { ...process.env, RAILS_ENV: backend.startsWith('published') ? 'production' : 'development',
       SECRET_KEY_BASE_DUMMY: '1', RAILS_SERVE_STATIC_FILES: '1' }, stdio: ['pipe', 'inherit', 'inherit', 'pipe']
   })
   const exited = once(child, 'exit')
@@ -84,9 +84,10 @@ console.log('Dummy Rails page, scoped styles, lazy JSON, signed URLs and cold wo
 if (process.argv.includes('--compare')) {
   const browser = await chromium.launch()
   try {
-    for (const backend of ['esbuild', 'flyrail', 'published']) {
+    for (const backend of ['esbuild', 'flyrail', 'published-separate', 'published']) {
       await withRails(async origin => {
         const times = []
+        const ttfb = [], after = []
         for (let i = 0; i < 10; i++) {
           const page = await browser.newPage()
           page.setDefaultTimeout(5000)
@@ -100,10 +101,19 @@ if (process.argv.includes('--compare')) {
           assert.equal(await button.isEnabled(), true)
           assert.equal(await page.locator('main').evaluate(el => getComputedStyle(el).color), 'rgb(22, 50, 79)')
           assert.equal(await button.evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(23, 73, 133)')
-          const ms = await page.evaluate(() => performance.getEntriesByType('navigation')[0].loadEventEnd)
-          if (i) times.push(ms)
-          else console.log(backend, 'initial assets', assets.length, 'stylesheets',
-            assets.filter(r => r.request().resourceType() === 'stylesheet').length)
+          const { responseStart, loadEventEnd } = await page.evaluate(() => performance.getEntriesByType('navigation')[0].toJSON())
+          if (i) {
+            times.push(loadEventEnd)
+            ttfb.push(responseStart)
+            after.push(loadEventEnd - responseStart)
+          } else {
+            const sheets = assets.filter(r => r.request().resourceType() === 'stylesheet')
+            console.log(backend, 'initial assets', assets.length, 'stylesheets', sheets.length)
+            if (backend === 'published') {
+              assert.equal(sheets.length, 1)
+              assert.match(await sheets[0].text(), /\.panel_[\s\S]*body\s*\{[^}]*color:/)
+            }
+          }
           await button.click()
           await page.getByText('The browser requested this module when you clicked.').waitFor()
           if (backend === 'published') {
@@ -114,7 +124,8 @@ if (process.argv.includes('--compare')) {
           }
           await page.close()
         }
-        console.log(backend, 'fresh browser, warm Rails, median ms', times.sort((a, b) => a - b)[4], times)
+        const median = values => values.sort((a, b) => a - b)[4].toFixed(1)
+        console.log(backend, 'median ms', { load: median(times), firstByte: median(ttfb), afterFirstByte: median(after) })
       }, backend)
     }
   } finally {

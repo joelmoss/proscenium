@@ -1062,7 +1062,9 @@ still load their styles when the module runs. The trial does not support
 TypeScript or CommonJS conversion. For production, set `config.proscenium.precompile` as
 described above and run `RAILS_ENV=production bin/rails assets:precompile`. Flyrail groups
 the scripts together where their imports allow it. It writes relative imports under one
-versioned directory per build and separate stylesheet entries. Serve the output as static
+versioned directory per build. It also publishes groups of up to 16 stylesheets in path
+order. Rails uses a group only when the page requests all its members consecutively in
+that order without custom link options. Otherwise it uses individual files. Serve the output as static
 files. Production does not compile missing files on demand. Unsupported modules fail rather than
 falling back to esbuild. Remove the setting to use esbuild again.
 
