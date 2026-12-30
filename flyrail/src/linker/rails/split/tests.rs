@@ -40,6 +40,40 @@ fn development_group_tracks_edits_and_serves_a_separate_map() {
     assert!(read(false).0.contains("/main.js.mjs"));
 }
 
+#[test]
+fn development_companion_uses_static_order_and_tracks_css_edits() {
+    let dir = Dir::new(
+        "dev-companion",
+        &[
+            (
+                "main.js",
+                "import './child.js';import './last.css';x(()=>import('./lazy.js'))",
+            ),
+            ("child.js", "import './first.css'"),
+            ("lazy.js", "import './lazy.css'"),
+            ("first.css", ".first{color:red}"),
+            ("last.css", ".last{color:blue}"),
+            ("lazy.css", ".lazy{color:green}"),
+        ],
+    );
+    let snapshot = load(&dir, r#","signing_key":"k","source_maps":true"#);
+    let read = |css| asset(&snapshot, "group:/main.js", css, true).unwrap();
+    let first = read(true);
+    assert_eq!(
+        first.0,
+        asset(&snapshot, "/main.js", true, false).unwrap().0
+    );
+    assert!(first.2.unwrap().contains("/first.css"));
+    assert!(!first.0.contains(".lazy"));
+    let script = read(false);
+    assert!(script.0.contains("lazy.js.mjs"));
+    dir.write("first.css", ".changed{color:green}");
+    let edited = read(true);
+    assert!(edited.0.contains(".changed"));
+    assert_ne!(first.1, edited.1);
+    assert_eq!(script.0, read(false).0);
+}
+
 const ICON: &str = r#"<svg class="mark"><path d="M0"/></svg>"#;
 const TEXT: &str = r#"export default "<svg class=\"mark\"><path d=\"M0\"/></svg>";"#;
 

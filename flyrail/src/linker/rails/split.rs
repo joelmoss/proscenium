@@ -612,9 +612,10 @@ pub(crate) fn asset(
     }
     if grouped.is_some() {
         let url = project.module_url(entry)?;
-        let mut files = group::development(snapshot, entry)?;
-        if let Some(body) = files.remove(&url) {
-            let json = files.remove(&format!("{url}.map"));
+        let files = group::development(snapshot, entry)?;
+        let key = if stylesheet { "css" } else { &url };
+        if let Some(body) = files.get(key) {
+            let json = files.get(&format!("{key}.map"));
             let revision = json.as_ref().map_or_else(String::new, |map| {
                 format!(
                     "{:x}",
@@ -625,7 +626,11 @@ pub(crate) fn asset(
                         .finalize()
                 )
             });
-            return Ok((body, revision, json.filter(|_| maps)));
+            return Ok((body.clone(), revision, json.filter(|_| maps).cloned()));
+        }
+        if stylesheet {
+            let sheet = project.mapped_sheet(source, &snapshot.sheets, maps)?;
+            return Ok((sheet.code, sheet.revision, sheet.map));
         }
         // Import the canonical URL rather than serving a second copy of a cyclic entry.
         return Ok((

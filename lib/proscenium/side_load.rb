@@ -88,6 +88,7 @@ module Proscenium
 
         if roots&.any?
           links = Flyrail::Sheets.companions(roots).map do |href|
+            href = "#{href}?group" if group
             helpers.stylesheet_link_tag(href, extname: false, preload_links_header: false)
           end
           out.unshift(*links)

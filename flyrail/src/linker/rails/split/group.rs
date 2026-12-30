@@ -29,6 +29,7 @@ struct Cached {
     lazy_urls: Vec<String>,
     code: String,
     css: Option<String>,
+    style: Option<crate::styles::Style>,
     eligible: bool,
     runtime: Option<usize>,
     opaque: bool,
@@ -37,15 +38,10 @@ struct Cached {
     unchanged: bool,
 }
 
-impl Cache {
-    fn reuse(
-        &mut self,
-        project: &super::Project<'_>,
-        source: &Source,
-        mut enqueue: impl FnMut(Source),
-    ) -> bool {
-        if let Some(old) = self.modules.get_mut(source)
-            && old.inputs.fresh()
+impl Cached {
+    fn fresh(&self, project: &super::Project<'_>, source: &Source) -> bool {
+        let old = self;
+        old.inputs.fresh()
             && old
                 .jsx
                 .as_ref()
@@ -58,10 +54,25 @@ impl Cache {
                 .all(|(request, dep)| match (source, dep) {
                     (_, Source::Locales) => request == "proscenium/i18n",
                     (Source::File(file), dep) => {
-                        !request.is_empty() && project.target(file, request).as_ref() == Ok(dep)
+                        !request.is_empty()
+                            && (!project.config.remote_path_aliases
+                                || matches!(project.browser_url(file, request), Ok(None)))
+                            && project.target(file, request).as_ref() == Ok(dep)
                     }
                     _ => false,
                 })
+    }
+}
+
+impl Cache {
+    fn reuse(
+        &mut self,
+        project: &super::Project<'_>,
+        source: &Source,
+        mut enqueue: impl FnMut(Source),
+    ) -> bool {
+        if let Some(old) = self.modules.get_mut(source)
+            && old.fresh(project, source)
         {
             old.unchanged = true;
             for dep in &old.deps {
@@ -76,13 +87,25 @@ impl Cache {
         &mut self,
         project: &super::Project<'_>,
         source: &Source,
+        development: bool,
         mut enqueue: impl FnMut(Source),
     ) -> Result<(), String> {
         if self.reuse(project, source, &mut enqueue) {
             return Ok(());
         }
         let inputs = crate::inputs::Inputs::recording();
-        let (mut input, css) = project.input(source, &inputs)?;
+        let mut style = None;
+        let (mut input, css) = if development
+            && let Source::File(file) = source
+            && file.extension().is_some_and(|ext| ext == "css")
+        {
+            let (path, source, sheet) =
+                project.style(file, &inputs, crate::styles::Trace::Origins)?;
+            style = Some(sheet);
+            (Input { path, source }, None)
+        } else {
+            project.input(source, &inputs)?
+        };
         let jsx = project.jsx(source, &input)?;
         let maps = project.config.source_maps && source.authored();
         let mut locations = Vec::new();
@@ -144,7 +167,7 @@ impl Cache {
                 }
             }
             std::mem::take(&mut input.source)
-        } else if css.is_some() {
+        } else if css.is_some() || style.is_some() {
             std::mem::take(&mut input.source)
         } else {
             project.emit(
@@ -193,6 +216,7 @@ impl Cache {
                 lazy_urls,
                 code,
                 css,
+                style,
                 eligible,
                 unchanged: false,
             },
@@ -432,28 +456,70 @@ pub(crate) fn compile(
     snapshot: &Snapshot,
     entries: Vec<String>,
 ) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
-    compile_graph(snapshot, entries, false)
+    let mut cache = std::mem::take(&mut *snapshot.cache.lock().unwrap());
+    let files = compile_graph(snapshot, entries, false, &mut cache)?;
+    *snapshot.cache.lock().unwrap() = cache;
+    Ok(files)
 }
+
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Page {
+    cache: Cache,
+    files: Option<Arc<BTreeMap<String, String>>>,
+}
+
+// Retain one page, not a copy of every overlapping graph in the application. Concurrent
+// requests for its script and CSS share discovery. Other pages never wait for its I/O.
+#[derive(Default)]
+pub(crate) struct Development(Mutex<Option<(String, Arc<Mutex<Page>>)>>);
 
 pub(super) fn development(
     snapshot: &Snapshot,
     entry: &str,
-) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
-    compile_graph(snapshot, vec![entry.to_owned()], true)
+) -> Result<Arc<BTreeMap<String, String>>, Box<dyn Error>> {
+    let slot = {
+        let mut recent = snapshot.development.0.lock().unwrap();
+        if recent.as_ref().is_none_or(|(path, _)| path != entry) {
+            *recent = Some((entry.to_owned(), Arc::default()));
+        }
+        recent.as_ref().unwrap().1.clone()
+    };
+    let mut page = slot.lock().unwrap();
+    let project = snapshot.project()?;
+    if let Some(files) = &page.files
+        && page
+            .cache
+            .modules
+            .iter()
+            .all(|(source, module)| module.fresh(&project, source))
+    {
+        return Ok(files.clone());
+    }
+    page.files = None;
+    let files = Arc::new(compile_graph(
+        snapshot,
+        vec![entry.to_owned()],
+        true,
+        &mut page.cache,
+    )?);
+    if !files.is_empty() {
+        page.files = Some(files.clone());
+    }
+    Ok(files)
 }
 
 fn compile_graph(
     snapshot: &Snapshot,
     entries: Vec<String>,
     development: bool,
+    cache: &mut Cache,
 ) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
     if entries.is_empty() {
         return Err("missing entry".into());
     }
     let project = snapshot.project()?;
-    // Move the last generation out briefly. Concurrent builds may start cold, never wait on I/O
-    // under the mutex, and only publish complete generations.
-    let mut cache = std::mem::take(&mut *snapshot.cache.lock().unwrap());
     let mut previous = std::mem::take(&mut cache.groups);
     let mut ids = HashMap::new();
     let mut pending = VecDeque::new();
@@ -472,7 +538,7 @@ fn compile_graph(
         let path = project.module_url(&project.logical(&file)?)?;
         let id = nodes.len();
         let mut deps = Vec::new();
-        let loaded = cache.module(&project, &file, |dep: Source| {
+        let loaded = cache.module(&project, &file, development, |dep: Source| {
             let next = ids.len();
             let dep = *ids.entry(dep).or_insert_with_key(|key| {
                 pending.push_back((key.clone(), Some(id)));
@@ -567,10 +633,20 @@ fn compile_graph(
             region(&nodes, id, &roots)
         };
         if development && (plan.is_none() || !nodes[id].parents.is_empty()) {
-            *snapshot.cache.lock().unwrap() = cache;
             return Ok(files);
         }
         let script = if let Some(Region { order, imports }) = plan {
+            if development && imports.is_empty() {
+                let styles = order
+                    .iter()
+                    .filter_map(|&i| cache.modules[&nodes[i].file].style.as_ref())
+                    .collect::<Vec<_>>();
+                let sheet = crate::styles::Sheet::new(&styles, true, true)?;
+                files.insert("css".into(), sheet.code);
+                if let Some(map) = sheet.map {
+                    files.insert("css.map".into(), map);
+                }
+            }
             queue.extend(&imports);
             let members: Vec<_> = order.iter().map(|&i| nodes[i].path.clone()).collect();
             let path = nodes[id].path.clone();
@@ -586,7 +662,7 @@ fn compile_graph(
                     &order,
                     &imports,
                     demand.as_ref(),
-                    &mut cache,
+                    cache,
                     project.config,
                 )?
             };
@@ -649,7 +725,6 @@ fn compile_graph(
         }
     }
     cache.modules.retain(|key, _| ids.contains_key(key));
-    *snapshot.cache.lock().unwrap() = cache;
     let mut lookup = HashMap::new();
     if project.config.relative_modules || !maps.is_empty() {
         lookup.extend(nodes.iter().map(|node| (node.path.as_str(), &node.file)));

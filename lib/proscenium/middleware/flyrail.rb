@@ -12,7 +12,8 @@ module Proscenium
         elsif path.start_with?(Engine::PREFIX)
           if path.end_with?('.mjs.css') &&
              (entry = Engine.verified_path(path.delete_suffix('.css')))
-            new(request).asset(entry, 'css')
+            kind = request.query_string == 'group' ? 'companion' : 'css'
+            new(request).asset(entry, kind)
           elsif path.end_with?('.css')
             paths = Engine::Sheets.verify(path)
             new(request).asset(path, 'group', paths:) if paths
@@ -40,8 +41,8 @@ module Proscenium
       end
 
       def source_map(path)
-        match = %r{\A([a-f0-9]{64})/(([a-f0-9]{64})/(js|css|group|entry)(/.+))\.map\z}
-                .match(path.delete_prefix(MAPS))
+        pattern = %r{\A([a-f0-9]{64})/(([a-f0-9]{64})/(js|css|group|entry|companion)(/.+))\.map\z}
+        match = pattern.match(path.delete_prefix(MAPS))
         return unless match
         return unless Rack::Utils.secure_compare(match[1], Engine.signature("map\0#{match[2]}"))
 
@@ -62,8 +63,8 @@ module Proscenium
       def build(entry, kind, map:, paths: nil)
         if kind == 'group'
           Engine::Sheets.build(paths || Engine::Sheets.verify(entry), map:)
-        elsif kind == 'entry'
-          Engine.build("group:#{entry}", stylesheet: false, map:)
+        elsif %w[entry companion].include?(kind)
+          Engine.build("group:#{entry}", stylesheet: kind == 'companion', map:)
         else
           Engine.build(entry, stylesheet: kind == 'css', map:)
         end
