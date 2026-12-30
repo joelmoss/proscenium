@@ -28,14 +28,14 @@ module ActiveSupport
     # opened, so the block must not resolve a path that needs the compiler.
     def with_flyrail_production(manifest)
       env = Rails.env
-      library = Proscenium.config.flyrail_library
+      compiler = Proscenium.config.compiler
       Rails.env = 'production'
-      Proscenium.config.flyrail_library = '/no/such/flyrail'
+      Proscenium.config.compiler = :flyrail
       Proscenium::Manifest.manifest = manifest
       yield
     ensure
       Rails.env = env
-      Proscenium.config.flyrail_library = library
+      Proscenium.config.compiler = compiler
       Proscenium::Manifest.reset!
     end
 

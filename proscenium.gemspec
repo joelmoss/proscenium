@@ -31,7 +31,7 @@ Gem::Specification.new do |spec|
     'README.md',
     'LICENSE.txt']
 
-  # The compiled Go library ships in the platform gems only, and the platform build tasks are the
+  # Both native compilers ship in the platform gems only, and the platform build tasks are the
   # only thing that sets this.
   #
   # Without the gate the platform-less gem packs whichever binary happens to be on disk: `rake

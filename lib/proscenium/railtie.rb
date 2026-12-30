@@ -13,7 +13,7 @@ module Proscenium
     # Source maps written by assets:precompile with esbuild: 'linked', 'external' (no comment in the
     # asset naming its map) or 'none'.
     config.proscenium.esbuild_source_maps = 'linked'
-    config.proscenium.flyrail_library = nil
+    config.proscenium.compiler = :esbuild
     config.proscenium.flyrail_source_maps = false
     config.proscenium.logging = true
     config.proscenium.bundle = true
@@ -35,14 +35,19 @@ module Proscenium
     }
 
     config.after_initialize do |app|
-      if config.proscenium.flyrail_library
-        Proscenium::Flyrail::Settings.validate!(config.proscenium)
+      if config.proscenium.key?(:flyrail_library)
+        raise ArgumentError, 'Replace flyrail_library with config.proscenium.compiler = :flyrail'
       end
+      unless %i[esbuild flyrail].include?(config.proscenium.compiler)
+        raise ArgumentError, 'Set config.proscenium.compiler to :esbuild or :flyrail'
+      end
+
+      Proscenium::Flyrail::Settings.validate!(config.proscenium) if Proscenium.flyrail?
       config.proscenium.output_path ||=
         Pathname.new(File.join(app.config.paths['public'].first, app.config.proscenium.output_dir))
       config.proscenium.manifest_path = config.proscenium.output_path.join('.manifest.json')
 
-      Proscenium::Manifest.load! if !config.proscenium.flyrail_library || Rails.env.production?
+      Proscenium::Manifest.load! if !Proscenium.flyrail? || Rails.env.production?
 
       project = Proscenium::Contexts::Map.project_root
       if (notice = Proscenium::Contexts::Map.adoption_notice(project))

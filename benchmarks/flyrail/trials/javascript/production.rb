@@ -37,9 +37,7 @@ config = app.config.proscenium
 maps = ENV['PRIVATE_MAPS'] == '1'
 if backend == 'flyrail'
   config.flyrail_source_maps = maps
-  config.flyrail_library = File.expand_path(
-    "../../../../tmp/flyrail-js/release/#{FFI.map_library_name('flyrail_js')}", __dir__
-  )
+  config.compiler = :flyrail
 else
   config.esbuild_source_maps = maps ? 'external' : 'none'
 end

@@ -673,7 +673,11 @@ pub(crate) fn compile(
             Ok(url)
         };
         let mut companions = Vec::new();
+        let mut entry_points = BTreeMap::new();
         for node in &nodes[..entry_count] {
+            // A glob may have reached the entry through a pnpm symlink. Give Rails the same
+            // identity and module URL that an import of the package will resolve to.
+            entry_points.insert(project.logical(&node.file)?, &node.path);
             if let Some(url) = extract(&node.path)? {
                 companions.push((node.path.clone(), url));
             }
@@ -683,6 +687,10 @@ pub(crate) fn compile(
         }
         files = super::versions::publish(files, maps)?;
         files.extend(sheets);
+        files.insert(
+            "/entries.json".into(),
+            serde_json::to_string(&entry_points)?,
+        );
         if !companions.is_empty() {
             files.insert(
                 "/companions.json".into(),

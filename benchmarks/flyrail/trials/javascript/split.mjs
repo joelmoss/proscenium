@@ -535,7 +535,7 @@ function inProcess(split) {
       raise unless e.message.include?('line 1')
     end
   `
-  execFileSync('bundle', ['exec', 'ruby', '-r', join(import.meta.dirname, 'module.rb'), '-e', script,
+  execFileSync('bundle', ['exec', 'ruby', '-rproscenium/flyrail/compiler', '-e', script,
     join(base, 'site/config.json'), split, ...graph])
 }
 
@@ -598,7 +598,7 @@ async function grouped(browser) {
     File.delete(File.join(root,'app/lazy/extra.js'))
     verify.call('app/main.js')
   `
-  const ruby = JSON.parse(execFileSync('bundle', ['exec', 'ruby', '-r', join(import.meta.dirname, 'module.rb'),
+  const ruby = JSON.parse(execFileSync('bundle', ['exec', 'ruby', '-rproscenium/flyrail/compiler',
     '-e', script, config, ...entries]))
   assert.deepEqual(ruby, Object.fromEntries(files.map(path => [path, load(path)])))
   await visit(browser, load, entries[0], async (page, requested) => {

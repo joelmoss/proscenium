@@ -6,7 +6,7 @@ require 'open3'
 require 'timeout'
 
 class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
-  FLYRAIL = Proscenium.config.flyrail_library.present?
+  FLYRAIL = Proscenium.flyrail?
 
   # For what only the esbuild backend does: bundling, separate maps and the build cache.
   def self.esbuild_it(...)

@@ -7,7 +7,7 @@ class Proscenium::ResolverTest < ActiveSupport::TestCase
 
   def package_file(name)
     file = Rails.root.join('node_modules/pkg', name)
-    Proscenium.config.flyrail_library ? file.realpath : file
+    Proscenium.flyrail? ? file.realpath : file
   end
 
   # Points the manifest at a temporary one built from `outputs`, a Hash of output path (under

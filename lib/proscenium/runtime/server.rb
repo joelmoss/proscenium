@@ -165,7 +165,7 @@ module Proscenium
         # into the bundle and rewrites the call to `Promise.resolve().then(...)`. Every other
         # module is byte-identical, so the one thing `bun test` cannot cover is the fetch itself -
         # which is a system test's job anyway.
-        Proscenium.config.code_splitting = false unless flyrail?
+        Proscenium.config.code_splitting = false unless Proscenium.flyrail?
 
         # One daemon per test run, so this clears materialised modules between runs - including
         # after a run that died without shutting down. Cleared at boot rather than at exit so the
@@ -237,12 +237,10 @@ module Proscenium
             rubyGems: Proscenium::BundledGems.paths,
             aliases: Proscenium.config.aliases,
             environment: Rails.env.to_s,
-            flyrail: flyrail?
+            flyrail: Proscenium.flyrail?
           }
         }
       end
-
-      def flyrail? = Proscenium.config.flyrail_library.present?
 
       # Resolution is Ruby's job, in both directions. `Resolver.resolve` already knows the corners -
       # which paths belong to a bundled gem, which gem root a virtual `@rubygems/*` path maps to,
@@ -290,7 +288,7 @@ module Proscenium
         sourcemap = request.fetch('sourcemap', true) ? true : false
 
         refuse_while_installing!
-        return build_with_flyrail(path, sourcemap: sourcemap) if flyrail?
+        return build_with_flyrail(path, sourcemap: sourcemap) if Proscenium.flyrail?
 
         cached(path, sourcemap) { scanned(path, serve_or_build(path, sourcemap: sourcemap)) }
       end

@@ -54,7 +54,7 @@ module Proscenium
           transformed_path = ''
           # Mirrors ConfigT#ShouldMinify - the suffix exists whenever identifiers are not
           # minified, and a class name the stylesheet does not define is worse than a long one.
-          if Proscenium.config.debug || !Rails.env.production? || Proscenium.config.flyrail_library
+          if Proscenium.config.debug || !Rails.env.production? || Proscenium.flyrail?
             # Keyed and built from the file's path under the app, or from the URL when there is
             # no file: `Pathname.new('').relative_path_from(Rails.root)` raises.
             identity = abs_path.presence || filepath

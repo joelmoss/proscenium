@@ -32,7 +32,7 @@ async function probes() {
   put('app/third.cjs', 'module.exports = 1')
   put('app/good.js', `throw Error('must not run')`)
   const check = (...args) => spawnSync('bundle', ['exec', 'ruby', 'exe/proscenium', 'check', checkConfig, ...args], {
-    cwd: resolve(import.meta.dirname, '../../../..'), encoding: 'utf8', env: { ...process.env, FLYRAIL_BIN: bin }
+    cwd: resolve(import.meta.dirname, '../../../..'), encoding: 'utf8'
   })
   const broken = check('check.js', 'missing-entry.js', '--json')
   assert.equal(broken.status, 1, broken.stderr || broken.stdout)

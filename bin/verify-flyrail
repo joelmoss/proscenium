@@ -1,43 +1,27 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-require 'rubygems/installer'
 require 'tmpdir'
+require 'proscenium/flyrail/compiler'
 
-# Load the installed copy in a child. On Windows a loaded DLL cannot be removed until exit.
-if ARGV.first == '--installed'
-  require 'flyrail'
-  require 'proscenium/flyrail/compiler'
-
-  abort 'wrong Flyrail version' unless ARGV.fetch(1) == Flyrail::VERSION
-  abort 'library outside installed gem' unless File.identical?(File.dirname(Flyrail::LIBRARY),
-                                                               File.join(ARGV.fetch(2), 'flyrail'))
+# bin/verify-installed-gem supplies the installed gem's lib directory, without Rails.
+Dir.mktmpdir('flyrail') do |dir|
   compiler = Proscenium::Flyrail::Compiler
-  compiler.load_library(Flyrail::LIBRARY)
-  File.write('page.js', "import styles from './page.module.css';export const title=styles.title")
-  File.write('page.module.css', '.title { color: red }')
-  build = compiler.new(JSON.generate(root: Dir.pwd, signing_key: 'verification'))
-  js, revision, map = build.asset('/page.js', stylesheet: false, map: true)
-  abort 'missing dependency' unless js.include?('page.module.css.mjs')
-  abort 'invalid map' unless revision.size == 64 && JSON.parse(map)['sources'] == ['/page.js']
-  abort 'missing scoped CSS' unless build.stylesheet('/page.js').include?('.title_')
-  abort 'missing test imports' if build.test_module('/page.js', map: false).fetch('imports').empty?
-  production = compiler.new(JSON.generate(root: Dir.pwd, relative_modules: true))
-  files = production.group('/page.js')
-  abort 'missing production output' unless files.keys.any? { it.end_with?('.mjs') }
-  exit
-end
-
-archive, expected = ARGV
-abort 'usage: bin/verify-flyrail ARCHIVE PLATFORM' unless expected
-Dir.mktmpdir('flyrail-install') do |dir|
-  spec = Gem::Installer.at(archive, install_dir: dir, wrappers: false).install
-  unless spec.name == 'flyrail' && spec.platform.to_s == expected && Gem::Platform.match_spec?(spec)
-    abort "unexpected gem: #{spec.full_name}"
+  Dir.chdir(dir) do
+    File.write('page.js', "import styles from './page.module.css';export const title=styles.title")
+    File.write('page.module.css', '.title { color: red }')
+    build = compiler.new(JSON.generate(root: Dir.pwd, signing_key: 'verification'))
+    js, revision, map = build.asset('/page.js', stylesheet: false, map: true)
+    abort 'missing dependency' unless js.include?('page.module.css.mjs')
+    abort 'invalid map' unless revision.size == 64 && JSON.parse(map)['sources'] == ['/page.js']
+    abort 'missing scoped CSS' unless build.stylesheet('/page.js').include?('.title_')
+    imports = build.test_module('/page.js', map: false).fetch('imports')
+    abort 'missing test imports' if imports.empty?
+    abort 'check failed' unless build.check(['/page.js']).fetch('failures').empty?
+    production = compiler.new(JSON.generate(root: Dir.pwd, relative_modules: true))
+    files = production.group('/page.js')
+    entry = File.basename(JSON.parse(files.fetch('/entries.json')).fetch('/page.js'))
+    abort 'missing production output' unless files.keys.any? { it.end_with?("/#{entry}") }
   end
-  lib = File.join(spec.full_gem_path, 'lib')
-  system(Gem.ruby, '-I', lib, '-I', File.expand_path('../lib', __dir__), File.expand_path(__FILE__),
-         '--installed', spec.version.to_s, lib,
-         chdir: dir, exception: true)
-  puts "Verified #{spec.full_name} from #{archive}"
 end
+puts 'Verified the bundled Flyrail compiler'

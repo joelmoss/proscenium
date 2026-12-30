@@ -17,7 +17,7 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
   let(:subject) { Proscenium::Middleware }
   let(:app) { subject.new DummyApp }
 
-  def flyrail? = Proscenium.config.flyrail_library.present?
+  def flyrail? = Proscenium.flyrail?
 
   %w[js mjs jsx css].each do |extension|
     it "serves .#{extension}" do
@@ -306,7 +306,7 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
     end
   end
 
-  if Proscenium.config.flyrail_library
+  if Proscenium.flyrail?
     %w[js css].each do |extension|
       it "rejects forged and outdated .#{extension} maps even when only lines move" do
         path = "/lib/flyrail-map-#{Process.pid}.#{extension}"

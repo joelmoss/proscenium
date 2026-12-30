@@ -83,6 +83,8 @@ module Proscenium
       Railtie.root
     end
 
+    def flyrail? = config.compiler == :flyrail
+
     # The environment variable names declared in `config.proscenium.env_vars`.
     #
     # Each name becomes the constant `proscenium.env.<NAME>`, so one that is not a JS identifier

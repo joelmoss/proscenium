@@ -2,6 +2,7 @@
 
 require 'ffi'
 require 'json'
+require_relative '../error'
 
 module Proscenium
   module Flyrail
@@ -10,26 +11,31 @@ module Proscenium
     class Compiler
       extend FFI::Library
 
-      class Failure < StandardError; end
+      class Failure < Proscenium::Error; end
 
       class Output < FFI::Struct
         layout :data, :pointer, :length, :size_t, :failed, :bool
       end
 
-      def self.load_library(path)
-        ffi_lib path.to_s
-        attach_function :flyrail_open, [:string, Output.by_ref], :pointer, blocking: true
-        attach_function :flyrail_close, [:pointer], :void
-        attach_function :flyrail_module, %i[pointer string], Output.by_value, blocking: true
-        attach_function :flyrail_test_module, %i[pointer string bool], Output.by_value,
-                        blocking: true
-        attach_function :flyrail_asset, %i[pointer string bool pointer pointer], Output.by_value,
-                        blocking: true
-        attach_function :flyrail_stylesheet, %i[pointer string], Output.by_value, blocking: true
-        attach_function :flyrail_resolve, %i[pointer string], Output.by_value, blocking: true
-        attach_function :flyrail_group, %i[pointer string], Output.by_value, blocking: true
-        attach_function :flyrail_free, [Output.by_value], :void
+      # Autoloaded on first use, after Rails has booted. Only load this gem's own binary.
+      LIBRARY_PATH = File.expand_path("../ext/#{FFI.map_library_name('flyrail_js')}", __dir__)
+      unless File.file?(LIBRARY_PATH)
+        require_relative '../builder'
+        raise Builder::UnsupportedPlatform, LIBRARY_PATH
       end
+
+      ffi_lib LIBRARY_PATH
+      attach_function :flyrail_open, [:string, Output.by_ref], :pointer, blocking: true
+      attach_function :flyrail_close, [:pointer], :void
+      attach_function :flyrail_module, %i[pointer string], Output.by_value, blocking: true
+      attach_function :flyrail_test_module, %i[pointer string bool], Output.by_value, blocking: true
+      attach_function :flyrail_asset, %i[pointer string bool pointer pointer], Output.by_value,
+                      blocking: true
+      attach_function :flyrail_stylesheet, %i[pointer string], Output.by_value, blocking: true
+      attach_function :flyrail_resolve, %i[pointer string], Output.by_value, blocking: true
+      attach_function :flyrail_group, %i[pointer string], Output.by_value, blocking: true
+      attach_function :flyrail_check, %i[pointer string], Output.by_value, blocking: true
+      attach_function :flyrail_free, [Output.by_value], :void
 
       def initialize(config)
         error = Output.new
@@ -52,6 +58,10 @@ module Proscenium
         code = consume(flyrail_asset(@snapshot, entry, stylesheet, revision, slot&.pointer))
         json = consume(slot) if slot
         [code, revision.read_string, json == '' ? nil : json]
+      end
+
+      def check(entries)
+        JSON.parse(consume(flyrail_check(@snapshot, JSON.generate(entries))))
       end
 
       def group(*entries)

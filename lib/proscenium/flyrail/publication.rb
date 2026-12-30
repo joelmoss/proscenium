@@ -23,15 +23,14 @@ module Proscenium
         files = scripts.empty? ? {} : compiler.group(*scripts)
         companions = JSON.parse(files.delete('/companions.json') || '[]').to_h
         imports = JSON.parse(files.delete('/imports.json') || '{}')
+        names = scripts.empty? ? {} : JSON.parse(files.delete('/entries.json'))
         maps = {}
         files.delete_if do |name, body|
           maps[name.delete_suffix('.map')] = body if name.end_with?('.map')
         end
         chunks = files.keys.index_by { File.basename(it) }
-        names = scripts.to_h do |path|
-          suffix = path.end_with?('.jsx') ? '.jsx.mjs' : '.mjs'
-          [path, chunks.fetch("#{Digest::SHA256.hexdigest(path)}#{suffix}")]
-        end
+        names.transform_values! { chunks.fetch(File.basename(it)) }
+        styles.map! { compiler.resolve(it).first }.uniq!
         styles.each do |path|
           if config.flyrail_source_maps
             sheet, _revision, map = compiler.asset(path, stylesheet: true, map: true)

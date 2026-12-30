@@ -46,7 +46,7 @@ module Proscenium
       return unless (path = Middleware.normalise_path(request.path))
 
       type = find_type(path)
-      if Proscenium.config.flyrail_library
+      if Proscenium.flyrail?
         return if Rails.env.production?
 
         return Flyrail.serve(request, path, type)

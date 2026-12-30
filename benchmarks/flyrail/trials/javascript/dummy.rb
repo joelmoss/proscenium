@@ -1,15 +1,8 @@
 # frozen_string_literal: true
 
-require 'ffi'
 require 'puma'
 
-if ARGV.first == 'esbuild'
-  ENV.delete('FLYRAIL_LIBRARY')
-else
-  ENV['FLYRAIL_LIBRARY'] = File.expand_path(
-    "../../../../tmp/flyrail-js/release/#{FFI.map_library_name('flyrail_js')}", __dir__
-  )
-end
+ENV['FLYRAIL'] = ARGV.first == 'esbuild' ? '0' : '1'
 require_relative '../../../../fixtures/dummy/config/application'
 
 if ARGV.first.start_with?('published')

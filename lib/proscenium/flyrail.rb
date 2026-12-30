@@ -1,12 +1,12 @@
 # frozen_string_literal: true
 
 require 'openssl'
-require_relative 'flyrail/compiler'
 
 module Proscenium
   # Development backend. Workers share only the URL signing key, never a list of assets seen so
   # far. A dependency request can go to a different worker from its importer.
   module Flyrail
+    autoload :Compiler, 'proscenium/flyrail/compiler'
     autoload :Sheets, 'proscenium/flyrail/sheets'
     autoload :Settings, 'proscenium/flyrail/settings'
     autoload :Publication, 'proscenium/flyrail/publication'
@@ -72,10 +72,7 @@ module Proscenium
 
       generation = Resolver.generation
       LOCK.synchronize do
-        unless @compilers
-          Compiler.load_library(Proscenium.config.flyrail_library)
-          @compilers = {}
-        end
+        @compilers ||= {}
         unless @generation == generation
           @compilers.clear
           @generation = generation

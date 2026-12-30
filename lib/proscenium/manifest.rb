@@ -69,7 +69,7 @@ module Proscenium
     # @param url_path [String] the resolved URL path, or a remote URL.
     # @param found [Array<String>, nil] the entry already looked up by the caller's own key.
     def page_outputs(url_path, found)
-      return found unless Proscenium.config.flyrail_library && Rails.env.production?
+      return found unless Proscenium.flyrail? && Rails.env.production?
       return unless url_path.start_with?('/') && !url_path.start_with?('//')
       return unless url_path.end_with?(*Importer::JS_EXTENSIONS, *Importer::CSS_EXTENSIONS)
 

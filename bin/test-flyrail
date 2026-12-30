@@ -2,7 +2,6 @@
 # frozen_string_literal: true
 
 require 'bundler/setup'
-require 'ffi'
 
 Dir.chdir File.expand_path('..', __dir__)
 ENV['CARGO_TARGET_DIR'] = File.expand_path('tmp/flyrail-js')
@@ -12,8 +11,8 @@ ENV['RAILS_ENV'] = 'test'
 flags = %w[--locked --manifest-path flyrail/Cargo.toml --features rails]
 system('cargo', 'test', *flags, '--lib', exception: true)
 system('cargo', 'build', *flags, '--release', exception: true)
-ENV['FLYRAIL_LIBRARY'] = File.join(ENV.fetch('CARGO_TARGET_DIR'), 'release',
-                                   FFI.map_library_name('flyrail_js'))
+system('bundle', 'exec', 'rake', 'compile:flyrail', exception: true)
+ENV['FLYRAIL'] = '1'
 
 system(Gem.ruby, 'bin/test', 'test/flyrail_test.rb', 'test/runtime/server_test.rb',
        'test/manifest_test.rb', 'test/resolver_test.rb', 'test/middleware_test.rb',

@@ -1049,7 +1049,7 @@ Because Proscenium uses esbuild extensively, some of these docs are taken direct
 
 ## Development
 
-Before doing anything else, you will need compile a local version of the Go binary. This is because the Go binary is not checked into the repo. To compile the binary, run:
+When working from a source checkout, install Go and Rust, then build both native compilers:
 
 ```bash
 bundle exec rake compile:local
@@ -1057,32 +1057,23 @@ bundle exec rake compile:local
 
 ### Trying Flyrail in development
 
-Flyrail is an experimental alternative to esbuild. To build a native gem for the current
-platform, run `ruby flyrail/package.rb` from this checkout. Install the resulting gem from
-`pkg/` in the app's bundle, require `flyrail`, and set
-`config.proscenium.flyrail_library = Flyrail::LIBRARY`. The app needs no Rust toolchain.
+Proscenium's platform gems include Flyrail, an experimental alternative to esbuild.
+You don't need another gem or a Rust toolchain. To try it, set the compiler in
+`config/application.rb` and restart Rails:
 
-Run `ruby bin/verify-flyrail pkg/flyrail-*-arm64-darwin.gem arm64-darwin` on Apple silicon
-to install and test the archive in a temporary directory. Substitute your platform on Linux
-or Windows. The release workflow runs this check on each supported platform.
-
-To develop the compiler, build the shared library directly:
-
-```sh
-cargo build --locked --release --features rails --target-dir tmp/flyrail-js \
-  --manifest-path flyrail/Cargo.toml
+```ruby
+config.proscenium.compiler = :flyrail
 ```
 
-Set `config.proscenium.flyrail_library` to the absolute path of the library in
-`tmp/flyrail-js/release`. Its name is `libflyrail_js.dylib` on macOS, `libflyrail_js.so` on
-Linux and `flyrail_js.dll` on Windows. Restart Rails after changing this setting.
+The default is `:esbuild`. Use the same setting in every environment, including the one
+where you run `assets:precompile`.
 
-The dummy app reads the path from `FLYRAIL_LIBRARY`. For example, on macOS:
+To try the dummy app from a source checkout, run `bundle exec rake compile:flyrail` after
+changing the Rust code, then start Rails:
 
 ```sh
-export FLYRAIL_LIBRARY="$PWD/tmp/flyrail-js/release/libflyrail_js.dylib"
 cd fixtures/dummy
-bin/rails server
+FLYRAIL=1 bin/rails server
 ```
 
 Visit `/flyrail` and click "Load details". Rails serves the page and compiles each requested

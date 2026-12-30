@@ -116,6 +116,19 @@ pub unsafe extern "C" fn flyrail_resolve(snapshot: &Snapshot, request: *const c_
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_check(snapshot: &Snapshot, entries: *const c_char) -> Output {
+    match guard(|| {
+        let entries: Vec<String> =
+            serde_json::from_slice(unsafe { CStr::from_ptr(entries) }.to_bytes())?;
+        let report = split::check::scan(snapshot, entries.into_iter())?;
+        Ok(serde_json::to_string(&report)?)
+    }) {
+        Ok(code) => output(code, false),
+        Err(message) => output(message, true),
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn flyrail_group(snapshot: &Snapshot, entries: *const c_char) -> Output {
     match guard(|| {
         let entries = serde_json::from_slice(unsafe { CStr::from_ptr(entries) }.to_bytes())?;

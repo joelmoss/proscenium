@@ -2,7 +2,7 @@
 
 # Run in the app with bin/rails runner -e development requests.rb CONFIG ENTRY.
 # The switch is local to this benchmark process. Both builds receive the same asset request.
-require_relative 'module'
+require 'proscenium/flyrail/compiler'
 require 'rack/mock'
 require 'open3'
 

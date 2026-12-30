@@ -2,6 +2,7 @@
 
 require 'bundler/setup'
 require 'bundler/gem_tasks'
+require 'ffi'
 require 'json'
 require 'open3'
 
@@ -101,8 +102,21 @@ task 'platforms:json' do
   puts PLATFORMS.keys.to_json
 end
 
-desc 'Compile for local os/arch'
+# Stage only the shared library, not the comparison CLI or Cargo's build directory.
+compile_flyrail = lambda do
+  target = File.join(base, 'tmp/flyrail-js')
+  sh 'cargo', 'build', '--locked', '--release', '--features', 'rails', '--lib',
+     '--manifest-path', 'flyrail/Cargo.toml', '--target-dir', target
+  ext_path.mkpath
+  FileUtils.cp(File.join(target, 'release', FFI.map_library_name('flyrail_js')), ext_dir)
+end
+
+desc 'Compile the bundled Flyrail compiler for this machine'
+task('compile:flyrail') { compile_flyrail.call }
+
+desc 'Compile both compilers for local os/arch'
 task 'compile:local' => 'clobber:ext' do
+  compile_flyrail.call
   sh 'go', 'build', '-buildmode=c-shared', '-o',
      "#{ext_dir}/#{library_name.call(Gem.win_platform? ? 'windows' : '')}", 'main.go'
 end
@@ -162,7 +176,10 @@ PLATFORMS.each do |ruby_platform, go_platform|
   end
 
   desc "Compile for #{ruby_platform}"
-  task "compile:#{ruby_platform}" => 'clobber:ext' do
+  task "compile:#{ruby_platform}" do
+    # A prerequisite would run only once across `rake build`. Never ship a preceding target's
+    # shared libraries alongside this one.
+    FileUtils.rm_rf(ext_path)
     puts ''
     puts "---> Compiling for #{ruby_platform} (#{go_platform})"
 
@@ -174,6 +191,7 @@ PLATFORMS.each do |ruby_platform, go_platform|
     goflags = '-mod=readonly'
 
     if NATIVE_GOOS.include?(goos)
+      compile_flyrail.call
       # Environment as a hash rather than a `VAR=value` prefix, which cmd.exe does not understand.
       sh({ 'GOWORK' => 'off', 'GOFLAGS' => goflags, 'GOOS' => goos, 'GOARCH' => goarch,
            'CGO_ENABLED' => '1' },
@@ -201,6 +219,14 @@ PLATFORMS.each do |ruby_platform, go_platform|
       end
 
       raise "xgo left no library in #{ext_dir}" unless ext_path.join('proscenium').exist?
+
+      # Use the target architecture and a fixed glibc baseline even on a newer build host.
+      # Only the resulting library crosses the container boundary, never Cargo's build cache.
+      sh 'docker', 'run', '--rm', '--platform', go_platform,
+         '-v', "#{base}/flyrail:/src:ro", '-v', "#{ext_path}:/out",
+         '-w', '/src', '-e', 'CARGO_TARGET_DIR=/tmp/target', 'rust:1.100.1-bookworm',
+         'sh', '-ec', 'cargo build --locked --release --features rails --lib && ' \
+                      'cp /tmp/target/release/libflyrail_js.so /out/'
     end
   end
 

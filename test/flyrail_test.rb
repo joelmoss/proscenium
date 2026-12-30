@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'test_helper'
+require 'tmpdir'
 
 class Proscenium::FlyrailTest < ActiveSupport::TestCase
   let(:subject) { Proscenium::Flyrail }
@@ -70,7 +71,31 @@ class Proscenium::FlyrailTest < ActiveSupport::TestCase
     end
   end
 
-  if Proscenium.config.flyrail_library
+  if Proscenium.flyrail?
+    it 'publishes pnpm entries under the names resolved by bare imports' do
+      config = Proscenium.config
+      saved = config.slice(:precompile, :output_path, :manifest_path)
+      public_dir = Rails.root.join('public')
+      Dir.mktmpdir('flyrail-pkg', public_dir) do |dir|
+        config.precompile = %w[node_modules/pkg/index.js node_modules/pkg/one.module.css]
+        config.output_path = Pathname(dir)
+        config.manifest_path = config.output_path.join('.manifest.json')
+        with_rails_env('production') do
+          Proscenium::Flyrail::Publication.write
+          Proscenium::Manifest.load!
+          Proscenium::Importer.import('pkg')
+          Proscenium::Importer.import('pkg/one.module.css')
+
+          js, css = Proscenium::Importer.imported.keys
+          assert_includes File.read(File.join(public_dir, js)), 'pkg/index.js'
+          assert_includes File.read(File.join(public_dir, css)), 'pkg/one.module.css'
+        end
+      end
+    ensure
+      config.update(saved)
+      Proscenium::Manifest.reset!
+    end
+
     describe 'compiled constants' do
       it 'defines the built-in ones from Rails, whatever NODE_ENV says' do
         ENV['NODE_ENV'] = 'other'

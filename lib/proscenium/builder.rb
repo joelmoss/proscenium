@@ -43,9 +43,9 @@ module Proscenium
         super(<<~MESSAGE)
           Proscenium has no compiled library for this platform (#{Gem::Platform.local}).
 
-          Proscenium is a Ruby gem wrapped around a Go library, so it ships a separate gem per
-          platform. Yours matched none of them, so you have the platform-less gem, which carries
-          no library at all. Nothing is corrupted - this platform is simply not built for.
+          Proscenium ships its native compilers in platform gems. The platform-less gem
+          contains neither compiler. If you are working from a source checkout, run
+          `bundle exec rake compile:local`.
 
           Expected the library at: #{path}
 

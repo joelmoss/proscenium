@@ -5,7 +5,7 @@ class Proscenium::HelperTest < ActionDispatch::IntegrationTest
   # Assert against the actual tag, including its attributes, whether the URL is a single file,
   # a signed module or a verified group of stylesheets.
   def assert_asset(selector, **)
-    if Proscenium.config.flyrail_library
+    if Proscenium.flyrail?
       selector = selector.sub(%r{"/app/views/[^"]+"}) do |quoted|
         path = quoted.delete('"')
         url = if path.end_with?('.js')

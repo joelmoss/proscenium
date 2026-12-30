@@ -89,19 +89,18 @@ class Proscenium::PackagingTest < ActiveSupport::TestCase
         FileUtils.cp_r ROOT.join('lib/proscenium').to_s, lib
         FileUtils.rm_rf File.join(lib, 'proscenium/ext')
 
-        _, err, status = Open3.capture3(
-          RbConfig.ruby, '-I', lib, '-r', 'pathname',
-          '-e', 'require "proscenium"; require "proscenium/builder"; ' \
-                'Proscenium::Builder.reset_config!',
-          chdir: ROOT.to_s
-        )
+        %w[Proscenium::Builder.reset_config! Proscenium::Flyrail::Compiler].each do |call|
+          _, err, status = Open3.capture3(
+            RbConfig.ruby, '-I', lib, '-r', 'pathname',
+            '-e', "require 'proscenium'; #{call}", chdir: ROOT.to_s
+          )
 
-        refute_predicate status, :success?, 'expected the load to fail without a library'
-        assert_match(/Proscenium::Builder::UnsupportedPlatform/, err)
-        assert_match(/no compiled library for this platform/, err)
-        assert_match(/#{Regexp.escape(Gem::Platform.local.to_s)}/, err)
-        # The FFI message this replaces. Its reappearance means the guard stopped running.
-        refute_match(/Could not open library/, err)
+          refute_predicate status, :success?, 'expected the load to fail without a library'
+          assert_match(/Proscenium::Builder::UnsupportedPlatform/, err)
+          assert_match(/no compiled library for this platform/, err)
+          assert_match(/#{Regexp.escape(Gem::Platform.local.to_s)}/, err)
+          refute_match(/Could not open library/, err)
+        end
       end
     end
   end

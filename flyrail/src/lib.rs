@@ -231,18 +231,6 @@ fn differential<'a>(
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "rails")]
-    if env::args().nth(1).as_deref() == Some("check") {
-        let mut args = env::args().skip(2);
-        let config = args.next().ok_or("expected check CONFIG ENTRY...")?;
-        let snapshot = linker::rails::Snapshot::load(config.as_ref())?;
-        let report = linker::rails::split::check::scan(&snapshot, args)?;
-        println!("{}", serde_json::to_string(&report)?);
-        if !report.failures.is_empty() {
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-    #[cfg(feature = "rails")]
     if env::args().nth(1).as_deref() == Some("group") {
         let mut args = env::args().skip(2);
         let config = args.next().ok_or("expected group CONFIG DIR ENTRY...")?;

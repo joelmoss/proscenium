@@ -44,7 +44,7 @@ module Proscenium
       elsif path.start_with?("#{Rails.root}/")
         vpath = path.delete_prefix(Rails.root.to_s)
         [vpath, vpath, path]
-      elsif Proscenium.config.flyrail_library
+      elsif Proscenium.flyrail?
         [path, *Flyrail.resolve(path)]
       else
         [path, *Builder.resolve(path)]
