@@ -1062,6 +1062,10 @@ platform, run `ruby flyrail/package.rb` from this checkout. Install the resultin
 `pkg/` in the app's bundle, require `flyrail`, and set
 `config.proscenium.flyrail_library = Flyrail::LIBRARY`. The app needs no Rust toolchain.
 
+Run `ruby bin/verify-flyrail pkg/flyrail-*-arm64-darwin.gem arm64-darwin` on Apple silicon
+to install and test the archive in a temporary directory. Substitute your platform on Linux
+or Windows. The release workflow runs this check on each supported platform.
+
 To develop the compiler, build the shared library directly:
 
 ```sh

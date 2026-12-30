@@ -1,0 +1,45 @@
+name: Flyrail packages
+on:
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: flyrail-packages-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            platform: arm64-darwin
+          - runner: ubuntu-latest
+            platform: x86_64-linux-gnu
+          - runner: ubuntu-24.04-arm
+            platform: aarch64-linux-gnu
+          - runner: windows-latest
+            platform: x64-mingw-ucrt
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+      - run: rustup default 1.100.1
+      - run: bundle install --jobs 4
+        env:
+          BUNDLE_FROZEN: 'true'
+      - run: ruby flyrail/package.rb
+      - name: Install and exercise the native archive
+        shell: bash
+        env:
+          EXPECTED: ${{ matrix.platform }}
+        run: bundle exec ruby bin/verify-flyrail pkg/flyrail-*-"$EXPECTED".gem "$EXPECTED"

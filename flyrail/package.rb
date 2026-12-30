@@ -13,20 +13,21 @@ metadata = JSON.parse(IO.popen(%w[cargo metadata --format-version 1 --locked --n
 version = metadata.fetch('packages').fetch(0).fetch('version')
 system('cargo', 'build', '--locked', '--release', '--features', 'rails', '--lib',
        '--target-dir', target, exception: true)
-platform = Gem::Platform.local
-library = case platform.os
-          when 'darwin' then 'libflyrail_js.dylib'
-          when 'linux' then 'libflyrail_js.so'
-          when 'mingw', 'mingw32' then 'flyrail_js.dll'
-          else abort "Unsupported platform: #{platform}"
-          end
-if platform.os == 'linux' && !platform.version
-  unless RbConfig::CONFIG['host_os'].include?('gnu')
-    abort 'Expected a glibc Ruby for the Linux GNU package'
-  end
-
-  platform = Gem::Platform.new("#{platform.cpu}-linux-gnu")
-end
+host = Gem::Platform.local
+# RubyGems reports the Darwin kernel version on the build host. Do not pin the gem to it.
+platform, library = case host.os
+                    when 'darwin'
+                      ["#{host.cpu}-darwin", 'libflyrail_js.dylib']
+                    when 'linux'
+                      unless host.version == 'gnu' || RbConfig::CONFIG['host_os'].include?('gnu')
+                        abort 'Expected a glibc Ruby for the Linux GNU package'
+                      end
+                      ["#{host.cpu}-linux-gnu", 'libflyrail_js.so']
+                    when 'mingw', 'mingw32'
+                      [host.to_s, 'flyrail_js.dll']
+                    else
+                      abort "Unsupported platform: #{host}"
+                    end
 
 Dir.mktmpdir('flyrail-gem') do |stage|
   Dir.chdir(stage) do
@@ -49,6 +50,7 @@ Dir.mktmpdir('flyrail-gem') do |stage|
       gem.summary = 'Native Flyrail asset compiler for Proscenium'
       gem.homepage = 'https://github.com/joelmoss/proscenium'
       gem.license = 'MIT'
+      gem.metadata['rubygems_mfa_required'] = 'true'
       gem.required_ruby_version = '>= 3.4.0'
       gem.required_rubygems_version = '>= 3.3.22'
       gem.files = ['LICENSE.txt', 'lib/flyrail.rb', "lib/flyrail/#{library}"]
