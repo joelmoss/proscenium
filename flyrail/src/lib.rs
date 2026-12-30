@@ -17,6 +17,8 @@ mod emit;
 mod flyrail;
 #[cfg(feature = "rails")]
 mod inputs;
+#[cfg(feature = "rails")]
+mod json;
 mod lexer;
 mod linker;
 #[cfg(feature = "rails")]

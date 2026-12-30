@@ -74,8 +74,5 @@ pub(crate) fn compile(root: &Path, inputs: &Inputs) -> Result<String, String> {
         }
     }
     let json = transform(Value::Object(merged)).to_string();
-    Ok(format!(
-        "export default JSON.parse({});",
-        serde_json::to_string(&json).unwrap()
-    ))
+    crate::json::compile(&json).map_err(|e| e.to_string())
 }

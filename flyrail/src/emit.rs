@@ -30,7 +30,44 @@ pub enum Helper {
     Jsx,
     Jsxs,
     Fragment,
+    JsxDev,
+    CreateElement,
 }
+
+/// How to compile the JSX of one module.
+pub struct Jsx {
+    /// The package that provides the runtime.
+    pub source: Cow<'static, str>,
+    /// A comment in the module names the source, so no config file can change it.
+    #[cfg(feature = "rails")]
+    pub pragma: bool,
+    /// Call `jsxDEV`, which reports where each element is written.
+    pub dev: bool,
+    /// The file name to report.
+    pub file: String,
+}
+
+impl Jsx {
+    pub(crate) fn requests(&self, [runtime, create]: [bool; 2]) -> [Option<String>; 2] {
+        let name = if self.dev {
+            "jsx-dev-runtime"
+        } else {
+            "jsx-runtime"
+        };
+        [
+            runtime.then(|| format!("{}/{name}", self.source)),
+            create.then(|| self.source.to_string()),
+        ]
+    }
+}
+
+pub static REACT: Jsx = Jsx {
+    source: Cow::Borrowed("react"),
+    #[cfg(feature = "rails")]
+    pragma: false,
+    dev: false,
+    file: String::new(),
+};
 
 #[cfg(feature = "rails")]
 pub(crate) enum Request<'a> {
@@ -84,7 +121,17 @@ const TEMPLATE_IMPORT: u16 = 8192;
 const ENV_TARGET: u16 = 16384;
 const GROUP: u16 = 32768;
 const COMPUTED: &str = "computed dynamic import needs a known module URL";
-const RUNTIME: [&str; 3] = ["*jsx*", "*jsxs*", "*Fragment*"];
+// In the order of `Helper`. The runtime module exports all of them except the last, which its
+// package exports.
+const HELPERS: [&str; 5] = ["jsx", "jsxs", "Fragment", "jsxDEV", "createElement"];
+const RUNTIME: [&str; 5] = [
+    "*jsx*",
+    "*jsxs*",
+    "*Fragment*",
+    "*jsxDEV*",
+    "*createElement*",
+];
+const CREATE_ELEMENT: usize = Helper::CreateElement as usize;
 
 struct Scope {
     parent: usize,
@@ -126,7 +173,9 @@ pub struct TokenBuffer<'a>(Vec<Token<'a>>);
 pub struct Plan<'a> {
     pub link: Option<Box<Records>>,
     pub native: bool,
-    runtime: Option<String>,
+    pub jsx: &'a Jsx,
+    // The quoted URLs of the runtime module and its package.
+    runtime: [Cow<'static, str>; 2],
     passes: optimize::Passes,
     locals: Vec<optimize::Local>,
     guards: Vec<std::ops::Range<usize>>,
@@ -135,9 +184,9 @@ pub struct Plan<'a> {
     tokens: Vec<Token<'a>>,
     scopes: Vec<Scope>,
     current: usize,
-    helpers: [Cow<'static, str>; 3],
-    aliases: [Option<char>; 3],
-    used: [bool; 3],
+    helpers: [Cow<'static, str>; 5],
+    aliases: [Option<char>; 5],
+    used: [bool; 5],
     direct_eval: bool,
     preserved: HashSet<&'a str>,
     pub bindings: usize,
@@ -155,7 +204,8 @@ impl<'a> Plan<'a> {
         Ok(Self {
             link: None,
             native: false,
-            runtime: None,
+            jsx: &REACT,
+            runtime: ["\"react/jsx-runtime\"", "\"react\""].map(Cow::Borrowed),
             passes: Default::default(),
             locals: Vec::new(),
             guards: Vec::new(),
@@ -173,9 +223,9 @@ impl<'a> Plan<'a> {
                 body: false,
             }],
             current: 0,
-            helpers: ["$jsx", "$jsxs", "$fragment"].map(Cow::Borrowed),
-            aliases: [None; 3],
-            used: [false; 3],
+            helpers: ["$jsx", "$jsxs", "$fragment", "$jsxDEV", "$createElement"].map(Cow::Borrowed),
+            aliases: [None; 5],
+            used: [false; 5],
             direct_eval: false,
             preserved: HashSet::new(),
             bindings: 0,
@@ -236,17 +286,28 @@ impl<'a> Plan<'a> {
         self.tokens.swap(last - 1, last);
     }
 
+    // The requests that JSX adds: the runtime module, and the package for `createElement`.
+    fn implicit_requests(&self) -> [Option<String>; 2] {
+        self.jsx.requests([
+            self.used[..CREATE_ELEMENT].contains(&true),
+            self.used[CREATE_ELEMENT],
+        ])
+    }
+
     pub fn linked(mut self, maps: bool) -> Result<Unit, String> {
         if self.direct_eval {
             return Err("direct eval can access unrewritten import names".into());
         }
+        let implicit = self.implicit_requests();
         let records = self.link.as_mut().unwrap();
         if self.used.contains(&true) {
-            let dep = records.requests.len();
-            records.requests.push("react/jsx-runtime".into());
-            records.runtime = Some(dep);
-            for (i, name) in ["jsx", "jsxs", "Fragment"].iter().enumerate() {
+            let first = records.requests.len();
+            records.requests.extend(implicit.into_iter().flatten());
+            records.runtime = Some(first);
+            for (i, name) in HELPERS.iter().enumerate() {
                 if self.used[i] {
+                    let last = records.requests.len() - 1;
+                    let dep = if i == CREATE_ELEMENT { last } else { first };
                     let import = Export::Named(dep, name.to_string());
                     records.imports.insert(RUNTIME[i].into(), import);
                 }
@@ -347,10 +408,11 @@ impl<'a> Plan<'a> {
         mut resolve: impl FnMut(Request<'_>) -> Result<String, String>,
         locations: Option<&mut Vec<[usize; 2]>>,
     ) -> Result<String, String> {
-        if self.used.contains(&true) {
-            self.runtime = Some(
-                serde_json::to_string(&resolve(Request::Literal("react/jsx-runtime"))?).unwrap(),
-            );
+        for (i, request) in self.implicit_requests().into_iter().enumerate() {
+            if let Some(request) = request {
+                let url = resolve(Request::Literal(&request))?;
+                self.runtime[i] = serde_json::to_string(&url).unwrap().into();
+            }
         }
         for i in 0..self.tokens.len() {
             let t = &self.tokens[i];
@@ -846,21 +908,24 @@ impl<'a> Plan<'a> {
         classes: &mut [Class],
     ) -> String {
         let mut out = String::with_capacity(self.source.len() + 128);
-        if self.link.is_none() && self.used.contains(&true) {
+        for (group, url) in [0..CREATE_ELEMENT, CREATE_ELEMENT..HELPERS.len()]
+            .into_iter()
+            .zip(&self.runtime)
+        {
+            if self.link.is_some() || !self.used[group.clone()].contains(&true) {
+                continue;
+            }
             out.push_str("import {");
-            for (i, name) in ["jsx", "jsxs", "Fragment"].iter().enumerate() {
-                if !self.used[i] {
-                    continue;
-                }
+            for i in group.filter(|&i| self.used[i]) {
                 if !out.ends_with('{') {
                     out.push_str(if compact { "," } else { ", " });
                 }
-                out.push_str(name);
+                out.push_str(HELPERS[i]);
                 out.push_str(" as ");
                 self.helper(&mut out, i, compact);
             }
             out.push_str(if compact { "}from" } else { "} from " });
-            out.push_str(self.runtime.as_deref().unwrap_or("\"react/jsx-runtime\""));
+            out.push_str(url);
             out.push_str(if compact { ";" } else { ";\n" });
         }
         let mut boundaries = self

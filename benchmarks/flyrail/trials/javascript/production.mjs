@@ -26,11 +26,13 @@ const host = buildSync({ stdin: { resolveDir: import.meta.dirname, contents: `
   import {createRoot} from 'react-dom/client'
   import {flushSync} from 'react-dom'
   import * as runtime from 'react/jsx-runtime'
+  import * as dev from 'react/jsx-dev-runtime'
+  globalThis.dev = dev
   globalThis.ui = { runtime, render(elements) {
     const root = createRoot(document.querySelector('main'))
     flushSync(() => root.render(elements))
   } }` }, bundle: true, minify: true, write: false,
-  define: { 'process.env.NODE_ENV': '"production"' } }).outputFiles[0].contents
+  define: { 'process.env.NODE_ENV': parity ? '"development"' : '"production"' } }).outputFiles[0].contents
 
 function generate(root, count) {
   const put = (path, source) => writeFileSync(join(root, path), source)
@@ -39,6 +41,7 @@ function generate(root, count) {
   put('app/views/pages/index.html.erb', `<!doctype html><html><head><title>Catalog</title>
     <script src="/host.js"></script><%= include_assets %></head><body><main></main></body></html>`)
   put('app/runtime.js', 'export const jsx = ui.runtime.jsx, jsxs = ui.runtime.jsxs')
+  if (parity) put('app/dev-runtime.js', 'export const {jsxDEV, Fragment} = globalThis.dev')
   put('app/catalog/index.css', 'main { display: grid; grid-template-columns: repeat(4, 1fr) }')
   put('app/catalog/details.js', 'export const details = id => `Details for ${id}`')
   const rows = Array.from({ length: count }, (_, i) => i)

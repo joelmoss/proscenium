@@ -43,6 +43,7 @@ if backend == 'flyrail'
   )
 end
 config.aliases = { 'react/jsx-runtime' => '/app/runtime.js' }
+config.aliases['react/jsx-dev-runtime'] = '/app/dev-runtime.js' if Rails.env.development?
 config.precompile = Dir.glob('./app/*/index.{js,css}', base: app.config.root).to_set
 app.initialize!
 app.routes.draw { get '/:page', to: 'flyrail/pages#index', constraints: { page: /catalog|board/ } }

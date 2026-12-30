@@ -13,6 +13,7 @@ pub(crate) struct Cache(Mutex<HashMap<PathBuf, Arc<Node>>>);
 
 struct Node {
     inputs: Inputs,
+    jsx: Option<crate::emit::Jsx>,
     css: Option<Style>,
     imports: Vec<String>,
 }
@@ -25,16 +26,27 @@ impl Cache {
     // Cache parsed requests, not their resolution. A newly added file can shadow the old
     // target without changing the importer. Never hold the graph lock over filesystem I/O.
     // A stylesheet is compiled again the first time that its origins are wanted.
-    fn node(&self, project: &Project<'_>, file: &Path, maps: bool) -> Result<Arc<Node>, String> {
+    fn node(
+        &self,
+        project: &Project<'_>,
+        source: &Source,
+        file: &Path,
+        maps: bool,
+    ) -> Result<Arc<Node>, String> {
         let cached = self.0.lock().unwrap().get(file).cloned();
         if let Some(node) = cached
             && (!maps || node.css.as_ref().is_none_or(Style::is_traced))
             && node.inputs.fresh()
+            && node
+                .jsx
+                .as_ref()
+                .is_none_or(|jsx| project.jsx_unchanged(source, jsx))
         {
             return Ok(node);
         }
         let inputs = Inputs::recording();
         let mut imports = Vec::new();
+        let mut jsx = None;
         let css = if is_css(file) {
             let trace = if maps {
                 Trace::Origins
@@ -44,11 +56,12 @@ impl Cache {
             Some(project.style(file, &inputs, trace)?.2)
         } else {
             let (input, _) = project.read(file, &inputs)?;
-            let jsx = input.path.ends_with(".jsx");
-            for edge in flyrail::parse(&input.source, jsx)? {
+            jsx = project.jsx(source, &input)?;
+            for edge in flyrail::stylesheet_edges(&input.source, jsx.as_ref())? {
                 if edge.kind == "static"
-                    && !project.external(&edge.path)
                     && edge.path != "proscenium/i18n"
+                    // Compiling the module itself reports a rejected import.
+                    && matches!(project.browser_url(file, &edge.path), Ok(None))
                 {
                     imports.push(edge.path.into_owned());
                 }
@@ -57,6 +70,7 @@ impl Cache {
         };
         let node = Arc::new(Node {
             inputs,
+            jsx,
             css,
             imports,
         });
@@ -101,10 +115,12 @@ impl Project<'_> {
             if !seen.insert(source.clone()) {
                 continue;
             }
-            let Source::File(file) = source else { continue };
-            let node = cache.node(self, &file, maps)?;
+            let Source::File(file) = &source else {
+                continue;
+            };
+            let node = cache.node(self, &source, file, maps)?;
             for request in node.imports.iter().rev() {
-                stack.push(Source::File(self.locate(&file, request)?));
+                stack.push(self.target(file, request)?);
             }
             if node.css.is_some() {
                 nodes.push(node);

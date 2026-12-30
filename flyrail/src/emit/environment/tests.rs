@@ -19,7 +19,7 @@ fn native(source: &str) -> Result<String, String> {
         vars: &vars,
         precompiled: true,
     };
-    let jsx = source.contains("/>");
+    let jsx = source.contains("/>").then_some(&crate::emit::REACT);
     flyrail::native(source, jsx, environment, |_| Ok("x".into()), None)
 }
 

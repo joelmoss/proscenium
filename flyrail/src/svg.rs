@@ -14,6 +14,12 @@ pub(crate) fn component(source: &str) -> Result<String, String> {
     Ok(out)
 }
 
+// The markup as a string, for an importer that does not render components.
+pub(crate) fn text(source: &str) -> String {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    format!("export default {};", quote(source))
+}
+
 fn quote(value: &str) -> String {
     serde_json::to_string(value).unwrap()
 }

@@ -278,6 +278,34 @@ fn grouped_modules_start_a_new_style_element_for_an_external_import() {
 }
 
 #[test]
+fn runtime_styles_precede_explicit_imports_and_follow_config_edits() {
+    let dir = Dir::new(
+        "runtime-css",
+        &[
+            ("view.jsx", "import './view.css'; export default <p/>"),
+            ("view.css", ".view{color:red}"),
+            ("node_modules/react/jsx-runtime.js", "import './first.css'"),
+            ("node_modules/react/first.css", ".first{color:blue}"),
+            ("node_modules/other/jsx-runtime.js", "import './other.css'"),
+            ("node_modules/other/other.css", ".other{color:green}"),
+        ],
+    );
+    let snap = snapshot(&dir, false);
+    assert_eq!(
+        plain(&snap, "/view.jsx"),
+        ".first{color:blue}\n.view{color:red}\n"
+    );
+    dir.write(
+        "jsconfig.json",
+        r#"{"compilerOptions":{"jsxImportSource":"other"}}"#,
+    );
+    assert_eq!(
+        plain(&snap, "/view.jsx"),
+        ".other{color:green}\n.view{color:red}\n"
+    );
+}
+
+#[test]
 fn a_module_without_styles_has_an_empty_revision() {
     let dir = Dir::new("no-styles", &[("index.js", "export default 1;")]);
     let sheet = mapped(&snapshot(&dir, false), "/index.js", true);

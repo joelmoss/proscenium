@@ -72,6 +72,7 @@ module Proscenium
       JSON.generate(root: Rails.root.to_s, project_root: project, gems: BundledGems.paths,
                     contexts: Contexts::Map.config(project, generation).fetch(:DependencyContexts),
                     environment:, conditions: [environment], env_vars:, precompiled:,
+                    jsx_dev: Rails.env.development?,
                     relative_modules: Rails.env.production?,
                     source_maps: Rails.env.production? && Proscenium.config.flyrail_source_maps,
                     signing_key: Rails.env.production? ? nil : key,

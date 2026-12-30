@@ -3,6 +3,8 @@
 pub(crate) mod check;
 pub(crate) mod group;
 pub(super) mod sheets;
+#[cfg(test)]
+mod tests;
 mod versions;
 use super::{Project, Snapshot, flyrail};
 use crate::emit::Request;
@@ -21,6 +23,38 @@ fn url(logical: &str) -> Result<String, String> {
 }
 
 const LOCALES: &str = "/@proscenium/i18n";
+// Precedes the logical path of an SVG whose module exports its markup, not a component.
+const SVG_TEXT: &str = "/@proscenium/svg-text";
+
+fn is_remote(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("//")
+}
+
+// The path of a URL reference, and its query and fragment.
+fn split_url(url: &str) -> (&str, &str) {
+    url.split_at(url.find(['?', '#']).unwrap_or(url.len()))
+}
+
+fn is_rjs(url: &str) -> bool {
+    split_url(url).0.ends_with(".rjs")
+}
+
+fn has_extension(file: &Path, extension: &str) -> bool {
+    file.extension().is_some_and(|ext| ext == extension)
+}
+
+// A directory name can hold characters that would end or change the path of a URL.
+fn encode_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for char in segment.chars() {
+        if matches!(char, '%' | '?' | '#' | '\\') || char.is_ascii_control() {
+            write!(encoded, "%{:02X}", char as u32).unwrap();
+        } else {
+            encoded.push(char);
+        }
+    }
+    encoded
+}
 
 // Bun's test file names. A template that spells out the marker, like `./${name}.test.js`, asks
 // for test files, so only the part it leaves open is checked.
@@ -33,8 +67,11 @@ fn implicit_test(open: &str, suffix: &str) -> bool {
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
-enum Source {
+pub(super) enum Source {
+    // An SVG file is a React component.
     File(PathBuf),
+    // The same file can be both, so each has its own identity, URL and cache entry.
+    SvgText(PathBuf),
     Locales,
 }
 
@@ -89,32 +126,128 @@ impl Project<'_> {
         Ok(format!("/_flyrail/{tag:x}{}", &path["/_flyrail".len()..]))
     }
 
-    fn logical(&self, source: &Source) -> Result<String, String> {
+    pub(super) fn logical(&self, source: &Source) -> Result<String, String> {
         match source {
             Source::File(path) => Ok(self.identity(path)?.1),
+            Source::SvgText(path) => Ok(format!("{SVG_TEXT}{}", self.identity(path)?.1)),
             Source::Locales => Ok(LOCALES.into()),
         }
     }
 
-    fn entry(&self, entry: &str) -> Result<Source, String> {
-        if entry.trim_start_matches('/') == &LOCALES[1..] {
+    pub(super) fn entry(&self, entry: &str) -> Result<Source, String> {
+        let entry = format!("/{}", entry.trim_start_matches('/'));
+        if entry == LOCALES {
             return Ok(Source::Locales);
         }
-        self.locate(
-            &self.config.root,
-            &format!("/{}", entry.trim_start_matches('/')),
-        )
-        .map(Source::File)
+        if let Some(path) = entry.strip_prefix(SVG_TEXT)
+            && path.starts_with('/')
+            && path.ends_with(".svg")
+        {
+            return self.locate(&self.config.root, path).map(Source::SvgText);
+        }
+        self.locate(&self.config.root, &entry).map(Source::File)
+    }
+
+    // Resolves an import that is compiled. The importer decides what an SVG file exports.
+    pub(super) fn target(&self, importer: &Path, request: &str) -> Result<Source, String> {
+        let path = self.locate(importer, request)?;
+        if has_extension(&path, "svg") && !has_extension(importer, "jsx") {
+            return Ok(Source::SvgText(path));
+        }
+        Ok(Source::File(path))
+    }
+
+    // Follows an alias as `find` does. Relative requests have none.
+    fn aliased<'a>(&'a self, request: &'a str) -> &'a str {
+        let request = request.strip_prefix("unbundle:").unwrap_or(request);
+        if request.starts_with("./") || request.starts_with("../") {
+            return request;
+        }
+        let target = self
+            .config
+            .aliases
+            .get(request)
+            .map_or(request, String::as_str);
+        target.strip_prefix("unbundle:").unwrap_or(target)
+    }
+
+    // A component has to be compiled, and a build never uses the network.
+    pub(super) fn reject_remote_svg(&self, importer: &Path, request: &str) -> Result<(), String> {
+        let url = self.aliased(request);
+        let path = split_url(url).0;
+        if !is_remote(url) || !path.ends_with(".svg") || !has_extension(importer, "jsx") {
+            return Ok(());
+        }
+        let name = path.rsplit('/').next().unwrap();
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+        let name = if name != ".svg" && name.chars().all(plain) {
+            name
+        } else {
+            "icon.svg"
+        };
+        Err(format!(
+            "cannot import a remote SVG from JSX: {url}. Download it into your app, for example \
+             to app/icons/{name}, and import that file: import Icon from '/app/icons/{name}'"
+        ))
+    }
+
+    // The URL of an import that the browser loads as it is, or `None` for one that is compiled.
+    pub(super) fn browser_url(
+        &self,
+        importer: &Path,
+        request: &str,
+    ) -> Result<Option<String>, String> {
+        self.reject_remote_svg(importer, request)?;
+        let target = self.aliased(request);
+        if is_rjs(target) {
+            if target.starts_with('/') || is_remote(target) {
+                return Ok(Some(target.to_owned()));
+            }
+            if target.starts_with("./") || target.starts_with("../") {
+                return self.route(importer, target).map(Some);
+            }
+        }
+        if !self.external(request) {
+            return Ok(None);
+        }
+        if request.starts_with("./") || request.starts_with("../") {
+            return Err(format!("external must use a root URL: {request}"));
+        }
+        Ok(Some(request.to_owned()))
+    }
+
+    // Rails renders these, so there is no file to resolve. The compiled importer is served from
+    // another directory, so a relative route has to be resolved against its logical path.
+    fn route(&self, importer: &Path, request: &str) -> Result<String, String> {
+        let (path, rest) = split_url(request);
+        // Browsers read `//` and `\` as the start of a host, and drop control characters.
+        if path.contains("//") || path.contains('\\') || path.chars().any(char::is_control) {
+            return Err(format!("unsupported RJS route: {request}"));
+        }
+        let logical = self.identity(importer)?.1;
+        let (dir, _) = logical.rsplit_once('/').unwrap();
+        let mut segments: Vec<_> = dir.split('/').skip(1).map(encode_segment).collect();
+        for part in path.split('/') {
+            match part {
+                "." => {}
+                // Like a browser, stop at the root.
+                ".." => {
+                    segments.pop();
+                }
+                _ => segments.push(part.to_owned()),
+            }
+        }
+        let url = format!("/{}{rest}", segments.join("/"));
+        // An alias can also name the logical path that a relative request resolves to.
+        let alias = self.aliased(&url);
+        if is_rjs(alias) && (alias.starts_with('/') || is_remote(alias)) {
+            return Ok(alias.to_owned());
+        }
+        Ok(url)
     }
 
     pub(super) fn external(&self, request: &str) -> bool {
-        if request.starts_with("https://")
-            || request.starts_with("http://")
-            || request.starts_with("//")
-        {
-            return true;
-        }
-        if request.starts_with('/') && request.split(['?', '#']).next().unwrap().ends_with(".rjs") {
+        if is_remote(request) || (request.starts_with('/') && is_rjs(request)) {
             return true;
         }
         self.config.external.iter().any(|pattern| {
@@ -141,20 +274,21 @@ impl Project<'_> {
         suffix: &str,
         mut enqueue: impl FnMut(Source),
     ) -> Result<String, String> {
-        if !prefix.ends_with('/')
-            || prefix == "/"
-            || (matches!(prefix, "./" | "../") && !suffix.starts_with('/'))
+        let (directory, stem) = prefix.split_at(prefix.rfind('/').map_or(0, |i| i + 1));
+        if directory.is_empty()
+            || directory == "/"
+            || (stem.is_empty() && matches!(directory, "./" | "../") && !suffix.starts_with('/'))
             || prefix.contains(['\\', '#', '?'])
             || suffix.contains(['\\', '#', '?'])
-            || ![".js", ".mjs", ".jsx", ".css"]
+            || ![".js", ".mjs", ".jsx", ".css", ".json"]
                 .iter()
                 .any(|ext| suffix.ends_with(ext))
         {
             return Err("computed dynamic import needs a fixed directory and suffix".into());
         }
-        let dir = if prefix.starts_with("./") || prefix.starts_with("../") {
-            file.parent().unwrap().join(prefix)
-        } else if let Some(relative) = prefix.strip_prefix('/') {
+        let dir = if directory.starts_with("./") || directory.starts_with("../") {
+            file.parent().unwrap().join(directory)
+        } else if let Some(relative) = directory.strip_prefix('/') {
             self.config.root.join(relative)
         } else {
             return Err("computed dynamic import needs a relative or app-root directory".into());
@@ -172,7 +306,9 @@ impl Project<'_> {
                 }
                 let kind = entry.file_type().map_err(|e| e.to_string())?;
                 if kind.is_dir() {
-                    pending.push(entry.path());
+                    if stem.is_empty() {
+                        pending.push(entry.path());
+                    }
                 } else if kind.is_file() {
                     let path = entry.path();
                     let rel = path
@@ -181,10 +317,11 @@ impl Project<'_> {
                         .to_str()
                         .ok_or("non-UTF8 asset path")?
                         .replace(std::path::MAIN_SEPARATOR, "/");
-                    if let Some(open) = rel.strip_suffix(suffix)
-                        && !implicit_test(open, suffix)
+                    if let Some(name) = rel.strip_suffix(suffix)
+                        && name.starts_with(stem)
+                        && (name == stem || !implicit_test(name, suffix))
                     {
-                        keys.push(format!("{prefix}{rel}"));
+                        keys.push(format!("{directory}{rel}"));
                     }
                 }
             }
@@ -195,9 +332,9 @@ impl Project<'_> {
         keys.sort_unstable();
         let mut dispatch = String::from("(k=>{switch(k){");
         for key in keys {
-            let path = self.locate(file, &key)?;
-            let target = self.module_url(&self.identity(&path)?.1)?;
-            enqueue(Source::File(path));
+            let source = self.target(file, &key)?;
+            let target = self.module_url(&self.logical(&source)?)?;
+            enqueue(source);
             write!(
                 dispatch,
                 "case {}:return import({});",
@@ -210,7 +347,7 @@ impl Project<'_> {
         Ok(dispatch)
     }
 
-    fn input(
+    pub(super) fn input(
         &self,
         source: &Source,
         inputs: &crate::inputs::Inputs,
@@ -223,6 +360,18 @@ impl Project<'_> {
                 },
                 None,
             )),
+            Source::SvgText(file) => {
+                inputs.resolved(file);
+                let text =
+                    fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+                Ok((
+                    crate::Input {
+                        path: self.logical(source)?,
+                        source: crate::svg::text(&text),
+                    },
+                    None,
+                ))
+            }
             Source::File(file) => self.read(file, inputs),
         }
     }
@@ -296,9 +445,10 @@ impl Project<'_> {
         let Source::File(file) = source else {
             return Ok(input.source.clone());
         };
+        let jsx = self.jsx(source, input)?;
         flyrail::native(
             &input.source,
-            input.path.ends_with(".jsx"),
+            jsx.as_ref(),
             self.config.environment(),
             |request| self.resolve_request(file, request, &mut enqueue, &mut requests),
             locations,
@@ -329,20 +479,17 @@ impl Project<'_> {
             enqueue(Source::Locales);
             return self.module_url(LOCALES);
         }
-        if self.external(request) {
-            if request.starts_with("./") || request.starts_with("../") {
-                return Err(format!("external must use a root URL: {request}"));
-            }
-            return Ok(request.to_owned());
+        if let Some(url) = self.browser_url(file, request)? {
+            return Ok(url);
         }
         if let Some(list) = requests {
             list.push(request.into());
         }
-        let path = self
-            .locate(file, request)
+        let source = self
+            .target(file, request)
             .map_err(|e| format!("{request}: {e}"))?;
-        let specifier = self.module_url(&self.identity(&path)?.1)?;
-        enqueue(Source::File(path));
+        let specifier = self.module_url(&self.logical(&source)?)?;
+        enqueue(source);
         Ok(specifier)
     }
 }

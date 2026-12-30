@@ -1,4 +1,5 @@
 //! Opt-in file trial. Resolve each edge once, before the ordinary static linker sees it.
+mod jsx;
 pub(crate) mod split;
 use super::{Input, Unit, assemble_ordered, flyrail};
 use crate::{contexts::Contexts, emit::Environment, inputs::Inputs, styles};
@@ -28,6 +29,8 @@ struct Config {
     env_vars: BTreeMap<String, String>,
     #[serde(default)]
     precompiled: bool,
+    #[serde(default)]
+    jsx_dev: bool,
     #[serde(default)]
     project_root: PathBuf,
     #[serde(default)]
@@ -67,12 +70,13 @@ struct Project<'a> {
     config: &'a Config,
     contexts: &'a Contexts,
     resolver: Resolver,
+    import_sources: jsx::ImportSources,
 }
 
 struct Asset {
     input: Input,
     unit: Unit,
-    deps: Vec<PathBuf>,
+    deps: Vec<split::Source>,
     css: Option<String>,
 }
 
@@ -128,6 +132,7 @@ impl Snapshot {
             config: &self.config,
             contexts: &self.contexts,
             resolver,
+            import_sources: Default::default(),
         })
     }
 }
@@ -323,14 +328,7 @@ impl Project<'_> {
         let source = fs::read_to_string(&file).map_err(|e| format!("{path}: {e}"))?;
         let source = match file.extension().and_then(|ext| ext.to_str()) {
             Some("svg") => crate::svg::component(&source).map_err(|e| format!("{path}: {e}"))?,
-            Some("json") => {
-                // Validate without converting numbers or reordering keys. A JS object literal
-                // would give "__proto__" special semantics that JSON does not have.
-                serde_json::from_str::<serde::de::IgnoredAny>(&source)
-                    .map_err(|e| format!("{path}: {e}"))?;
-                let text = serde_json::to_string(&source).unwrap();
-                format!("export default JSON.parse({text});")
-            }
+            Some("json") => crate::json::compile(&source).map_err(|e| format!("{path}: {e}"))?,
             Some("js" | "jsx" | "mjs") => source,
             _ => return Err(format!("unsupported asset: {path}")),
         };
@@ -352,11 +350,13 @@ impl Project<'_> {
         Ok((path, js, style))
     }
 
-    fn load_asset(&self, file: PathBuf) -> Result<Asset, String> {
-        let (Input { path, source }, css) = self.read(&file, &Default::default())?;
+    fn load_asset(&self, asset: split::Source) -> Result<Asset, String> {
+        let (input, css) = self.input(&asset, &Default::default())?;
+        let jsx = self.jsx(&asset, &input)?;
+        let Input { path, source } = input;
         let mut unit = flyrail::link_group(
             &source,
-            path.ends_with(".jsx"),
+            jsx.as_ref(),
             Some(self.config.environment()),
             path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".jsx"),
             |_| Err("only static ES module dependencies can be bundled".into()),
@@ -364,10 +364,14 @@ impl Project<'_> {
         .map_err(|e| format!("{path}: {e}"))?;
         let mut deps = Vec::with_capacity(unit.records.requests.len());
         for request in &mut unit.records.requests {
+            let split::Source::File(file) = &asset else {
+                unreachable!("generated modules have no imports")
+            };
             let resolved = self
-                .locate(&file, request)
+                .reject_remote_svg(file, request)
+                .and_then(|()| self.target(file, request))
                 .map_err(|e| format!("{path}: {request}: {e}"))?;
-            *request = self.identity(&resolved)?.1;
+            *request = self.logical(&resolved)?;
             deps.push(resolved);
         }
         Ok(Asset {
@@ -421,10 +425,7 @@ pub(crate) fn build(config: &Path, entry: &str, output: &Path) -> Result<(), Box
     }
     let snapshot = Snapshot::load(config)?;
     let project = snapshot.project()?;
-    let entry = project.locate(
-        &project.config.root,
-        &format!("/{}", entry.trim_start_matches('/')),
-    )?;
+    let entry = project.entry(entry)?;
     let mut seen = HashSet::from([entry.clone()]);
     // Breadth-first discovery gives a shortest importer chain even through cycles.
     let mut pending = vec![(entry, None::<usize>)];

@@ -547,7 +547,7 @@ mod tests {
     fn disabled_maps_do_not_change_code() {
         let source = "export const read = input => ({ input });";
         let link =
-            |maps| flyrail::link_group(source, false, None, maps, |_| unreachable!()).unwrap();
+            |maps| flyrail::link_group(source, None, None, maps, |_| unreachable!()).unwrap();
         let (mapped, plain) = (link(true), link(false));
         assert_eq!(mapped.body, plain.body);
         assert!(!mapped.locations.is_empty());

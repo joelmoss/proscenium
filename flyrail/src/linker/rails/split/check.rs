@@ -45,16 +45,16 @@ impl Project<'_> {
         problems: &mut Vec<String>,
     ) -> Result<(), String> {
         let Source::File(file) = source else {
-            return crate::locales::compile(&self.config.root, &Default::default()).map(|_| ());
+            return self.input(source, &Default::default()).map(|_| ());
         };
         let (input, css) = self.read(file, &Default::default())?;
         if css.is_some() {
             return Ok(());
         }
-        let jsx = input.path.ends_with(".jsx");
+        let jsx = self.jsx(source, &input)?;
         let result = flyrail::native(
             &input.source,
-            jsx,
+            jsx.as_ref(),
             self.config.environment(),
             |request| {
                 self.resolve_request(file, request, &mut enqueue, &mut None)
@@ -69,7 +69,7 @@ impl Project<'_> {
         if let Err(error) = result {
             // A binding error (e.g. free require) can stop native emission before it visits
             // any dependencies. Recover independently parseable literal ESM edges only.
-            if let Ok(edges) = flyrail::parse(&input.source, jsx) {
+            if let Ok(edges) = flyrail::parse(&input.source, jsx.is_some()) {
                 for edge in edges {
                     if matches!(edge.kind, "static" | "dynamic")
                         && let Err(issue) = self.resolve_request(

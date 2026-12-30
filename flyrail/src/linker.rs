@@ -30,6 +30,7 @@ pub struct Records {
     pub isolated: bool,
     pub functions: Vec<String>,
     pub anonymous_function: bool,
+    // The first request that JSX adds. No written request follows it.
     pub runtime: Option<usize>,
     pub removable: Vec<Range<usize>>,
     pub classes: Vec<Class>,
@@ -408,7 +409,7 @@ fn assemble_ordered<'a>(
         let module = &graph[id];
         stack.extend(module.deps.iter().rev().map(|&d| (d, false)));
         if let Some(runtime) = module.unit.records.runtime {
-            stack.push((module.deps[runtime], false));
+            stack.extend(module.deps[runtime..].iter().rev().map(|&d| (d, false)));
         }
     }
     phase!(graph_clock, GRAPH);

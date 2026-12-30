@@ -1,7 +1,9 @@
 //! A closed static region can use the scope linker. Everything outside it keeps its native URL.
 use super::{Script, Snapshot, Source};
 use crate::{
-    Input, flyrail,
+    Input,
+    emit::Jsx,
+    flyrail,
     linker::{Binding, Records, Sites, Unit, assemble_ordered},
 };
 use std::{
@@ -17,6 +19,7 @@ pub(crate) struct Cache {
 
 struct Cached {
     unit: Option<crate::linker::Unit>,
+    jsx: Option<Jsx>,
     native: Option<String>,
     inputs: crate::inputs::Inputs,
     locations: Vec<[usize; 2]>,
@@ -41,6 +44,10 @@ impl Cache {
     ) -> Option<String> {
         if let Some(old) = self.modules.get_mut(source)
             && old.inputs.fresh()
+            && old
+                .jsx
+                .as_ref()
+                .is_none_or(|jsx| project.jsx_unchanged(source, jsx))
             && old.requests.len() == old.deps.len()
             && old
                 .requests
@@ -48,8 +55,8 @@ impl Cache {
                 .zip(&old.deps)
                 .all(|(request, dep)| match (source, dep) {
                     (_, Source::Locales) => request == "proscenium/i18n",
-                    (Source::File(file), Source::File(path)) => {
-                        !request.is_empty() && project.locate(file, request).as_ref() == Ok(path)
+                    (Source::File(file), dep) => {
+                        !request.is_empty() && project.target(file, request).as_ref() == Ok(dep)
                     }
                     _ => false,
                 })
@@ -74,6 +81,7 @@ impl Cache {
         }
         let inputs = crate::inputs::Inputs::recording();
         let (input, css) = project.input(source, &inputs)?;
+        let jsx = project.jsx(source, &input)?;
         let maps = project.config.source_maps && source.authored();
         let mut locations = Vec::new();
         let mut requests = Vec::new();
@@ -82,20 +90,20 @@ impl Cache {
         let mut lazy_urls = Vec::new();
         let mut unit = flyrail::link_group(
             &input.source,
-            input.path.ends_with(".jsx"),
+            jsx.as_ref(),
             Some(project.config.environment()),
             maps,
             |request| {
                 let Source::File(file) = source else {
                     return Err("expected a file for a dynamic import".into());
                 };
-                if project.external(request) || request == "proscenium/i18n" {
+                if request == "proscenium/i18n" || project.browser_url(file, request)?.is_some() {
                     return Err("use the native resolver".into());
                 }
-                let path = project.locate(file, request)?;
-                let url = project.module_url(&project.identity(&path)?.1)?;
+                let dep = project.target(file, request)?;
+                let url = project.module_url(&project.logical(&dep)?)?;
                 requests.push(request.to_owned());
-                deps.push(Source::File(path));
+                deps.push(dep);
                 lazy_urls.push(url.clone());
                 Ok(url)
             },
@@ -103,11 +111,11 @@ impl Cache {
         .ok()
         .filter(|unit| {
             !unit.records.isolated
-                && unit
-                    .records
-                    .requests
-                    .iter()
-                    .all(|s| s != "proscenium/i18n" && !project.external(s))
+                && unit.records.requests.iter().all(|request| {
+                    request != "proscenium/i18n"
+                        && matches!(source, Source::File(file)
+                            if matches!(project.browser_url(file, request), Ok(None)))
+                })
         });
         let eligible = unit.is_some();
         // Only commit speculative edges if the whole module can be linked. A native fallback
@@ -124,14 +132,11 @@ impl Cache {
         let code = if let Some(unit) = &mut unit {
             if let Source::File(file) = source {
                 for request in &mut unit.records.requests {
-                    let path = project
-                        .locate(file, request)
+                    let dep = project
+                        .target(file, request)
                         .map_err(|e| format!("{}: {request}: {e}", input.path))?;
-                    requests.push(std::mem::replace(
-                        request,
-                        project.module_url(&project.identity(&path)?.1)?,
-                    ));
-                    let dep = Source::File(path);
+                    let url = project.module_url(&project.logical(&dep)?)?;
+                    requests.push(std::mem::replace(request, url));
                     deps.push(dep.clone());
                     enqueue(dep);
                 }
@@ -164,6 +169,7 @@ impl Cache {
                 }),
                 runtime: unit.as_ref().and_then(|u| u.records.runtime),
                 unit,
+                jsx,
                 native: None,
                 inputs,
                 raw: if locations.is_empty() {
@@ -230,9 +236,9 @@ fn region(nodes: &[Node], root: usize, entries: &HashSet<usize>) -> Option<Regio
         }
         stack.push((id, true));
         stack.extend(nodes[id].deps.iter().rev().map(|&dep| (dep, false)));
-        // The implicit JSX import evaluates first even though it occupies the last request slot.
+        // The implicit JSX imports evaluate first even though they occupy the last request slots.
         if let Some(runtime) = nodes[id].runtime {
-            stack.push((nodes[id].deps[runtime], false));
+            stack.extend(nodes[id].deps[runtime..].iter().rev().map(|&d| (d, false)));
         }
     }
     if order.len() == 1 {
@@ -352,7 +358,7 @@ fn link(
         let original = cache.modules.get_mut(&node.file).unwrap();
         let unit = if let Some(css) = sheets.remove(&id) {
             input.source.insert_str(0, &style(&css));
-            flyrail::link_group(&input.source, false, None, false, |_| {
+            flyrail::link_group(&input.source, None, None, false, |_| {
                 Err("unexpected dynamic import in stylesheet facade".into())
             })?
         } else if let Some(unit) = original.unit.take() {
@@ -362,7 +368,7 @@ fn link(
             let mut urls = original.lazy_urls.iter();
             let mut unit = flyrail::link_group(
                 &input.source,
-                input.path.ends_with(".jsx.mjs"),
+                original.jsx.as_ref(),
                 Some(config.environment()),
                 config.source_maps && node.file.authored(),
                 |_| Ok(urls.next().unwrap().clone()),

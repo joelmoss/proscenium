@@ -138,14 +138,41 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    // The line and column of `offset`, from one, in UTF-16 units. Elements start in source order,
+    // so each call continues from the last one.
+    fn position(&mut self, offset: usize) -> (u32, u32) {
+        let (from, mut line, mut column) = self.position;
+        let mut chars = self.lex.source[from..offset].chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                continue;
+            }
+            if LINE_ENDS.contains(&c) {
+                line += 1;
+                column = 1;
+            } else {
+                column += c.len_utf16() as u32;
+            }
+        }
+        self.position = (offset, line, column);
+        (line, column)
+    }
+
     pub(super) fn element(&mut self, offset: usize, gap: &'a str) -> Result<()> {
+        let dev = self.jsx.filter(|jsx| jsx.dev);
+        let position = dev.map(|jsx| (jsx, self.position(offset)));
         self.lex.token = "";
         self.lex.skip_trivia()?;
         let name_at = self.lex.size - self.lex.rest.len();
         let name = self.jsx_name(true)?;
         let call = self.lex.mark();
         if let Some(plan) = &mut self.lex.plan {
-            plan.push(Text::Runtime(Helper::Jsx), gap, offset);
+            let helper = if dev.is_some() {
+                Helper::JsxDev
+            } else {
+                Helper::Jsx
+            };
+            plan.push(Text::Runtime(helper), gap, offset);
             plan.generated("(", offset);
             if name.is_empty() {
                 plan.push(Text::Runtime(Helper::Fragment), "", offset);
@@ -169,6 +196,7 @@ impl<'a> Parser<'a> {
         let mut props = false;
         let mut key = None;
         let mut spread = false;
+        let mut create = false;
         let closed = loop {
             self.lex.skip_trivia()?;
             let at = self.lex.size - self.lex.rest.len();
@@ -196,6 +224,11 @@ impl<'a> Parser<'a> {
             // In React 18 the config key takes precedence over the separate key argument.
             // Keep a key following a spread in the config so the last written value wins.
             let separate = attr == "key" && !spread;
+            // jsxDEV warns about any key in the config, as if it came from the spread. Like other
+            // compilers, call createElement instead, unless there is a separate key as well.
+            if attr == "key" && spread && dev.is_some() && key.is_none() {
+                create = true;
+            }
             let start = self.lex.mark();
             if separate {
                 if key.is_some() {
@@ -287,7 +320,12 @@ impl<'a> Parser<'a> {
                 }
                 None
             };
-            if children == 0 {
+            if create {
+                if children == 0 {
+                    self.emit("}", at);
+                }
+                self.emit(", ", at);
+            } else if children == 0 {
                 if props {
                     self.emit(", ", at);
                 }
@@ -297,7 +335,9 @@ impl<'a> Parser<'a> {
                 if children == 1
                     && let Some(plan) = &mut self.lex.plan
                 {
-                    plan.replace(call, Text::Runtime(Helper::Jsxs));
+                    if dev.is_none() {
+                        plan.replace(call, Text::Runtime(Helper::Jsxs));
+                    }
                     plan.replace(prefix, Text::Generated("children: ["));
                 }
                 self.emit(", ", at);
@@ -318,6 +358,9 @@ impl<'a> Parser<'a> {
                 self.container(false)?;
             }
         }
+        if self.lex.plan.is_none() {
+            self.jsx_imports[usize::from(create)] = true;
+        }
         let end = self.lex.size - self.lex.rest.len() - 1;
         if children > 0
             && let Some(spaces) = indent
@@ -325,14 +368,30 @@ impl<'a> Parser<'a> {
         {
             plan.push(Text::Layout(spaces), "", end);
         }
-        if children > 1 {
+        if !create && children > 1 {
             self.emit("]", end);
         }
-        self.emit("}", end);
-        if let Some(range) = key
-            && let Some(plan) = &mut self.lex.plan
-        {
-            plan.move_key(range);
+        if !create || children == 0 {
+            self.emit("}", end);
+        }
+        if let Some(plan) = &mut self.lex.plan {
+            let keyed = key.is_some();
+            if let Some(range) = key {
+                plan.move_key(range);
+            }
+            if create {
+                plan.replace(call, Text::Runtime(Helper::CreateElement));
+            } else if let Some((jsx, (line, column))) = position {
+                plan.generated(if keyed { "," } else { ",void 0," }, end);
+                plan.push(Text::Boolean(children > 1), "", end);
+                plan.generated(",{fileName:", end);
+                plan.push(Text::Quoted(Cow::Borrowed(jsx.file.as_str())), "", end);
+                plan.generated(",lineNumber:", end);
+                plan.push(Text::Integer(line), "", end);
+                plan.generated(",columnNumber:", end);
+                plan.push(Text::Integer(column), "", end);
+                plan.generated("}", end);
+            }
         }
         self.emit(")", end);
         Ok(())

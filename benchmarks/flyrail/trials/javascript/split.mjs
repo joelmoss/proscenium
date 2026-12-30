@@ -102,11 +102,32 @@ const site = {
   'group/setup.js': `globalThis.setupCount = (globalThis.setupCount || 0) + 1`,
   'group/b.js': `export { n, inc } from './relay.js'`,
   'group/relay.js': `export { n, inc } from './shared.js'`,
-  'json/main.js': `import obj from './object.json'; import list from './list.json'
-    globalThis.jsonResult = [obj.label, Object.hasOwn(obj, '__proto__'), obj.__proto__, list[0], Object.is(list[1], -0)]`,
-  'json/object.json': '{"label":"café","__proto__":42}',
+  'json/main.js': `import obj, {label, nested, "x-y" as extra} from './object.json'
+    import list from './list.json'
+    import {version} from './package.json'
+    globalThis.jsonResult = [label, Object.hasOwn(obj, '__proto__'), obj.__proto__, list[0],
+      Object.is(list[1], -0), obj.nested === nested, extra, obj.default, Object.keys(obj), version]`,
+  'json/object.json': '{"label":"old","__proto__":42,"nested":{"a":0},"default":1,"x-y":2,"label":"café"}',
+  'json/package.json': '{"version":"1.2.3","irrelevant":"unused-json-marker"}',
   'json/list.json': '["example",-0]',
   'json/bad.json': '[1,]',
+  'resources/main.js': `import raw from './brand.svg'
+    import component from './brand.jsx'
+    import settings from '../data/settings.rjs?lang=en'
+    import messages, {en} from 'proscenium/i18n'
+    export const read = async lang => {
+      const locale = await import(\`./locale-\${lang}.json\`)
+      if (lang === 'en') await import(\`./messages.\${lang}.js\`)
+      return [raw, component().type, settings.theme, messages.en === en, locale.title]
+    }`,
+  'resources/brand.jsx': `export {default} from './brand.svg'`,
+  'resources/brand.svg': '<svg><title>{danger()}</title></svg>',
+  'resources/locale-en.json': '{"title":"English"}',
+  'resources/locale-fr.json': '{"title":"French"}',
+  'resources/locale-old/x.json': 'nested JSON must not be discovered',
+  'resources/messages.test.js': `import 'bun:test'`,
+  'resources/messages.en.js': `export default 'hello'`,
+  'resources/unrelated.json': 'invalid JSON should never be loaded',
   'effects/main.js': `import './before.js'; import './common.js'; import './after.js'`,
   'effects/before.js': `evaluations.push('before')`,
   'effects/common.js': `evaluations.push('common')`,
@@ -671,7 +692,13 @@ try {
     const args = mode === 'group' ? [dir, 'json/main.js'] : ['json/main.js', dir]
     execFileSync(bin, [mode, join(base, 'site/config.json'), ...args])
     await visit(browser, splitLoader(dir), 'json/main.js', async page => {
-      assert.deepEqual(await page.evaluate(() => globalThis.jsonResult), ['café', true, 42, 'example', true])
+      assert.deepEqual(await page.evaluate(() => globalThis.jsonResult),
+        ['café', true, 42, 'example', true, true, 2, 1, ['label', '__proto__', 'nested', 'default', 'x-y'], '1.2.3'])
+      if (mode === 'group') {
+        for (const file of list(dir)) {
+          assert.doesNotMatch(readFileSync(join(dir, file), 'utf8'), /unused-json-marker/)
+        }
+      }
     })
   }
   assert.match(compile('module', 'json/bad.json', directory('invalid-json')).stderr, /bad.json.*line 1/)
@@ -684,6 +711,25 @@ try {
     }, urlFor('effects/other.js')), ['before', 'common', 'after', 'last'])
   })
   await discovery(browser)
+  for (const mode of ['group', 'split', 'module']) {
+    const entry = 'resources/main.js'
+    const dir = directory(`resources-${mode}`)
+    if (mode === 'group') execFileSync(bin, [mode, join(base, 'site/config.json'), dir, entry])
+    if (mode === 'split') emitted(compile(mode, entry, dir), entry)
+    const load = mode === 'module' ? demandLoader(dir).load : splitLoader(dir)
+    await visit(browser, load, entry, async page => {
+      const read = lang => page.evaluate(async ([url, lang]) => {
+        const app = await import(url)
+        return app.read(lang).catch(error => error.name)
+      }, [urlFor(entry), lang])
+      const shared = [site['resources/brand.svg'], 'svg', 'dark', true]
+      assert.deepEqual(await read('en'), [...shared, 'English'])
+      if (mode === 'module') assert.ok(!list(dir).includes(urlFor('resources/locale-fr.json')))
+      assert.deepEqual(await read('fr'), [...shared, 'French'])
+      assert.equal(await read('../x'), 'TypeError')
+      assert.equal(await read('de'), 'TypeError')
+    })
+  }
   for (const [i, target] of ['process.env.NODE_ENV = "x"', '(process.env.NODE_ENV) ||= "x"',
     '++process.env.NODE_ENV', 'process.env.NODE_ENV--', 'delete process.env.NODE_ENV',
     '[process.env.NODE_ENV] = ["x"]'].entries()) {

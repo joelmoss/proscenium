@@ -1,6 +1,6 @@
 // Parser trial: can we discover dependencies in one pass without retaining an AST?
 use crate::Edge;
-use crate::emit::{Environment, Plan, Role, Text, TokenBuffer};
+use crate::emit::{Environment, Jsx, Plan, REACT, Role, Text, TokenBuffer};
 mod jsx;
 mod members;
 mod modules;
@@ -19,7 +19,27 @@ enum Output {
 }
 
 pub fn parse(source: &str, jsx: bool) -> Result<Vec<Edge<'_>>> {
-    Ok(program(source, jsx, None, Output::Transform)?.edges)
+    Ok(program(source, jsx.then_some(&REACT), None, Output::Transform)?.edges)
+}
+
+// The automatic JSX imports execute before explicit imports. A custom runtime can import CSS.
+#[cfg(feature = "rails")]
+pub(crate) fn stylesheet_edges<'a>(
+    source: &'a str,
+    jsx: Option<&'a Jsx>,
+) -> Result<impl Iterator<Item = Edge<'a>>> {
+    let parser = program(source, jsx, None, Output::Transform)?;
+    let implicit = jsx.into_iter().flat_map(move |settings| {
+        settings
+            .requests(parser.jsx_imports)
+            .into_iter()
+            .flatten()
+            .map(|path| Edge {
+                kind: "static",
+                path: path.into(),
+            })
+    });
+    Ok(implicit.chain(parser.edges))
 }
 
 // Only the empty allocation crosses files. Each module gets fresh scopes and bindings.
@@ -37,6 +57,7 @@ impl<'a> Batch<'a> {
         emit: impl FnOnce(&Plan<'a>) -> T,
     ) -> Result<T> {
         let tokens = std::mem::take(&mut self.tokens);
+        let jsx = jsx.then_some(&REACT);
         let mut lex = program(source, jsx, Some(tokens), Output::Transform)?.lex;
         let mut plan = lex.plan.take().unwrap();
         plan.resolve(&mut lex.names)?;
@@ -47,14 +68,14 @@ impl<'a> Batch<'a> {
 }
 
 pub fn link(source: &str, jsx: bool) -> Result<crate::linker::Unit> {
-    link_group(source, jsx, None, true, |_| {
+    link_group(source, jsx.then_some(&REACT), None, true, |_| {
         Err("only static ES module dependencies can be bundled".into())
     })
 }
 
 pub(crate) fn link_group(
     source: &str,
-    jsx: bool,
+    jsx: Option<&Jsx>,
     environment: Option<Environment<'_>>,
     maps: bool,
     resolve: impl FnMut(&str) -> Result<String>,
@@ -79,7 +100,7 @@ pub(crate) fn link_group(
 #[cfg(feature = "rails")]
 pub(crate) fn native(
     source: &str,
-    jsx: bool,
+    jsx: Option<&Jsx>,
     environment: Environment<'_>,
     resolve: impl FnMut(crate::emit::Request<'_>) -> Result<String>,
     locations: Option<&mut Vec<[usize; 2]>>,
@@ -93,13 +114,15 @@ pub(crate) fn native(
 
 fn program<'a>(
     source: &'a str,
-    jsx: bool,
+    jsx: Option<&'a Jsx>,
     tokens: Option<TokenBuffer<'a>>,
     output: Output,
 ) -> Result<Parser<'a>> {
     let mut parser = Parser {
         lex: Lexer::new(source)?,
         jsx,
+        position: (0, 1, 1),
+        jsx_imports: [false; 2],
         edges: Vec::new(),
         shadowed: false,
         var_require: false,
@@ -112,6 +135,9 @@ fn program<'a>(
     };
     if let Some(tokens) = tokens {
         let mut plan = Box::new(Plan::new(source, tokens)?);
+        if let Some(jsx) = jsx {
+            plan.jsx = jsx;
+        }
         match output {
             Output::Bundle => {
                 plan.link = Some(Box::default());
@@ -136,7 +162,10 @@ fn program<'a>(
 
 struct Parser<'a> {
     lex: Lexer<'a>,
-    jsx: bool,
+    jsx: Option<&'a Jsx>,
+    // The offset, line and column of the last element, when development JSX needs them.
+    position: (usize, u32, u32),
+    jsx_imports: [bool; 2],
     edges: Vec<Edge<'a>>,
     shadowed: bool,
     var_require: bool,
@@ -891,11 +920,11 @@ impl<'a> Parser<'a> {
             "[" | "{" => shape = Destructure(self.aggregate()?),
             "`" => shape = self.template(false)?,
             "/" | "/=" => self.lex.regexp()?,
-            "<" if self.jsx => {
+            "<" if self.jsx.is_some() => {
                 let offset = self.lex.offset();
                 self.element(offset, self.lex.gap)?;
                 self.lex.advance()?;
-                shape = Jsx;
+                shape = Shape::Jsx;
             }
             "import" => {
                 self.lex.advance()?;
