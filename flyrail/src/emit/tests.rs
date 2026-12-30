@@ -1,5 +1,5 @@
 use super::environment::Environment;
-use super::{NODE_PATHS, REACT};
+use super::{COMPUTED, NODE_PATHS, REACT, Request};
 use crate::flyrail;
 use crate::linker::COMMONJS;
 use std::collections::BTreeMap;
@@ -26,6 +26,105 @@ fn emit(source: &str) -> [Result<(), String>; 2] {
         flyrail::native(source, react, environment, |_| Ok("x".into()), None).map(drop),
         flyrail::link(source, jsx).map(drop),
     ]
+}
+
+/// Compiles the dynamic imports of a native module. `F` stands for the list of matching files.
+fn dynamic(source: &str) -> Result<String, String> {
+    let vars = BTreeMap::new();
+    let environment = Environment {
+        name: "test",
+        vars: &vars,
+        precompiled: false,
+    };
+    let resolve = |request: Request<'_>| {
+        Ok(match request {
+            Request::Literal(path) => format!("/out{path}"),
+            Request::Pattern(prefix, suffix) => format!("F[{prefix}*{suffix}]"),
+        })
+    };
+    let react = source.contains("/>").then_some(&REACT);
+    flyrail::native(source, react, environment, resolve, None)
+}
+
+#[test]
+fn leaves_runtime_dynamic_imports_to_the_browser() {
+    for source in [
+        "x(a=>import(a))",
+        "x(import(a))",
+        "x(import(a.b))",
+        "x(import(a[\"./b.js\"]))",
+        "x(import(a(\"./b.js\")))",
+        "x(import(a+\"/b.js\"))",
+        "x(import(a+(b?\"c\":\"d\")))",
+        "x(import(a===\"b\"?c:d))",
+        "x(import(await a))",
+        "x(import(`${a}/b.js`))",
+        "x(import(`${a}/${b}.js`))",
+        "x(import(\"https://x.test/\"+a))",
+        "x(import(`https://x.test/${a}.js?b=%20#c`))",
+        "x(import(`//x.test/${a}/${b?\"c\":\"d\"}.js`))",
+        "x(import(`/data/${a}.rjs?b=1`))",
+        "x(import(`/data/a.rjs?b=${b}`))",
+        "x(import(new URL(\"/a.js\",import.meta.url)))",
+        "const a=\"https://x.test/a.js\";x(import(a))",
+        "let a=\"\";a=b();x(import(a))",
+        "const a=`https://x.test/${b}.js`;x(import(a))",
+        // Only the outer variable names files.
+        "const a=`./b/${c}.js`;x(a=>import(a))",
+        "const a=\"./b.js\";x(a=>import(a+c))",
+        "const a=\"b\";x(import(a===c?d:e))",
+        "const a=\"b\";x(import(d+a))",
+    ] {
+        assert_eq!(dynamic(source).as_deref(), Ok(source), "{source}");
+    }
+}
+
+#[test]
+fn compiles_bounded_dynamic_imports() {
+    for (source, expected) in [
+        ("x(import(`./a/${b}.js`))", "x(F[./a/*.js](`./a/${b}.js`))"),
+        ("x(import(`/a/${b}.js`))", "x(F[/a/*.js](`/a/${b}.js`))"),
+        (
+            "x(()=>import(a));const a=`./b/${c}.js`",
+            "x(()=>F[./b/*.js](a));const a=`./b/${c}.js`",
+        ),
+        (
+            "x(import('/a.js'),import('https://x.test/a.js'))",
+            "x(import(\"/out/a.js\"),import(\"/outhttps://x.test/a.js\"))",
+        ),
+    ] {
+        assert_eq!(dynamic(source).as_deref(), Ok(expected), "{source}");
+    }
+}
+
+#[test]
+fn rejects_dynamic_imports_that_need_the_compiler() {
+    for source in [
+        "x(import('./a/'+b))",
+        "x(import('/a/'+b))",
+        "x(import('a/'+b))",
+        "x(import('\\x2e/a/'+b))",
+        "x(import(('../a/')+b))",
+        "x(import(a?'./b.js':c))",
+        "x(import(a||'./b.js'))",
+        "x(import(['./a.js','./b.js'][c]))",
+        "x(import({a:'./a.js',b:'./b.js'}[c]))",
+        "x(import('./{}.js'.replace('{}',a)))",
+        "x(import(`./${a}/${b}.js`))",
+        "x(import(`${'./a'}/${b}.js`))",
+        "x(import(new URL('./a.js',import.meta.url)))",
+        "x(import(new URL(`a/${b}.js`,import.meta.url).href))",
+        "let a=`./b/${c}.js`;x(import(a))",
+        "var a='./b.js';x(import(a))",
+        "const a='./b/'+c;x(import(a))",
+        "const a=`./b/${c}.js`;x(import(a+d))",
+        "const a='./b/',d=a+c;x(import(d))",
+        "x(()=>import(d));const d=a,a=`./b/${c}.js`",
+        "x(<a b={()=>{const c='./d.js';return import(c)}} key='e'/>)",
+        "x(<a key='e' b={()=>{const c='./d.js';return import(c)}}/>)",
+    ] {
+        assert_eq!(dynamic(source), Err(COMPUTED.into()), "{source}");
+    }
 }
 
 #[test]

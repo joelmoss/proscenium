@@ -199,7 +199,11 @@ const site = {
   'app/common.js': `import('./legacy.js')`,
   'app/legacy.js': `module.exports = 3`,
   'app/options.js': `import('./state.js', { with: { type: 'json' } })`,
-  'app/computed.js': `export const load = name => import(name)`,
+  'app/computed.js': `export const load = name => import(name)
+    export const joined = (base, name) => import(base + name)
+    export const hosted = name => import(\`${origin}/data/\${name}.rjs?v=2\`)`,
+  'app/concat.js': `export const load = name => import('./lazy/' + name + '.js')`,
+  'app/alias.js': `const dir = './lazy/', path = dir + 'one.js'; export const load = () => import(path)`,
   'app/shadow.js': `const path = \`./lazy/\${'one'}.js\`; export const load = path => import(path)`,
   'app/mutable.js': `let path = \`./lazy/\${'one'}.js\`; export const load = () => import(path)`,
   'app/multiple.js': `export const load = (a,b) => import(\`./lazy/\${a}/\${b}.js\`)`,
@@ -674,6 +678,37 @@ async function discovery(browser) {
   assert.deepEqual(demand.failures, [])
 }
 
+// The browser resolves a URL that only exists at run time. No file is compiled for it.
+async function runtime(browser) {
+  for (const mode of ['group', 'split', 'module']) {
+    for (const entry of ['app/computed.js', 'app/shadow.js']) {
+      const dir = directory(`runtime-${mode}-${entry.replace(/\W/g, '-')}`)
+      if (mode === 'group') execFileSync(bin, [mode, join(base, 'site/config.json'), dir, entry])
+      if (mode === 'split') emitted(compile(mode, entry, dir), entry)
+      const load = mode === 'module' ? demandLoader(dir).load : splitLoader(dir)
+      await visit(browser, load, entry, async (page, requested) => {
+        requested([entry], ['/'])
+        const late = name => page.evaluate(async ([url, name, origin]) => {
+          const main = await import(url)
+          const args = {
+            load: [`${origin}/data/late.rjs?v=1&q=a%20b`],
+            joined: [`${origin}/data/`, 'late.rjs'],
+            hosted: ['late'],
+          }
+          return (await main[name](...args[name])).default
+        }, [urlFor(entry), name, origin])
+        assert.equal(await late('load'), 'late')
+        requested([], ['/data/late.rjs?v=1&q=a%20b'])
+        if (entry === 'app/shadow.js') return
+        assert.equal(await late('joined'), 'late')
+        assert.equal(await late('hosted'), 'late')
+        requested([], ['/data/late.rjs', '/data/late.rjs?v=2'])
+      })
+      assert.deepEqual(list(dir).filter(path => path.endsWith('.mjs')), [urlFor(entry)])
+    }
+  }
+}
+
 let browser
 try {
   const split = directory('split')
@@ -691,8 +726,8 @@ try {
   for (const mode of ['split', 'module']) {
     rejects(mode, 'app/unresolved.js', './absent.js')
     rejects(mode, '../outside.js')
-    rejects(mode, 'app/computed.js', 'computed dynamic import')
-    rejects(mode, 'app/shadow.js', 'computed dynamic import')
+    rejects(mode, 'app/concat.js', 'computed dynamic import')
+    rejects(mode, 'app/alias.js', 'computed dynamic import')
     rejects(mode, 'app/mutable.js', 'computed dynamic import')
     rejects(mode, 'app/multiple.js', 'computed dynamic import')
     rejects(mode, 'app/options.js', 'import options')
@@ -742,6 +777,7 @@ try {
     }, urlFor('effects/other.js')), ['before', 'common', 'after', 'last'])
   })
   await discovery(browser)
+  await runtime(browser)
   for (const mode of ['group', 'split', 'module']) {
     const entry = 'resources/main.js'
     const dir = directory(`resources-${mode}`)

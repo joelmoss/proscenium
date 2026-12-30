@@ -4,6 +4,8 @@ use crate::lexer::{Names, matches_key};
 use crate::linker::{Binding as Export, Class, Records, Sites, Unit, letter};
 use crate::sourcemap::RENAMED;
 use std::borrow::Cow;
+#[cfg(feature = "rails")]
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Write;
 mod environment;
@@ -123,6 +125,10 @@ const TEMPLATE_IMPORT: u16 = 8192;
 const ENV_TARGET: u16 = 16384;
 const GROUP: u16 = 32768;
 const COMPUTED: &str = "computed dynamic import needs a known module URL";
+// What follows an operand that only decides a condition.
+const TESTS: [&str; 11] = [
+    "?", "&&", "===", "!==", "==", "!=", "<", ">", "<=", ">=", "in",
+];
 const NODE_PATHS: &str = "FLYRAIL002: __dirname and __filename do not exist in browser ES modules. Use import.meta.url or write the path as a string";
 // In the order of `Helper`. The runtime module exports all of them except the last, which its
 // package exports.
@@ -176,6 +182,13 @@ pub struct TokenBuffer<'a>(Vec<Token<'a>>);
 pub struct Plan<'a> {
     pub link: Option<Box<Records>>,
     pub native: bool,
+    /// The module may call `import()`, so its initializers matter to `native_module`.
+    pub dynamic: bool,
+    // Source offsets stay valid when lowering a JSX key moves its tokens. These are the bindings
+    // whose initializer is an unsupported specifier, or can be the value of another reference.
+    initializers: Vec<(u32, Option<u32>)>,
+    // References that a computed import() can use as its specifier.
+    operands: Vec<u32>,
     pub jsx: &'a Jsx,
     // The quoted URLs of the runtime module and its package.
     runtime: [Cow<'static, str>; 2],
@@ -207,6 +220,9 @@ impl<'a> Plan<'a> {
         Ok(Self {
             link: None,
             native: false,
+            dynamic: false,
+            initializers: Vec::new(),
+            operands: Vec::new(),
             jsx: &REACT,
             runtime: ["\"react/jsx-runtime\"", "\"react\""].map(Cow::Borrowed),
             passes: Default::default(),
@@ -386,23 +402,89 @@ impl<'a> Plan<'a> {
         None
     }
 
-    pub(crate) fn constant_template(&mut self, start: usize) {
-        if self
-            .template(start)
-            .is_some_and(|(_, _, end)| end == self.len())
-        {
-            self.tokens[start - 2].flags |= TEMPLATE_CONST;
+    // Whether one whole template names files (true) or a URL for the browser (false). Without
+    // a prefix its interpolation decides.
+    fn names_files(&self, start: usize, end: usize) -> Option<bool> {
+        let (prefix, suffix, stop) = self.template(start)?;
+        (stop == end && !prefix.is_empty()).then(|| !browser_url(prefix, suffix))
+    }
+
+    // Remember what a variable holds, in case an import() uses it as the specifier.
+    pub(crate) fn specifier_initializer(&mut self, start: usize, constant: bool) {
+        let end = self.len();
+        let binding = self.tokens[start - 2].offset;
+        match self.names_files(start, end) {
+            Some(true) if constant => self.tokens[start - 2].flags |= TEMPLATE_CONST,
+            Some(true) => self.initializers.push((binding, None)),
+            Some(false) => {}
+            None => {
+                let mut references = Vec::new();
+                if self.runtime_specifier(start, end, &mut references) {
+                    self.initializers
+                        .extend(references.into_iter().map(|at| (binding, Some(at))));
+                } else {
+                    self.initializers.push((binding, None));
+                }
+            }
         }
     }
 
-    pub(crate) fn dynamic_template(&mut self, start: usize, end: usize) -> Result<(), String> {
-        if (end == start + 1 && self.tokens[start].role == Role::Reference)
-            || self.template(start).is_some_and(|(_, _, stop)| stop == end)
-        {
+    // The browser resolves a URL that only exists at run time. A specifier written here that
+    // needs the compiler must match a rule, or it would break once the files have versioned URLs.
+    pub(crate) fn dynamic_specifier(&mut self, start: usize, end: usize) -> Result<(), String> {
+        let variable = end == start + 1 && self.tokens[start].role == Role::Reference;
+        let files = self.names_files(start, end);
+        if variable || files == Some(true) {
             self.tokens[start - 2].flags |= TEMPLATE_IMPORT;
             return Ok(());
         }
-        Err(COMPUTED.into())
+        if files == Some(false) {
+            return Ok(());
+        }
+        let mut references = std::mem::take(&mut self.operands);
+        let supported = self.runtime_specifier(start, end, &mut references);
+        self.operands = references;
+        if supported {
+            Ok(())
+        } else {
+            Err(COMPUTED.into())
+        }
+    }
+
+    #[cfg(feature = "rails")]
+    fn unsupported_bindings(&self) -> HashSet<usize> {
+        let mut unsupported: HashSet<usize> = self
+            .tokens
+            .iter()
+            .filter(|t| t.flags & TEMPLATE_CONST != 0 && t.slot() != 0)
+            .map(|t| t.slot())
+            .collect();
+        if self.initializers.is_empty() {
+            return unsupported;
+        }
+        let slots: HashMap<u32, usize> = self
+            .tokens
+            .iter()
+            .filter(|t| t.slot() != 0)
+            .map(|t| (t.offset, t.slot()))
+            .collect();
+        // One variable can be initialized from another, in any order.
+        loop {
+            let before = unsupported.len();
+            for (binding, value) in &self.initializers {
+                let holds = value.is_none_or(|at| {
+                    slots
+                        .get(&at)
+                        .is_some_and(|slot| unsupported.contains(slot))
+                });
+                if holds && let Some(&slot) = slots.get(binding) {
+                    unsupported.insert(slot);
+                }
+            }
+            if unsupported.len() == before {
+                return unsupported;
+            }
+        }
     }
 
     #[cfg(feature = "rails")]
@@ -417,6 +499,11 @@ impl<'a> Plan<'a> {
                 self.runtime[i] = serde_json::to_string(&url).unwrap().into();
             }
         }
+        let unsupported = if self.dynamic {
+            self.unsupported_bindings()
+        } else {
+            HashSet::new()
+        };
         for i in 0..self.tokens.len() {
             let t = &self.tokens[i];
             if t.flags & SPECIFIER != 0
@@ -427,14 +514,14 @@ impl<'a> Plan<'a> {
             } else if t.flags & TEMPLATE_IMPORT != 0 {
                 let argument = &self.tokens[i + 2];
                 let start = if argument.role == Role::Reference {
+                    let slot = argument.slot();
+                    if !unsupported.contains(&slot) {
+                        continue;
+                    }
                     let binding = self
                         .tokens
                         .iter()
-                        .position(|t| {
-                            t.flags & TEMPLATE_CONST != 0
-                                && t.slot() == argument.slot()
-                                && t.slot() != 0
-                        })
+                        .position(|t| t.flags & TEMPLATE_CONST != 0 && t.slot() == slot)
                         .ok_or(COMPUTED)?;
                     binding + 2
                 } else {
@@ -442,6 +529,11 @@ impl<'a> Plan<'a> {
                 };
                 let (prefix, suffix, _) = self.template(start).ok_or(COMPUTED)?;
                 self.tokens[i].text = Text::Dispatch(resolve(Request::Pattern(prefix, suffix))?);
+            } else if t.role == Role::Reference
+                && unsupported.contains(&t.slot())
+                && self.operands.contains(&t.offset)
+            {
+                return Err(COMPUTED.into());
             }
         }
         Ok(self.render(true, locations, &mut Sites::default(), &mut []))
@@ -1146,6 +1238,33 @@ impl<'a> Plan<'a> {
         }
         out
     }
+}
+
+// The contents of a string, or of a template up to its first interpolation.
+fn written(token: &str) -> Option<&str> {
+    if let Some(s) = token.strip_prefix('`') {
+        return s.strip_suffix("${").or_else(|| s.strip_suffix('`'));
+    }
+    let quote = token.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    token.strip_prefix(quote)?.strip_suffix(quote)
+}
+
+// Whether the browser can load a URL that starts and ends like this. Rails serves `.rjs` routes
+// from the root. Any other path names a file, and an empty start says nothing.
+fn browser_url(start: &str, end: &str) -> bool {
+    let Ok(start) = crate::lexer::cook(start) else {
+        return false;
+    };
+    let rjs = |s: &str| s.split(['?', '#']).next().unwrap().ends_with(".rjs");
+    start.is_empty()
+        || ["//", "http:", "https:", "data:", "blob:"]
+            .iter()
+            .any(|scheme| {
+                start
+                    .get(..scheme.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+            })
+        || (start.starts_with('/') && (rjs(&start) || (!start.contains(['?', '#']) && rjs(end))))
 }
 
 fn separate(a: u8, b: u8) -> bool {

@@ -46,7 +46,9 @@ fn scripts_try_the_exact_file_then_extensions_then_the_directory() {
             ("b.jsx", ""),
             ("b.mjs", ""),
             ("c.css", ""),
+            ("c.json", "{}"),
             ("d.json", "{}"),
+            ("data/index.json", "{}"),
             ("icon.svg", ""),
             ("dir/index.mjs", ""),
             ("dir/inner/x.js", ""),
@@ -63,6 +65,8 @@ fn scripts_try_the_exact_file_then_extensions_then_the_directory() {
             ("", "./b", "b.jsx"),
             ("", "./c", "c.css"),
             ("", "./d.json", "d.json"),
+            ("", "./d", "d.json"),
+            ("", "./data", "data/index.json"),
             ("", "./icon.svg", "icon.svg"),
             ("", "./dir", "dir/index.mjs"),
             ("", ".", "index.js"),
@@ -74,7 +78,6 @@ fn scripts_try_the_exact_file_then_extensions_then_the_directory() {
     assert_fails(
         &dir,
         &[
-            ("./d", true, "./d"),
             ("./icon", true, "./icon"),
             ("./dir/inner", true, "./dir/inner"),
         ],
@@ -392,6 +395,8 @@ fn the_browser_field_replaces_files_and_packages() {
                     "q":"r/sub",
                     "fs":false,
                     "./off.js":false,
+                    "./off.css":false,
+                    "chain":"fs",
                     "./one.js":"./two.js",
                     "./two.js":"./one.js",
                     "ping":"pong",
@@ -426,9 +431,21 @@ fn the_browser_field_replaces_files_and_packages() {
             ("", "util", "node_modules/util/index.js"),
         ],
     );
+    for (request, css) in [
+        ("fs", false),
+        ("chain", false),
+        ("./off", false),
+        ("./off.css", true),
+    ] {
+        let error = resolve(&dir, inside, request, css).unwrap_err();
+        assert!(
+            matches!(error, ResolveError::Disabled { .. }),
+            "{request}: {error}"
+        );
+        assert!(!error.is_missing(), "{request}");
+        assert!(error.to_string().contains("is disabled"), "{error}");
+    }
     for (request, message) in [
-        ("fs", "is disabled"),
-        ("./off", "is disabled"),
         ("./one.js", "leads back to itself"),
         ("ping", "leads back to itself"),
     ] {
@@ -446,6 +463,7 @@ fn stylesheets_find_only_css_and_use_the_style_condition() {
             ("a.js", ""),
             ("a.css", ""),
             ("b.js", ""),
+            ("data.json", "{}"),
             ("theme/index.css", ""),
             (
                 "node_modules/both/package.json",
@@ -481,7 +499,7 @@ fn stylesheets_find_only_css_and_use_the_style_condition() {
         ],
     );
     assert_found(&dir, false, &[("", "both", "node_modules/both/x.js")]);
-    for request in ["./b", "./b.js", "js", "both/x.css"] {
+    for request in ["./b", "./b.js", "./data", "js", "both/x.css"] {
         let error = resolve(&dir, "", request, true).unwrap_err();
         assert!(error.is_missing(), "{request}: {error}");
     }

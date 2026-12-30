@@ -2,6 +2,8 @@
 //! The two delivery modes differ only in which resolved modules the caller asks us to emit.
 pub(crate) mod bun;
 pub(crate) mod check;
+#[cfg(test)]
+mod disabled_tests;
 pub(crate) mod group;
 pub(super) mod sheets;
 #[cfg(test)]
@@ -9,6 +11,7 @@ mod tests;
 mod versions;
 use super::{Project, Snapshot, flyrail};
 use crate::emit::Request;
+use crate::resolver::ResolveError;
 use crate::sourcemap::{OwnedMap, SourceMap};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -24,10 +27,12 @@ fn url(logical: &str) -> Result<String, String> {
 }
 
 const LOCALES: &str = "/@proscenium/i18n";
+// Stands in for every module that the `browser` field of a package maps to false.
+const EMPTY: &str = "/@proscenium/empty";
 // Precedes the logical path of an SVG whose module exports its markup, not a component.
 const SVG_TEXT: &str = "/@proscenium/svg-text";
 
-fn is_remote(url: &str) -> bool {
+pub(super) fn is_remote(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://") || url.starts_with("//")
 }
 
@@ -74,6 +79,7 @@ pub(super) enum Source {
     // The same file can be both, so each has its own identity, URL and cache entry.
     SvgText(PathBuf),
     Locales,
+    Empty,
 }
 
 impl Source {
@@ -144,6 +150,7 @@ impl Project<'_> {
             Source::File(path) => Ok(self.identity(path)?.1),
             Source::SvgText(path) => Ok(format!("{SVG_TEXT}{}", self.identity(path)?.1)),
             Source::Locales => Ok(LOCALES.into()),
+            Source::Empty => Ok(EMPTY.into()),
         }
     }
 
@@ -152,18 +159,33 @@ impl Project<'_> {
         if entry == LOCALES {
             return Ok(Source::Locales);
         }
+        if entry == EMPTY {
+            return Ok(Source::Empty);
+        }
         if let Some(path) = entry.strip_prefix(SVG_TEXT)
             && path.starts_with('/')
             && path.ends_with(".svg")
         {
             return self.locate(&self.config.root, path).map(Source::SvgText);
         }
-        self.locate(&self.config.root, &entry).map(Source::File)
+        let file = self.enabled(&self.config.root, &entry)?;
+        Ok(file.map_or(Source::Empty, Source::File))
+    }
+
+    // The file behind a script's request, or `None` if a `browser` field disables it.
+    fn enabled(&self, importer: &Path, request: &str) -> Result<Option<PathBuf>, String> {
+        match self.find(importer, request, None) {
+            Ok(file) => Ok(Some(file)),
+            Err(ResolveError::Disabled { .. }) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     // Resolves an import that is compiled. The importer decides what an SVG file exports.
     pub(super) fn target(&self, importer: &Path, request: &str) -> Result<Source, String> {
-        let path = self.locate(importer, request)?;
+        let Some(path) = self.enabled(importer, request)? else {
+            return Ok(Source::Empty);
+        };
         if has_extension(&path, "svg") && !has_extension(importer, "jsx") {
             return Ok(Source::SvgText(path));
         }
@@ -212,8 +234,11 @@ impl Project<'_> {
     ) -> Result<Option<String>, String> {
         self.reject_remote_svg(importer, request)?;
         let target = self.aliased(request);
+        if is_remote(target) {
+            return Ok(Some(target.to_owned()));
+        }
         if is_rjs(target) {
-            if target.starts_with('/') || is_remote(target) {
+            if target.starts_with('/') {
                 return Ok(Some(target.to_owned()));
             }
             if target.starts_with("./") || target.starts_with("../") {
@@ -221,6 +246,17 @@ impl Project<'_> {
             }
         }
         if !self.external(request) {
+            // A path alias may match only after resolving an extension or directory index.
+            if self.config.remote_path_aliases
+                && let Ok(file) = self.locate(importer, request)
+                && let Some(alias) = self.config.aliases.get(&self.identity(&file)?.1)
+            {
+                let url = alias.strip_prefix("unbundle:").unwrap_or(alias);
+                if is_remote(url) {
+                    self.reject_remote_svg(importer, url)?;
+                    return Ok(Some(url.to_owned()));
+                }
+            }
             return Ok(None);
         }
         if request.starts_with("./") || request.starts_with("../") {
@@ -293,7 +329,7 @@ impl Project<'_> {
             || (stem.is_empty() && matches!(directory, "./" | "../") && !suffix.starts_with('/'))
             || prefix.contains(['\\', '#', '?'])
             || suffix.contains(['\\', '#', '?'])
-            || ![".js", ".mjs", ".jsx", ".css", ".json"]
+            || ![".js", ".mjs", ".jsx", ".css", ".json", ".svg"]
                 .iter()
                 .any(|ext| suffix.ends_with(ext))
         {
@@ -370,6 +406,13 @@ impl Project<'_> {
                 crate::Input {
                     path: LOCALES.into(),
                     source: crate::locales::compile(&self.config.root, inputs)?,
+                },
+                None,
+            )),
+            Source::Empty => Ok((
+                crate::Input {
+                    path: EMPTY.into(),
+                    source: "export default {}".into(),
                 },
                 None,
             )),

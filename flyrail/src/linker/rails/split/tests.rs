@@ -219,6 +219,30 @@ fn remote_svgs_are_rejected_only_in_jsx() {
 }
 
 #[test]
+fn remote_aliases_are_browser_imports_in_both_modes() {
+    let dir = Dir::new(
+        "remote-aliases",
+        &[
+            ("main.js", "import 'vendor';import './local';"),
+            ("local.js", "throw Error('must not bundle')"),
+        ],
+    );
+    let config = r#"{"root":".","aliases":{
+        "vendor":"https://cdn.test/package.js?v=1",
+        "/local.js":"unbundle://cdn.test/local.js"
+    }}"#;
+    let snapshot = Snapshot::from_json(config.as_bytes(), &dir.0).unwrap();
+    let (code, deps) = emitted(&snapshot, "/main.js");
+    assert!(deps.is_empty());
+    let files = group::compile(&snapshot, vec!["/main.js".into()]).unwrap();
+    for output in [code, files.into_values().collect()] {
+        assert!(output.contains("https://cdn.test/package.js?v=1"));
+        assert!(output.contains("//cdn.test/local.js"));
+        assert!(!output.contains("must not bundle"));
+    }
+}
+
+#[test]
 fn routes_resolve_against_the_logical_importer() {
     let dir = Dir::new("rjs", &[("app/pages/odd#1%/a.js", ""), ("ui/lib/a.js", "")]);
     let config = r#"{

@@ -40,6 +40,18 @@ pub(crate) enum ResolveError {
     Other(String),
 }
 
+impl From<String> for ResolveError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for ResolveError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
 impl ResolveError {
     /// Whether another place may still have the file. Invalid packages and requests are not missing.
     pub(crate) fn is_missing(&self) -> bool {
@@ -56,6 +68,10 @@ impl fmt::Display for ResolveError {
             }
             Self::InvalidTarget { target, package } => {
                 write!(f, "invalid target {target} in {}", manifest(package))
+            }
+            Self::Disabled { key, package } => {
+                let manifest = manifest(package);
+                write!(f, "'{key}' is disabled by \"browser\" in {manifest}")
             }
             Self::Other(message) => f.write_str(message),
         }
@@ -96,6 +112,23 @@ impl Resolver {
         };
         let found = search.request(base, request)?;
         search.real(found)
+    }
+
+    /// Fails if the package that holds the script directory `dir` disables the package `request`.
+    /// `resolve` checks this itself, but only for the directory that it searches from.
+    pub(crate) fn reject_disabled(&self, dir: &Path, request: &str) -> Result<()> {
+        let search = Search {
+            files: &self.0,
+            css: None,
+            conditions: &[],
+            redirects: Vec::new(),
+        };
+        match search.scope(dir)? {
+            Some(package) if package.json["browser"].get(request) == Some(&Value::Bool(false)) => {
+                Err(disabled(&package, request))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -456,12 +489,7 @@ impl Search<'_> {
     fn redirect(&mut self, package: &Package, key: &str, value: &Value) -> Result<Option<PathBuf>> {
         let request = match value {
             Value::String(request) => request,
-            Value::Bool(false) => {
-                return Err(ResolveError::Other(format!(
-                    "'{key}' is disabled by \"browser\" in {}",
-                    manifest(&package.dir)
-                )));
-            }
+            Value::Bool(false) => return Err(disabled(package, key)),
             _ => return Ok(None),
         };
         if self
@@ -484,7 +512,7 @@ impl Search<'_> {
         if self.css.is_some() {
             &[".css"]
         } else {
-            &[".js", ".jsx", ".mjs", ".css"]
+            &[".js", ".jsx", ".mjs", ".css", ".json"]
         }
     }
 
@@ -632,6 +660,13 @@ fn invalid_request(request: &str) -> ResolveError {
 fn invalid_target(package: &Package, target: impl fmt::Display) -> ResolveError {
     ResolveError::InvalidTarget {
         target: target.to_string(),
+        package: package.dir.clone(),
+    }
+}
+
+fn disabled(package: &Package, key: &str) -> ResolveError {
+    ResolveError::Disabled {
+        key: key.into(),
         package: package.dir.clone(),
     }
 }

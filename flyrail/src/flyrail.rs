@@ -144,7 +144,14 @@ fn program<'a>(
                 plan.enable_optimizations();
             }
             #[cfg(feature = "rails")]
-            Output::Native => plan.native = true,
+            Output::Native => {
+                plan.native = true;
+                plan.dynamic = source.match_indices("import").any(|(at, word)| {
+                    source[at + word.len()..]
+                        .trim_start()
+                        .starts_with(['(', '/'])
+                });
+            }
             Output::Transform => {}
         }
         parser.lex.plan = Some(plan);
@@ -689,12 +696,11 @@ impl<'a> Parser<'a> {
             if initialized {
                 let start = self.lex.mark();
                 pure = self.value(1, !in_loop)?.pure();
-                if keyword == "const"
-                    && !pattern
+                if !pattern
                     && let Some(plan) = &mut self.lex.plan
-                    && plan.native
+                    && plan.dynamic
                 {
-                    plan.constant_template(start);
+                    plan.specifier_initializer(start, keyword == "const");
                 }
                 if !pattern
                     && let Some(plan) = &mut self.lex.plan
@@ -832,7 +838,7 @@ impl<'a> Parser<'a> {
             if let Literal(raw) = argument {
                 plan.specifier(raw);
             } else {
-                plan.dynamic_template(start, end)?;
+                plan.dynamic_specifier(start, end)?;
             }
             return Ok(());
         }

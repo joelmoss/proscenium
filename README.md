@@ -1099,6 +1099,10 @@ The maps contain source code. Keep `tmp/flyrail/maps` private. Its `latest.json`
 each asset path and its map file. Keep `builds/<build>.json` and the files it names to
 debug an older build, even if only comments changed between builds.
 
+Flyrail leaves HTTP and HTTPS aliases for the browser to load. Local imports can omit the
+`.json` extension. Use a literal or a template with a fixed directory and extension when
+Flyrail should include a lazy module in the production build.
+
 Flyrail takes JavaScript and JSX, not TypeScript. For a CommonJS dependency, choose an ES
 module or configure an explicit alias. Flyrail does not replace dependencies for you.
 Use `new URL("./asset", import.meta.url)` for a URL relative to the served module, not

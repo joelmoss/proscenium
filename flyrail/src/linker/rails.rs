@@ -2,7 +2,7 @@
 mod jsx;
 pub(crate) mod split;
 use super::{Input, Unit, assemble_ordered, flyrail};
-use crate::resolver::Resolver;
+use crate::resolver::{ResolveError, Resolver};
 use crate::{contexts::Contexts, emit::Environment, inputs::Inputs, styles};
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -34,6 +34,8 @@ struct Config {
     external: Vec<String>,
     #[serde(default)]
     aliases: BTreeMap<String, String>,
+    #[serde(skip)]
+    remote_path_aliases: bool,
     #[serde(default)]
     gems: BTreeMap<String, PathBuf>,
     #[serde(default)]
@@ -84,6 +86,10 @@ impl Snapshot {
 
     pub(crate) fn from_json(json: &[u8], base: &Path) -> Result<Self, Box<dyn Error>> {
         let mut config: Config = serde_json::from_slice(json)?;
+        config.remote_path_aliases = config.aliases.iter().any(|(name, target)| {
+            name.starts_with('/')
+                && split::is_remote(target.strip_prefix("unbundle:").unwrap_or(target))
+        });
         config.root = base.join(&config.root).canonicalize()?;
         config.project_root = config.root.join(&config.project_root).canonicalize()?;
         for root in config.gems.values_mut() {
@@ -152,6 +158,7 @@ impl Project<'_> {
 
     fn locate(&self, importer: &Path, request: &str) -> Result<PathBuf, String> {
         self.find(importer, request, None)
+            .map_err(|e| e.to_string())
     }
 
     // `css` holds the inputs of the stylesheet that makes the request, and selects the CSS rules.
@@ -160,7 +167,7 @@ impl Project<'_> {
         importer: &Path,
         request: &str,
         css: Option<&Inputs>,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, ResolveError> {
         let config = &self.config;
         let resolve = |base: &Path, request: &str| {
             self.resolver
@@ -184,20 +191,19 @@ impl Project<'_> {
                 .gems
                 .get(name)
                 .ok_or_else(|| format!("unknown gem {name}"))?;
-            let found = resolve(root, &format!("./{rest}")).map_err(|e| e.to_string())?;
+            let found = resolve(root, &format!("./{rest}"))?;
             if !found.starts_with(root) {
-                return Err(format!("outside gem {name}"));
+                return Err(format!("outside gem {name}").into());
             }
             found
         } else if let Some(path) = target.strip_prefix("/@project/") {
-            let found =
-                resolve(&config.project_root, &format!("./{path}")).map_err(|e| e.to_string())?;
+            let found = resolve(&config.project_root, &format!("./{path}"))?;
             self.contexts
                 .project_modules(&found)
                 .ok_or("outside project packages")?;
             found
         } else if target.starts_with('/') {
-            resolve(&config.root, &format!("./{stripped}")).map_err(|e| e.to_string())?
+            resolve(&config.root, &format!("./{stripped}"))?
         } else {
             let dir = importer.parent().ok_or("missing importer directory")?;
             let relative = target.starts_with("./") || target.starts_with("../");
@@ -205,12 +211,12 @@ impl Project<'_> {
             let beside = if css.is_none() || target.starts_with('#') {
                 None
             } else if relative {
-                Some(resolve(dir, target).map_err(|e| e.to_string())?)
+                Some(resolve(dir, target)?)
             } else if alias.is_none() {
                 match resolve(dir, &format!("./{target}")) {
                     Ok(found) => Some(found),
                     Err(error) if error.is_missing() => None,
-                    Err(error) => return Err(error.to_string()),
+                    Err(error) => return Err(error),
                 }
             } else {
                 None
@@ -224,9 +230,14 @@ impl Project<'_> {
                 let (base, installed) = if relative || target.starts_with('#') {
                     (dir, None)
                 } else {
+                    // A gem's packages can be searched for outside the gem, where its own
+                    // `browser` field does not apply.
+                    if css.is_none() {
+                        self.resolver.reject_disabled(dir, target)?;
+                    }
                     self.contexts.package_base(importer, target, css)?
                 };
-                let found = resolve(base, target).map_err(|e| e.to_string())?;
+                let found = resolve(base, target)?;
                 if installed.is_some_and(|dir| !found.starts_with(dir)) {
                     return Err("resolved outside context package".into());
                 }
@@ -234,13 +245,15 @@ impl Project<'_> {
             }
         };
         let (_, logical) = self.identity(&result)?;
-        if let Some(alias) = config.aliases.get(&logical) {
-            let alias = alias.strip_prefix("unbundle:").unwrap_or(alias);
-            let replaced = resolve(
-                &config.root,
-                &format!("./{}", alias.trim_start_matches('/')),
-            )
-            .map_err(|e| e.to_string())?;
+        let alias = config
+            .aliases
+            .get(&logical)
+            .map(|alias| alias.strip_prefix("unbundle:").unwrap_or(alias))
+            // `browser_url` handles these, since there is no file to find.
+            .filter(|alias| !split::is_remote(alias));
+        if let Some(alias) = alias {
+            let alias = alias.trim_start_matches('/');
+            let replaced = resolve(&config.root, &format!("./{alias}"))?;
             self.identity(&replaced)?;
             return Ok(replaced);
         }
@@ -325,7 +338,9 @@ impl Project<'_> {
 impl styles::Resolver for Project<'_> {
     fn resolve(&self, importer: &str, request: &str, inputs: &Inputs) -> Result<String, String> {
         let file = styles::Resolver::path(self, importer)?;
-        let found = self.find(&file, request, Some(inputs))?;
+        let found = self
+            .find(&file, request, Some(inputs))
+            .map_err(|e| e.to_string())?;
         Ok(self.identity(&found)?.1)
     }
 
