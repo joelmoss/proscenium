@@ -186,6 +186,20 @@ fn print_into(
         printer.join(Side::Token(token.kind), token.start, is_feature);
         let raw = &text[token.start..token.end];
         match token.kind {
+            // Only omit a leading zero at a value boundary. Custom properties, selectors,
+            // strings and the fractional part of another number must retain their spelling.
+            Kind::Other
+                if raw == "0"
+                    && printer.mode() == Mode::Value
+                    && token.start > start
+                    && matches!(
+                        text.as_bytes().get(token.end..),
+                        Some([b'.', b'0'..=b'9', ..])
+                    )
+                    && matches!(
+                        text.as_bytes()[token.start - 1],
+                        b':' | b',' | b'(' | b' ' | b'\t' | b'\r' | b'\n'
+                    ) => {}
             Kind::TooDeep => return Err(located("CSS is nested too deeply".into())),
             Kind::Bad | Kind::Delim(b'\\') => {
                 return Err(located(format!("invalid CSS: {raw}")));
@@ -487,6 +501,20 @@ mod tests {
                     "content:\"a  \\\" /* b */\" 'c'",
                 ),
                 ("*zoom : 1", "*zoom:1"),
+            ],
+        );
+    }
+
+    #[test]
+    fn fractions_are_shortened_only_in_values() {
+        assert_all(
+            false,
+            &[
+                ("opacity: 0.8", "opacity:.8"),
+                ("color: oklch(45% 0.15 250)", "color:oklch(45% .15 250)"),
+                ("transform: scale(0.2,0.75)", "transform:scale(.2,.75)"),
+                ("--fraction: 0.8", "--fraction:0.8"),
+                ("content: '0.8'", "content:'0.8'"),
             ],
         );
     }

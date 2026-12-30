@@ -262,21 +262,27 @@ impl Files<'_> {
 
 /// The default export is Proscenium's Proxy, which scopes any name. Only names that compose others
 /// need an entry of their own. Names that are identifiers are also exported by name.
-fn facade(exports: &std::collections::BTreeMap<String, Vec<String>>, suffix: &str) -> String {
+fn facade(
+    names: &std::collections::BTreeSet<String>,
+    exports: &std::collections::HashMap<String, Vec<String>>,
+    suffix: &str,
+) -> String {
     let mut constants = String::new();
     let mut named = String::new();
     let mut composed = String::new();
-    for (index, (name, classes)) in exports.iter().enumerate() {
-        let value = match classes.as_slice() {
-            [class] => quote(class),
-            _ => quote(&classes.join(" ")),
-        };
-        if classes.len() > 1 {
+    for (index, name) in names.iter().enumerate() {
+        let value = exports.get(name).map(|classes| quote(&classes.join(" ")));
+        if let Some(value) = &value {
             // Computed, so that `__proto__` is an ordinary key.
             let _ = write!(composed, "[{}]:{value},", quote(name));
         }
         if name.as_str() != "default" && is_identifier(name) {
-            let _ = writeln!(constants, "const s{index}={value};");
+            if let Some(value) = value {
+                let _ = writeln!(constants, "const s{index}={value};");
+            } else {
+                // Both an identifier and the path suffix are safe inside a quoted JS string.
+                let _ = writeln!(constants, "const s{index}=\"{name}_{suffix}\";");
+            }
             let _ = write!(named, "s{index} as {name},");
         }
     }

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 
 pub(super) struct Scope {
-    suffix: Option<String>,
+    pub suffix: Option<String>,
     /// Every local name so far, without its escapes.
     pub names: BTreeSet<String>,
 }
@@ -114,7 +114,7 @@ impl Scope {
         self.suffix.is_some()
     }
 
-    fn write(&mut self, out: &mut String, name: &str) {
+    pub fn write(&mut self, out: &mut String, name: &str) {
         let negative = name.starts_with('-');
         for (at, char) in name.char_indices() {
             let digit = char.is_ascii_digit() && (at == 0 || (at == 1 && negative));

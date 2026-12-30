@@ -7,9 +7,12 @@ use super::{
     syntax::{Kind, Token, Values, parse},
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
-type Exports = BTreeMap<String, Vec<String>>;
+struct Exports {
+    scope: Scope,
+    composed: HashMap<String, Vec<String>>,
+}
 struct Compiler<'a> {
     files: &'a Files<'a>,
     stack: Vec<String>,
@@ -35,14 +38,13 @@ enum Reference {
 }
 
 impl Module {
-    fn exports(self, suffix: &str) -> Result<Exports, String> {
-        let mut exports = Exports::new();
+    fn exports(self) -> Result<Exports, String> {
+        let mut composed = HashMap::with_capacity(self.refs.len());
         let mut pending = Vec::new();
-        for name in &self.scope.names {
+        for (name, refs) in &self.refs {
+            let suffix = self.scope.suffix.as_deref().expect("module composition");
             let mut classes = vec![format!("{name}_{suffix}")];
-            if let Some(refs) = self.refs.get(name) {
-                pending.extend(refs.iter().rev());
-            }
+            pending.extend(refs.iter().rev());
             while let Some(reference) = pending.pop() {
                 let value = match reference {
                     Reference::Literal(value) => value.clone(),
@@ -64,9 +66,12 @@ impl Module {
                     classes.push(value);
                 }
             }
-            exports.insert(name.clone(), classes);
+            composed.insert(name.clone(), classes);
         }
-        Ok(exports)
+        Ok(Exports {
+            scope: self.scope,
+            composed,
+        })
     }
 }
 
@@ -204,8 +209,8 @@ pub(super) fn compile(
     };
     let exports = compiler.file(file, source)?;
     check_imports(&compiler.css)?;
-    let js = if is_module(file) {
-        facade(&exports, &files.suffix(file))
+    let js = if let Some(suffix) = &exports.scope.suffix {
+        facade(&exports.scope.names, &exports.composed, suffix)
     } else {
         "export {};\n".into()
     };
@@ -286,7 +291,7 @@ impl Compiler<'_> {
         };
         let suffix = is_module(file).then(|| self.files.suffix(file));
         let mut module = Module {
-            scope: Scope::new(suffix.clone()),
+            scope: Scope::new(suffix),
             refs: HashMap::new(),
         };
         if text.contains("@define-mixin") {
@@ -308,11 +313,7 @@ impl Compiler<'_> {
             Context::default(),
         )?;
         self.stack.pop();
-        if let Some(suffix) = suffix {
-            module.exports(&suffix)
-        } else {
-            Ok(Exports::new())
-        }
+        module.exports()
     }
 
     /// Only rewritten CSS needs a second tokenization.
@@ -394,7 +395,11 @@ impl Compiler<'_> {
                     .as_deref()
                     .is_some_and(|key| key.eq_ignore_ascii_case("scope"));
                 let rewritten;
-                let (head, inner) = if !module.scope.scoped() {
+                let plain_pseudo = matches!(item.tokens, [amp, colon, pseudo]
+                    if amp.kind == Kind::Delim(b'&') && colon.kind == Kind::Delim(b':')
+                    && pseudo.kind == Kind::Name && !pseudo.name(src.text).eq_ignore_ascii_case("local")
+                    && !pseudo.name(src.text).eq_ignore_ascii_case("global"));
+                let (head, inner) = if !module.scope.scoped() || plain_pseudo {
                     (item.head, global)
                 } else if name.is_some() && !scope_rule {
                     rewritten = module.scope.at_rule(item.head);
@@ -406,11 +411,25 @@ impl Compiler<'_> {
                     {
                         self.compose(src, &item, module)?;
                     }
-                    let (selector, inner) = module.scope.selector(item.head, global, nested)?;
-                    rewritten = selector;
-                    (rewritten.as_str(), inner)
+                    if let [dot, class] = item.tokens
+                        && dot.kind == Kind::Delim(b'.')
+                        && class.kind == Kind::Name
+                        && dot.end == class.start
+                        && !global
+                    {
+                        self.mark(src, at);
+                        self.css.push('.');
+                        module.scope.write(&mut self.css, &class.name(src.text));
+                        ("", global)
+                    } else {
+                        let (selector, inner) = module.scope.selector(item.head, global, nested)?;
+                        rewritten = selector;
+                        (rewritten.as_str(), inner)
+                    }
                 };
-                self.emit(src, &item, head)?;
+                if !head.is_empty() {
+                    self.emit(src, &item, head)?;
+                }
                 self.css.push('{');
                 self.rules(
                     src,
@@ -490,10 +509,15 @@ impl Compiler<'_> {
                 }
                 let class = token.name(value).into_owned();
                 if let Some(exports) = dep {
-                    let names = exports
-                        .get(&class)
-                        .ok_or_else(|| format!("unknown composed class {class}"))?;
-                    refs.extend(names.iter().cloned().map(Reference::Literal));
+                    if let Some(names) = exports.composed.get(&class) {
+                        refs.extend(names.iter().cloned().map(Reference::Literal));
+                    } else if let Some(suffix) = &exports.scope.suffix
+                        && exports.scope.names.contains(&class)
+                    {
+                        refs.push(Reference::Literal(format!("{class}_{suffix}")));
+                    } else {
+                        return Err(format!("unknown composed class {class}"));
+                    }
                 } else if target.is_some() {
                     refs.push(Reference::Literal(class));
                 } else {
