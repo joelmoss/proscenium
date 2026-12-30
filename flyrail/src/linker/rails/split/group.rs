@@ -38,12 +38,12 @@ struct Cached {
 }
 
 impl Cache {
-    pub(super) fn reuse(
+    fn reuse(
         &mut self,
         project: &super::Project<'_>,
         source: &Source,
         mut enqueue: impl FnMut(Source),
-    ) -> Option<String> {
+    ) -> bool {
         if let Some(old) = self.modules.get_mut(source)
             && old.inputs.fresh()
             && old
@@ -67,9 +67,9 @@ impl Cache {
             for dep in &old.deps {
                 enqueue(dep.clone());
             }
-            return Some(old.code.clone());
+            return true;
         }
-        None
+        false
     }
 
     fn module(
@@ -77,12 +77,12 @@ impl Cache {
         project: &super::Project<'_>,
         source: &Source,
         mut enqueue: impl FnMut(Source),
-    ) -> Result<String, String> {
-        if let Some(code) = self.reuse(project, source, &mut enqueue) {
-            return Ok(code);
+    ) -> Result<(), String> {
+        if self.reuse(project, source, &mut enqueue) {
+            return Ok(());
         }
         let inputs = crate::inputs::Inputs::recording();
-        let (input, css) = project.input(source, &inputs)?;
+        let (mut input, css) = project.input(source, &inputs)?;
         let jsx = project.jsx(source, &input)?;
         let maps = project.config.source_maps && source.authored();
         let mut locations = Vec::new();
@@ -143,9 +143,9 @@ impl Cache {
                     enqueue(dep);
                 }
             }
-            input.source.clone()
+            std::mem::take(&mut input.source)
         } else if css.is_some() {
-            input.source.clone()
+            std::mem::take(&mut input.source)
         } else {
             project.emit(
                 source,
@@ -191,19 +191,19 @@ impl Cache {
                 requests,
                 deps,
                 lazy_urls,
-                code: code.clone(),
+                code,
                 css,
                 eligible,
                 unchanged: false,
             },
         );
-        Ok(code)
+        Ok(())
     }
 }
 
 struct Node {
     file: Source,
-    input: Input,
+    path: String,
     eligible: bool,
     runtime: Option<usize>,
     opaque: bool,
@@ -362,11 +362,15 @@ fn link(
     let mut units = Vec::new();
     for &id in order.iter().rev() {
         let node = &mut nodes[id];
-        let mut input = Input {
-            path: node.input.path.clone(),
-            source: std::mem::take(&mut node.input.source),
-        };
         let original = cache.modules.get_mut(&node.file).unwrap();
+        let mut input = Input {
+            path: node.path.clone(),
+            source: if config.source_maps || original.unit.is_none() || sheets.contains_key(&id) {
+                original.code.clone()
+            } else {
+                String::new()
+            },
+        };
         let mut unit = if let Some(css) = sheets.remove(&id) {
             input.source.insert_str(0, &style(&css));
             flyrail::link_group(&input.source, None, None, false, |_| {
@@ -385,7 +389,7 @@ fn link(
                 |_| Ok(urls.next().unwrap().clone()),
             )?;
             for (request, &dep) in unit.records.requests.iter_mut().zip(&nodes[id].deps) {
-                request.clone_from(&nodes[dep].input.path);
+                request.clone_from(&nodes[dep].path);
             }
             unit
         };
@@ -403,7 +407,7 @@ fn link(
         units.push(Ok(unit));
     }
     for &id in imports {
-        let path = nodes[id].input.path.clone();
+        let path = nodes[id].path.clone();
         units.push(Ok(boundary(&path, &units)));
         inputs.push(Input {
             path,
@@ -453,7 +457,7 @@ pub(crate) fn compile(
         let path = project.module_url(&project.logical(&file)?)?;
         let id = nodes.len();
         let mut deps = Vec::new();
-        let source = cache
+        cache
             .module(&project, &file, |dep: Source| {
                 let next = ids.len();
                 let dep = *ids.entry(dep).or_insert_with_key(|key| {
@@ -466,7 +470,7 @@ pub(crate) fn compile(
                 let mut chain = vec![error];
                 let mut current = parent;
                 while let Some(p) = current {
-                    chain.push(nodes[p].input.path.clone());
+                    chain.push(nodes[p].path.clone());
                     current = nodes[p].parent;
                 }
                 chain.reverse();
@@ -481,7 +485,7 @@ pub(crate) fn compile(
             }
         }
         nodes.push(Node {
-            input: Input { path, source },
+            path,
             file,
             eligible: cached.eligible,
             runtime: cached.runtime,
@@ -542,8 +546,8 @@ pub(crate) fn compile(
         };
         let script = if let Some(Region { order, imports }) = plan {
             queue.extend(&imports);
-            let members: Vec<_> = order.iter().map(|&i| nodes[i].input.path.clone()).collect();
-            let path = nodes[id].input.path.clone();
+            let members: Vec<_> = order.iter().map(|&i| nodes[i].path.clone()).collect();
+            let path = nodes[id].path.clone();
             let code = if let Some((old, prior_demand, code)) = previous.remove(&path)
                 && old == members
                 && prior_demand == demand
@@ -565,15 +569,14 @@ pub(crate) fn compile(
         } else {
             let node = &mut nodes[id];
             queue.extend(&node.deps);
-            if let Some(css) = &node.css {
-                node.input.source.insert_str(0, &style(css));
-            }
             let original = cache.modules.get_mut(&node.file).unwrap();
-            if node.eligible && node.css.is_none() {
+            let code = if let Some(css) = &node.css {
+                style(css) + &original.code
+            } else if node.eligible {
                 if original.native.is_none() {
                     let input = Input {
                         path: project.logical(&node.file)?,
-                        source: std::mem::take(&mut node.input.source),
+                        source: std::mem::take(&mut original.code),
                     };
                     original.native = Some(
                         project.emit(
@@ -585,33 +588,32 @@ pub(crate) fn compile(
                                 .then_some(&mut original.locations),
                         )?,
                     );
-                    if !original.locations.is_empty() {
-                        original.raw = input.source;
-                    }
+                    original.code = input.source;
                 }
-                node.input
-                    .source
-                    .clone_from(original.native.as_ref().unwrap());
-            }
+                original.native.as_ref().unwrap().clone()
+            } else {
+                original.code.clone()
+            };
             let map = if original.locations.is_empty() {
                 None
             } else {
                 let mut map = crate::sourcemap::SourceMap::default();
                 map.queue(
-                    &node.input.path,
-                    &original.raw,
+                    &node.path,
+                    if node.eligible {
+                        &original.code
+                    } else {
+                        &original.raw
+                    },
                     original.locations.clone(),
                     0,
                 );
-                map.finish(&node.input.source, false);
+                map.finish(&code, false);
                 Some(map.into_owned())
             };
-            Script {
-                code: std::mem::take(&mut node.input.source),
-                map,
-            }
+            Script { code, map }
         };
-        let path = &nodes[id].input.path;
+        let path = &nodes[id].path;
         if let Some(map) = script.map {
             maps.insert(path.clone(), map);
         }
@@ -621,11 +623,7 @@ pub(crate) fn compile(
     *snapshot.cache.lock().unwrap() = cache;
     let mut lookup = HashMap::new();
     if project.config.relative_modules || !maps.is_empty() {
-        lookup.extend(
-            nodes
-                .iter()
-                .map(|node| (node.input.path.as_str(), &node.file)),
-        );
+        lookup.extend(nodes.iter().map(|node| (node.path.as_str(), &node.file)));
         for map in maps.values_mut() {
             for source in &mut map.sources {
                 if let Some(file) = lookup.get(source.as_str()) {
@@ -676,8 +674,8 @@ pub(crate) fn compile(
         };
         let mut companions = Vec::new();
         for node in &nodes[..entry_count] {
-            if let Some(url) = extract(&node.input.path)? {
-                companions.push((node.input.path.clone(), url));
+            if let Some(url) = extract(&node.path)? {
+                companions.push((node.path.clone(), url));
             }
         }
         for (name, code) in &mut files {
