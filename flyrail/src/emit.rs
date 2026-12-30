@@ -451,6 +451,95 @@ impl<'a> Plan<'a> {
         }
     }
 
+    fn source_at(&self, at: usize) -> &'a str {
+        match self.tokens[at].text {
+            Text::Source(s) => s,
+            _ => "",
+        }
+    }
+
+    // The position after the group or template that encloses `at` by `depth` levels.
+    fn close(&self, at: usize, mut depth: usize) -> usize {
+        for i in at..self.len() {
+            let s = self.source_at(i);
+            if matches!(s, "(" | "[" | "{") || (s.starts_with('`') && s.ends_with("${")) {
+                depth += 1;
+            } else if matches!(s, ")" | "]" | "}") || (s.starts_with('}') && s.ends_with('`')) {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+        }
+        self.len()
+    }
+
+    // Find the strings and variables that can start the value of this expression. Conditions,
+    // call arguments, property names and the rest of a concatenation do not. False means that
+    // a string needs the compiler to resolve it.
+    fn runtime_specifier(&self, start: usize, end: usize, references: &mut Vec<u32>) -> bool {
+        // A path relative to import.meta.url breaks like a relative specifier.
+        let relative_to_module =
+            (start + 1..end).any(|i| self.source_at(i - 1) == "import" && self.source_at(i) == ".");
+        if relative_to_module
+            && (start..end).any(|i| {
+                (i == start || self.source_at(i - 1) != "+")
+                    && written(self.source_at(i))
+                        .is_some_and(|s| !s.starts_with('/') && !browser_url(s, ""))
+            })
+        {
+            return false;
+        }
+        let mut leading = true;
+        let mut i = start;
+        while i < end {
+            let s = self.source_at(i);
+            let head = s.starts_with('`') && s.ends_with("${");
+            match s {
+                "(" | "[" if leading => {}
+                "`${" | "await" | "new" if leading => {}
+                "{" if leading => leading = false,
+                "(" | "[" | "{" => {
+                    i = self.close(i, 0);
+                    continue;
+                }
+                "?" | ":" | "||" | "&&" | "??" | "," | "=>" => leading = true,
+                _ if head || (s.starts_with('}') && s.ends_with("${")) => {
+                    if leading && written(s).is_none_or(|s| !browser_url(s, "")) {
+                        return false;
+                    }
+                    i = self.close(i, usize::from(!head));
+                    leading = false;
+                    continue;
+                }
+                _ => {
+                    let next = if i + 1 < end {
+                        self.source_at(i + 1)
+                    } else {
+                        ""
+                    };
+                    let tested = TESTS.contains(&next) || next == "instanceof";
+                    let key = next == ":" && i > start && self.source_at(i - 1) == ",";
+                    if leading && !tested && !key {
+                        if written(s).is_some_and(|s| !browser_url(s, "")) {
+                            return false;
+                        }
+                        if self.tokens[i].role == Role::Reference
+                            && !matches!(next, "." | "?." | "(" | "[" | "=>")
+                            && !next.starts_with('`')
+                        {
+                            references.push(self.tokens[i].offset);
+                        }
+                    }
+                    leading = false;
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    // Bindings that can hold a specifier only the compiler can resolve, by binding ID.
     #[cfg(feature = "rails")]
     fn unsupported_bindings(&self) -> HashSet<usize> {
         let mut unsupported: HashSet<usize> = self

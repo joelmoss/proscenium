@@ -35,8 +35,19 @@ struct Package {
 #[derive(Debug)]
 pub(crate) enum ResolveError {
     NotFound(String),
-    NotExported { subpath: String, package: PathBuf },
-    InvalidTarget { target: String, package: PathBuf },
+    NotExported {
+        subpath: String,
+        package: PathBuf,
+    },
+    InvalidTarget {
+        target: String,
+        package: PathBuf,
+    },
+    /// The `browser` field maps `key` to false. A script gets an empty module in its place.
+    Disabled {
+        key: String,
+        package: PathBuf,
+    },
     Other(String),
 }
 
