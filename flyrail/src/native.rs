@@ -55,6 +55,23 @@ pub unsafe extern "C" fn flyrail_module(snapshot: &Snapshot, entry: *const c_cha
     }
 }
 
+// For a test runner outside the browser: JSON of the code and where each import leads. The entry
+// is a canonical logical path. `map` appends an inline source map to authored modules.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_test_module(
+    snapshot: &Snapshot,
+    entry: *const c_char,
+    map: bool,
+) -> Output {
+    match guard(|| {
+        let entry = unsafe { CStr::from_ptr(entry) }.to_str()?;
+        split::bun::module(snapshot, entry, map)
+    }) {
+        Ok(json) => output(json, false),
+        Err(message) => output(message, true),
+    }
+}
+
 // The caller supplies 65 zeroed bytes for the revision and, only on a debug request, a map
 // output slot. A module with no authored source leaves its revision empty.
 #[unsafe(no_mangle)]

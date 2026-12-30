@@ -21,6 +21,8 @@ module Proscenium
         attach_function :flyrail_open, [:string, Output.by_ref], :pointer, blocking: true
         attach_function :flyrail_close, [:pointer], :void
         attach_function :flyrail_module, %i[pointer string], Output.by_value, blocking: true
+        attach_function :flyrail_test_module, %i[pointer string bool], Output.by_value,
+                        blocking: true
         attach_function :flyrail_asset, %i[pointer string bool pointer pointer], Output.by_value,
                         blocking: true
         attach_function :flyrail_stylesheet, %i[pointer string], Output.by_value, blocking: true
@@ -39,6 +41,10 @@ module Proscenium
       def compile(entry) = consume(flyrail_module(@snapshot, entry))
       def stylesheet(entry) = consume(flyrail_stylesheet(@snapshot, entry))
       def resolve(entry) = JSON.parse(consume(flyrail_resolve(@snapshot, entry)))
+
+      def test_module(entry, map:)
+        JSON.parse(consume(flyrail_test_module(@snapshot, entry, map)))
+      end
 
       def asset(entry, stylesheet:, map:)
         revision = FFI::MemoryPointer.new(:char, 65)

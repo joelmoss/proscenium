@@ -30,6 +30,43 @@ fn load(dir: &Dir, extra: &str) -> Snapshot {
     Snapshot::from_json(config.as_bytes(), &dir.0).unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn linked_packages_require_a_matching_installation() {
+    use std::os::unix::fs::symlink;
+    let dir = Dir::new(
+        "linked-package",
+        &[
+            (
+                "app/package.json",
+                r#"{"dependencies":{"lib":"link:../lib"}}"#,
+            ),
+            ("app/node_modules/other.js", ""),
+            ("lib/package.json", "{}"),
+            ("lib/index.js", "export default 1"),
+            ("other/index.js", "export default 2"),
+        ],
+    );
+    let snapshot = Snapshot::from_json(br#"{"root":"app"}"#, &dir.0).unwrap();
+    let project = snapshot.project().unwrap();
+    let file = dir.0.join("lib/index.js").canonicalize().unwrap();
+    let link = dir.0.join("app/node_modules/lib");
+    assert!(project.identity(&file).is_err());
+    symlink("../../lib", &link).unwrap();
+    assert_eq!(
+        project.identity(&file).unwrap().1,
+        "/node_modules/lib/index.js"
+    );
+    std::fs::remove_file(&link).unwrap();
+    symlink("../../other", link).unwrap();
+    assert!(project.identity(&file).is_err());
+    assert!(
+        project
+            .identity(&dir.0.join("other/index.js").canonicalize().unwrap())
+            .is_err()
+    );
+}
+
 fn emitted(snapshot: &Snapshot, file: &str) -> (String, Vec<Source>) {
     let project = snapshot.project().unwrap();
     let mut deps = Vec::new();

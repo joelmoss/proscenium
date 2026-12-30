@@ -5,7 +5,7 @@ import { join } from "node:path";
 // The client on its own, against a fake daemon this test controls, so the daemon can be made to
 // die. Not through a second `register()`, which would leave a dead plugin registered for the rest
 // of the run.
-import { Daemon } from "../../../../lib/proscenium/runtime/bootstrap.js";
+import { Daemon } from "@rubygems/proscenium/runtime/bootstrap.js";
 
 // Long enough for a rejection that is coming, short enough that a request nothing will ever
 // settle fails the test rather than hanging it.

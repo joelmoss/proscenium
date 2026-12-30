@@ -35,6 +35,8 @@ module Proscenium
     def resolve(path)
       return [path, ''] if path.start_with?('https://', 'http://', '//')
 
+      # Rails callers also pass app-relative filenames without a leading slash.
+      path = "/#{path}" if !path.start_with?('/') && Rails.root.join(path).file?
       compiler.resolve(path)
     rescue Compiler::Failure => e
       raise Builder::ResolveError.new(path, e.message)
@@ -49,34 +51,52 @@ module Proscenium
       raise Builder::BuildError.new(path, e.message)
     end
 
+    # Compiles a module for a JavaScript test runner. `external` names the modules that the runner
+    # provides itself. Returns the code, and the file behind each import, or nil when it has none.
+    def test_module(path, map:, external:)
+      identifier = path.delete_prefix('/')
+      ActiveSupport::Notifications.instrument('build.proscenium', identifier:) do
+        compiler(external:).test_module(path, map:).values_at('code', 'imports')
+      end
+    rescue Compiler::Failure => e
+      raise Builder::BuildError.new(path, e.message)
+    end
+
     # `precompiled` is the value of `proscenium.env.PRECOMPILED`, so it is part of the snapshot.
-    def compiler(precompiled: false)
+    # `external` is added to the app's own. Each combination keeps its own snapshot, so a test
+    # runner can alternate between them.
+    def compiler(precompiled: false, external: [])
       reason = Builder.refusal
       raise Compiler::Failure, reason if reason
 
       generation = Resolver.generation
       LOCK.synchronize do
-        unless @compiler && @generation == generation && @precompiled == precompiled
-          Compiler.load_library(Proscenium.config.flyrail_library) unless @compiler
-          @compiler = Compiler.new(configuration(generation, precompiled:))
-          @generation = generation
-          @precompiled = precompiled
+        unless @compilers
+          Compiler.load_library(Proscenium.config.flyrail_library)
+          @compilers = {}
         end
-        @compiler
+        unless @generation == generation
+          @compilers.clear
+          @generation = generation
+        end
+        @compilers[[precompiled, external]] ||=
+          Compiler.new(configuration(generation, precompiled:, external:))
       end
     end
 
-    def configuration(generation, precompiled: false)
+    def configuration(generation, precompiled: false, external: [])
       project = Contexts::Map.project_root
       environment = Rails.env.to_s
+      published = Rails.env.production? && external.empty?
       JSON.generate(root: Rails.root.to_s, project_root: project, gems: BundledGems.paths,
                     contexts: Contexts::Map.config(project, generation).fetch(:DependencyContexts),
                     environment:, conditions: [environment], env_vars:, precompiled:,
                     jsx_dev: Rails.env.development?,
-                    relative_modules: Rails.env.production?,
+                    relative_modules: published,
                     source_maps: Rails.env.production? && Proscenium.config.flyrail_source_maps,
-                    signing_key: Rails.env.production? ? nil : key,
-                    aliases: Proscenium.config.aliases, external: Proscenium.config.external.to_a)
+                    signing_key: published ? nil : key,
+                    aliases: Proscenium.config.aliases,
+                    external: Proscenium.config.external.to_a + external)
     end
 
     # The app's declared variables that are set. The compiler defines the built-in names itself,

@@ -144,6 +144,10 @@ impl Project<'_> {
             (root, "/@project".to_string())
         } else if let Some((root, name)) = self.contexts.owner(file) {
             (root, format!("/node_modules/@rubygems/{name}"))
+        } else if !file.starts_with(&self.config.root)
+            && let Some((root, name)) = self.contexts.linked_package(file)
+        {
+            (root, format!("/node_modules/{name}"))
         } else {
             (self.config.root.as_path(), String::new())
         };

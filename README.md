@@ -857,12 +857,14 @@ bun test
 
 ### What you test is what you ship
 
-Every module you import is fetched through your application's own middleware stack, by a single
-`rails runner` process the preload starts for the run and talks to over a Unix socket. Not rebuilt
-with settings of the test harness's choosing - actually served, the same way a browser request is.
-So your `config.proscenium` settings apply as-is: bundling, minification, code splitting, aliases,
-externals and environment variables are whatever your app is configured to use. `.rjs` files are
-rendered by your own routes.
+The preload starts one `rails runner` process for the test run and talks to it over a Unix socket.
+Rails renders `.rjs` files through your routes.
+
+With Flyrail, the runner uses the same compiler as Rails for test files and their imports.
+Bun supplies `bun:*` and `node:*`. Flyrail returns JavaScript for CSS Modules without inserting
+stylesheets into a page. Use a browser test to check the cascade.
+
+With esbuild, the runner fetches application modules through your middleware stack.
 
 The test file itself is the one exception, because no browser ever requests one: it is built
 directly rather than served, with its output read as a string instead of written, code splitting

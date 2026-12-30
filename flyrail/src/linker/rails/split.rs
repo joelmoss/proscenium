@@ -1,5 +1,6 @@
 //! Preserve the browser's module graph, including live bindings, async cycles and import().
 //! The two delivery modes differ only in which resolved modules the caller asks us to emit.
+pub(crate) mod bun;
 pub(crate) mod check;
 pub(crate) mod group;
 pub(super) mod sheets;
@@ -88,6 +89,18 @@ struct Script {
 }
 
 impl Script {
+    // `locations` is empty when no map is wanted.
+    fn new(input: &crate::Input, code: String, locations: Vec<[usize; 2]>) -> Self {
+        if locations.is_empty() {
+            return Self { code, map: None };
+        }
+        let mut map = SourceMap::default();
+        map.queue(&input.path, &input.source, locations, 0);
+        map.finish(&code, false);
+        let map = Some(map.into_owned());
+        Self { code, map }
+    }
+
     // Only the standalone trial format embeds maps. Rails never needs to parse its own output.
     fn inline(mut self) -> Result<String, serde_json::Error> {
         if let Some(map) = self.map {
@@ -397,21 +410,14 @@ impl Project<'_> {
             return Ok(Script { code, map: None });
         }
         let mut locations = Vec::new();
-        let mut code = self.emit(
+        let code = self.emit(
             source,
             &input,
             enqueue,
             None,
             (maps && source.authored()).then_some(&mut locations),
         )?;
-        let mut map = if locations.is_empty() {
-            None
-        } else {
-            let mut map = SourceMap::default();
-            map.queue(&input.path, &input.source, locations, 0);
-            map.finish(&code, false);
-            Some(map.into_owned())
-        };
+        let Script { mut code, mut map } = Script::new(&input, code, locations);
         if self.config.signing_key.is_some() {
             sheets::gate(&mut code, map.as_mut(), |path| {
                 Ok(path

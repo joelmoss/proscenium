@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import AtIcon from "/lib/bun_fixtures/svg.tsx";
+import AtIcon from "/lib/bun_fixtures/svg.jsx";
 
-test("an svg imported from tsx is a component", () => {
-  expect(typeof AtIcon).toBe("function");
+test("an svg imported from jsx is a component", () => {
+  expect(AtIcon().type).toBe("svg");
 });

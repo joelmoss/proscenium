@@ -23,7 +23,9 @@ module Proscenium
     #       ├── {"id":1,"op":"handshake"} ─────▶  pool ──▶ config + pluginPath
     #       ├── {"id":2,"op":"resolve",...} ───▶  pool ──▶ Resolver.resolve
     #       ├── {"id":3,"op":"build",...} ─────▶  pool ──▶ Rails.application.call, or the
-    #       │                                  │           builder for the entry point
+    #       │                                  │           builder for the entry point. With
+    #       │                                  │           Flyrail, its compiler for any module
+    #       │                                  │           that a route does not render
     #       └── {"id":4,"op":"shutdown"} ──────▶  pool ──▶ closes the listener
     #
     # There is no `rjs` op: a `.rjs` path is fetched by `build` like anything else, and happens to
@@ -33,8 +35,8 @@ module Proscenium
     # evaluating CODE, so anything an initializer or a gem prints to stdout is already on the wire
     # before this class runs. A socket cannot be written to by accident.
     class Server
-      # Modules the runtime provides itself, added to `External` for the entry-point build only.
-      # See `build_entry` for why.
+      # Modules the runtime provides itself, added to the app's externals. Flyrail compiles every
+      # module with them, the legacy builder only the entry point: see `build_entry` for why.
       RUNTIME_MODULES = ['bun:*', 'node:*'].freeze
 
       # What a module may come back as. A source map is JSON; everything else a JavaScript runtime
@@ -234,10 +236,13 @@ module Proscenium
             pluginPath: File.expand_path('bun.js', __dir__),
             rubyGems: Proscenium::BundledGems.paths,
             aliases: Proscenium.config.aliases,
-            environment: Rails.env.to_s
+            environment: Rails.env.to_s,
+            flyrail: flyrail?
           }
         }
       end
+
+      def flyrail? = Proscenium.config.flyrail_library.present?
 
       # Resolution is Ruby's job, in both directions. `Resolver.resolve` already knows the corners -
       # which paths belong to a bundled gem, which gem root a virtual `@rubygems/*` path maps to,
@@ -285,19 +290,66 @@ module Proscenium
         sourcemap = request.fetch('sourcemap', true) ? true : false
 
         refuse_while_installing!
-        cached(path, sourcemap) do
-          code = serve_or_build(path, sourcemap: sourcemap)
+        return build_with_flyrail(path, sourcemap: sourcemap) if flyrail?
 
-          # esbuild passes a mis-encoded source's bytes through, and scanning them below would
-          # raise a bare "invalid byte sequence in UTF-8" that names no module.
-          unless code.valid_encoding?
-            raise EncodingError, "#{path} built to output that is not valid UTF-8"
-          end
+        cached(path, sourcemap) { scanned(path, serve_or_build(path, sourcemap: sourcemap)) }
+      end
 
-          # A source map has no imports to resolve, and the client discards the field, so scanning
-          # it is work nobody reads.
-          path.end_with?('.map') ? { code: code } : { code: code, imports: resolve_imports(code) }
+      # The reply for code whose imports are not known, so have to be found in it.
+      #
+      # Anchored on import syntax rather than on any quoted path-shaped string. An app constant
+      # like "/api/v1/thing.json" is not an import, and treating it as one meant a full
+      # `Rails.application.call` per data literal - which for a route with side effects is a
+      # request the developer never wrote. Handles minified output too, where the space goes:
+      # `from"/x.js"`.
+      def scanned(path, code)
+        # esbuild passes a mis-encoded source's bytes through, and scanning them below would
+        # raise a bare "invalid byte sequence in UTF-8" that names no module.
+        unless code.valid_encoding?
+          raise EncodingError, "#{path} built to output that is not valid UTF-8"
         end
+
+        # A source map has no imports to resolve, and the client discards the field, so scanning
+        # it is work nobody reads.
+        return { code: code } if path.end_with?('.map')
+
+        { code: code, imports: resolve_imports(code.scan(IMPORT_SPECIFIER).flatten.uniq) }
+      end
+
+      # Each module is compiled on its own, and its imports are signed URLs that come back here.
+      # A signed URL names a module the compiler already resolved, so any failure is final.
+      #
+      # Not cached: the output also depends on files other than the module's own, such as those a
+      # CSS module composes from or a computed import matches.
+      def build_with_flyrail(path, sourcemap:)
+        if path.start_with?(Flyrail::PREFIX)
+          entry = Flyrail.verified_path(path)
+          raise ProtocolError, "#{path} is not a signed module" unless entry
+        elsif !source_file?(path) && (code = serve(path))
+          return scanned(path, code)
+        else
+          entry = Flyrail.resolve(path).first
+        end
+
+        code, files = Flyrail.test_module(entry, map: sourcemap, external: RUNTIME_MODULES)
+        { code: code, imports: compiled_imports(files) }
+      end
+
+      # Whether an unsigned path names a file to compile, rather than something Rails may render.
+      # A file of a gem or of the project's packages can be outside the app root.
+      def source_file?(path)
+        path.start_with?('/node_modules/', '/@project/') || File.file?(File.join(Rails.root, path))
+      end
+
+      # The compiler reports the file behind each import. One without a file of its own is either
+      # generated by the compiler, and has a signed URL, or is rendered by Rails.
+      def compiled_imports(files)
+        generated, rendered = files.select { |_, file| file.nil? }.keys
+                                   .partition { |spec| spec.start_with?(Flyrail::PREFIX) }
+
+        files.compact.to_h { |spec, file| [spec, { urlPath: spec, absPath: file }] }
+             .merge(generated.index_with { |spec| materialise(spec, "// #{spec}\n") })
+             .merge(resolve_imports(rendered))
       end
 
       # Everything `build` is given has to be a url path - the thing a browser would put in a GET -
@@ -389,14 +441,8 @@ module Proscenium
       # the plugin's `^/` filter will be asked about. A specifier that cannot be resolved is
       # skipped rather than failing the build: a genuinely broken import fails more clearly at
       # resolve time.
-      #
-      # Anchored on import syntax rather than on any quoted path-shaped string. An app constant
-      # like "/api/v1/thing.json" is not an import, and treating it as one meant a full
-      # `Rails.application.call` per data literal - which for a route with side effects is a
-      # request the developer never wrote. Handles minified output too, where the space goes:
-      # `from"/x.js"`.
-      def resolve_imports(code)
-        code.scan(IMPORT_SPECIFIER).flatten.uniq.each_with_object({}) do |spec, acc|
+      def resolve_imports(specifiers)
+        specifiers.each_with_object({}) do |spec, acc|
           acc[spec] = resolution_for(spec)
         rescue StandardError
           next
@@ -419,6 +465,12 @@ module Proscenium
         code = serve(spec)
         raise ProtocolError, "#{spec} is not served by this app" if code.nil?
 
+        materialise(spec, code)
+      end
+
+      # Gives a module with no file of its own one that no other module shares. The client loads it
+      # by asking for `spec` again, so the contents are never what runs.
+      def materialise(spec, code)
         relative = File.join(MATERIALISED_DIR, "#{Digest::SHA1.hexdigest(spec)[0, 12]}.js")
         target = Rails.root.join(relative)
         FileUtils.mkdir_p(target.dirname)

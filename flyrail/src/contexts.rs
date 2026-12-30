@@ -11,6 +11,7 @@ pub(crate) struct Contexts {
     // Rails root may be below it.
     project: PathBuf,
     gems: HashMap<PathBuf, Gem>,
+    links: OnceLock<HashMap<PathBuf, String>>,
 }
 
 #[derive(Default)]
@@ -57,6 +58,7 @@ impl Contexts {
             root: root.to_owned(),
             project: project_root.to_owned(),
             gems: owners,
+            links: OnceLock::new(),
         })
     }
 
@@ -102,6 +104,47 @@ impl Contexts {
         };
         let inside = packages.strip_prefix("node_modules").ok()?;
         (!inside.as_os_str().is_empty()).then_some(self.project.as_path())
+    }
+
+    // A pnpm link: dependency may live outside every Rails root. Authorize only the directory
+    // explicitly declared by the app, and only while the installed link points to that directory.
+    pub(crate) fn linked_package(&self, file: &Path) -> Option<(&Path, &str)> {
+        let links = self.links.get_or_init(|| {
+            let mut links = HashMap::new();
+            let Ok(data) = std::fs::read(self.root.join("package.json")) else {
+                return links;
+            };
+            let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&data) else {
+                return links;
+            };
+            for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+                let Some(packages) = manifest[section].as_object() else {
+                    continue;
+                };
+                for (name, spec) in packages {
+                    let Some(path) = spec.as_str().and_then(|s| s.strip_prefix("link:")) else {
+                        continue;
+                    };
+                    let parts = name.split('/');
+                    if name.contains(['\\', ':'])
+                        || parts.clone().any(|s| matches!(s, "" | "." | ".."))
+                        || parts.count() != if name.starts_with('@') { 2 } else { 1 }
+                    {
+                        continue;
+                    }
+                    if let Ok(root) = self.root.join(path).canonicalize()
+                        && !self.root.starts_with(&root)
+                        && root.join("package.json").is_file()
+                    {
+                        links.entry(root).or_insert_with(|| name.clone());
+                    }
+                }
+            }
+            links
+        });
+        let (root, name) = file.ancestors().find_map(|p| links.get_key_value(p))?;
+        let installed = self.root.join("node_modules").join(name);
+        (installed.canonicalize().ok()? == *root).then_some((root, name))
     }
 
     pub(crate) fn package_base<'a>(
