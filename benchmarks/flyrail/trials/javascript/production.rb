@@ -52,19 +52,30 @@ if Rails.env.production? && !ARGV.include?('--serve-only')
   app.load_tasks
   Rake::Task['environment'].invoke
   before = ResidentMemory.peak_bytes
-  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  Rake::Task['assets:precompile'].invoke
-  elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  if ARGV.include?('--profile')
+    require_relative 'rebuilds'
+    profile = Rebuilds.measure
+  else
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    Rake::Task['assets:precompile'].invoke
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  end
   Proscenium::Manifest.load!
 end
 peak = ResidentMemory.peak_bytes
-server = Puma::Server.new(app.instance, nil, { min_threads: 1, max_threads: 4 })
+worker = app.instance
+if ARGV.include?('--dev')
+  require_relative 'reload_metrics'
+  worker = ReloadMetrics.new(worker)
+end
+server = Puma::Server.new(worker, nil, { min_threads: 1, max_threads: 4 })
 server.add_tcp_listener('127.0.0.1', 0)
 server.run
 begin
   info = { port: server.connected_ports.fetch(0), ruby: RUBY_DESCRIPTION, rails: Rails.version,
            yjit: defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?, build_ms: elapsed * 1000,
            before_bytes: before, peak_bytes: peak }
+  info[:profile] = profile if profile
   IO.new(3, 'w').tap { it.puts(JSON.generate(info)) }.close
   $stdin.read
 ensure
