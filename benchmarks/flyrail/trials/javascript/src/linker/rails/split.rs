@@ -2,7 +2,7 @@
 //! The two delivery modes differ only in which resolved modules the caller asks us to emit.
 pub(crate) mod check;
 pub(crate) mod group;
-mod sheets;
+pub(super) mod sheets;
 mod versions;
 use super::{Project, Snapshot, flyrail};
 use crate::emit::Request;
@@ -335,7 +335,7 @@ pub(crate) fn stylesheet(snapshot: &Snapshot, entry: &str) -> Result<String, Box
     let project = snapshot.project()?;
     let source = project.entry(entry)?;
     if project.config.signing_key.is_some() && project.logical(&source)? == entry {
-        return Ok(project.sheet(source)?);
+        return Ok(project.sheet(source, &snapshot.sheets)?);
     }
     if project.logical(&source)? != entry || !entry.ends_with(".css") {
         return Err("expected a canonical stylesheet path".into());

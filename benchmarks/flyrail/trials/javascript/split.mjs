@@ -527,8 +527,14 @@ async function grouped(browser) {
     File.write(File.join(root,'group/store.js'), 'export let n=2;export function inc(){n++}')
     abort 'stale JS' if verify.call(*ARGV) == initial
     before = verify.call(*ARGV)
+    signed = Proscenium::Flyrail::Compiler.new(JSON.generate(root: root, signing_key: 'test'))
+    css = -> { signed.stylesheet('/group/lazy.js') }
+    original = css.call
+    abort 'missing lazy style' unless original.include?('body')
     File.write(File.join(root,'group/c.css'), 'body{color:orange}')
     abort 'stale CSS' if verify.call(*ARGV) == before
+    fresh = Proscenium::Flyrail::Compiler.new(JSON.generate(root: root, signing_key: 'test'))
+    abort 'stale entry stylesheet' unless css.call != original && css.call == fresh.stylesheet('/group/lazy.js')
     verify.call(*ARGV, 'group/store.js')
     verify.call(*ARGV)
     initial = verify.call('app/main.js')

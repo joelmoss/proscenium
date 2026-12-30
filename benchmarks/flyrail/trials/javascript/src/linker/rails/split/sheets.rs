@@ -1,9 +1,55 @@
 use super::{Project, Source, flyrail};
-use std::collections::HashSet;
+use crate::inputs::Inputs;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+pub(crate) struct Cache(Mutex<HashMap<PathBuf, Arc<Node>>>);
+
+struct Node {
+    inputs: Inputs,
+    css: Option<String>,
+    imports: Vec<String>,
+}
+
+impl Cache {
+    // Cache parsed requests, not their resolution. A newly added file can shadow the old
+    // target without changing the importer. Never hold the graph lock over filesystem I/O.
+    fn node(&self, project: &Project<'_>, file: &Path) -> Result<Arc<Node>, String> {
+        let cached = self.0.lock().unwrap().get(file).cloned();
+        if let Some(node) = cached
+            && node.inputs.fresh()
+        {
+            return Ok(node);
+        }
+        let inputs = Inputs::recording();
+        let (input, css) = project.read(file, &inputs)?;
+        let mut imports = Vec::new();
+        if css.is_none() {
+            let jsx = input.path.ends_with(".jsx");
+            for edge in flyrail::parse(&input.source, jsx)? {
+                if edge.kind == "static"
+                    && !project.external(&edge.path)
+                    && edge.path != "proscenium/i18n"
+                {
+                    imports.push(edge.path.into_owned());
+                }
+            }
+        }
+        let node = Arc::new(Node {
+            inputs,
+            css,
+            imports,
+        });
+        self.0.lock().unwrap().insert(file.to_owned(), node.clone());
+        Ok(node)
+    }
+}
 
 impl Project<'_> {
     // Follow only static edges. A lazy root gets its own walk when requested.
-    pub(super) fn sheet(&self, root: Source) -> Result<String, String> {
+    pub(super) fn sheet(&self, root: Source, cache: &Cache) -> Result<String, String> {
         let mut stack = vec![root];
         let mut seen = HashSet::new();
         let mut sheet = String::new();
@@ -12,20 +58,13 @@ impl Project<'_> {
                 continue;
             }
             let Source::File(file) = source else { continue };
-            let (input, css) = self.read(&file, &Default::default())?;
-            if let Some(css) = css {
-                sheet.push_str(&css);
+            let node = cache.node(self, &file)?;
+            if let Some(css) = &node.css {
+                sheet.push_str(css);
                 sheet.push('\n');
-                continue;
             }
-            let jsx = input.path.ends_with(".jsx");
-            for edge in flyrail::parse(&input.source, jsx)?.into_iter().rev() {
-                if edge.kind == "static"
-                    && !self.external(&edge.path)
-                    && edge.path != "proscenium/i18n"
-                {
-                    stack.push(Source::File(self.locate(&file, &edge.path)?));
-                }
+            for request in node.imports.iter().rev() {
+                stack.push(Source::File(self.locate(&file, request)?));
             }
         }
         Ok(sheet)

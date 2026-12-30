@@ -548,7 +548,7 @@ pub(crate) fn compile(
             if let Some(url) = urls.get(path) {
                 return Ok(Clone::clone(url));
             }
-            let css = project.sheet((*source).clone())?;
+            let css = project.sheet((*source).clone(), &snapshot.sheets)?;
             let url = (!css.is_empty()).then(|| {
                 let digest = Sha256::digest(css.as_bytes());
                 sheets.insert(format!("/styles/{digest:x}.css"), css);
