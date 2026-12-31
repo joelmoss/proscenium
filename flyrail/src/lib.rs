@@ -31,6 +31,7 @@ mod oxc;
 mod oxc_emit;
 #[cfg(feature = "profile")]
 mod profile;
+mod regexp;
 #[cfg(feature = "rails")]
 mod resolver;
 mod sourcemap;

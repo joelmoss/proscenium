@@ -1,8 +1,6 @@
 // Throwaway parser trial. Tokens borrow the input. The grammar, not the previous token,
 // decides when to switch to template, regexp or JSX text.
 use crate::emit::{Plan, Text};
-use oxc_allocator::Allocator;
-use oxc_regular_expression::LiteralParser;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -100,7 +98,6 @@ pub struct Lexer<'a> {
     pub rest: &'a str,
     pub size: usize,
     pub names: Names<'a>,
-    pattern_arena: Allocator,
 }
 
 // A token starting with a backslash is always an escaped identifier.
@@ -272,7 +269,6 @@ impl<'a> Lexer<'a> {
                 escaped: false,
                 known: None,
             },
-            pattern_arena: Allocator::default(),
             line_break: false,
         };
         if source.starts_with("#!") {
@@ -498,14 +494,11 @@ impl<'a> Lexer<'a> {
                     // Plain characters, anchors, dots and alternatives cannot form
                     // a syntax error by themselves. Never compile or run a pattern.
                     if needs_parser {
-                        self.pattern_arena.reset();
-                        LiteralParser::new(
-                            &self.pattern_arena,
+                        crate::regexp::validate(
                             &body[..i],
-                            unicode,
-                            Default::default(),
+                            unicode.is_some(),
+                            unicode == Some("v"),
                         )
-                        .parse()
                         .map_err(|e| format!("invalid regular expression at byte {start}: {e}"))?;
                     }
                     self.extend(rest);
@@ -559,7 +552,7 @@ fn regexp_flags(mut rest: &str, mut offset: usize) -> Result<(&str, Option<&'sta
     Ok((rest, unicode))
 }
 
-fn escaped_code(s: &mut &str, unicode: bool) -> Result<u32, &'static str> {
+pub(crate) fn escaped_code(s: &mut &str, unicode: bool) -> Result<u32, &'static str> {
     let digits;
     if unicode && s.starts_with('{') {
         let body = &s[1..];

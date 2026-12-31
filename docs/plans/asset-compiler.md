@@ -1239,18 +1239,16 @@ do not close the literal. All four JavaScript line terminators end the scan with
 error, even after a backslash. See the [ECMAScript lexical grammar](https://tc39.es/ecma262/multipage/ecmascript-language-lexical-grammar.html#sec-literals-regular-expression-literals).
 
 For the [pattern grammar](https://tc39.es/ecma262/multipage/text-processing.html#sec-patterns),
-the trial now depends directly on Oxc's standalone
-[`LiteralParser`](https://docs.rs/oxc_regular_expression/0.165.1/oxc_regular_expression/struct.LiteralParser.html).
-The comparison build already included this crate. Flyrail still parses and prints
-the JavaScript itself, but it no longer has an independent implementation of every
-syntax check. V8 is the reference for acceptance.
+[Flyrail](../../flyrail/src/regexp.rs) checks groups, references, quantifiers,
+escapes and character classes, including Unicode sets. V8 is the reference for
+acceptance. Only the optional comparison build uses Oxc.
 
 Plain characters, dots, anchors and alternatives need no pattern tree. For more
-complex literals, Flyrail passes the body and Unicode mode to the pattern parser,
-then discards the tree. It reuses the allocation arena within the file. The compiler
-does not evaluate a pattern or try to validate strings passed to `new RegExp()`.
+complex literals, Flyrail validates the body in the mode selected by the flags
+without building a tree. The compiler does not evaluate a pattern or try to
+validate strings passed to `new RegExp()`.
 
-### Coverage and cost
+### Coverage and cost of the original Oxc trial
 
 Both paths rejected all 30 invalid generated literals. The 107 valid slash cases
 ran in both output modes with unchanged emitted bytes, location maps and dependency

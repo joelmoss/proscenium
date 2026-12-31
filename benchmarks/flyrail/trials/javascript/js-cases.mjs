@@ -45,6 +45,154 @@ export function* cases() {
   yield* invalidTokens()
   yield* invalidGrammar()
   yield* invalidModules()
+  // Last, so that adding a pattern leaves the numbered paths of every other case alone.
+  yield* regexps()
+}
+
+// Regular expression syntax differs between legacy, `u` and `v` patterns. Valid literals are in
+// slash/regexp-<topic>. Every invalid one shares the family of the other regexp tokens.
+export function* regexps() {
+  const literal = (topic, pattern, flags, accepted, text) => accepted
+    ? valid(`slash/regexp-${topic}`, `const re = /${pattern}/${flags};\nconst hit = re.exec(${JSON.stringify(text)});\nexport default [re.source, re.flags, hit && [...hit], hit?.groups ? { ...hit.groups } : null];`)
+    : invalid('token-regexp', `const value = /${pattern}/${flags};`)
+  for (const [topic, { text, accepts }] of Object.entries(regexpSyntax)) {
+    for (const [modes, patterns] of Object.entries(accepts)) {
+      for (const pattern of patterns) {
+        for (const mode of ['-', 'u', 'v']) yield literal(topic, pattern, mode === '-' ? '' : mode, modes.includes(mode), text)
+      }
+    }
+  }
+
+  // A name may repeat only when no single match can take part in both groups. Names compare
+  // after decoding escapes, without Unicode normalisation.
+  const names = [['a', 'a', true], ['a', raw`\u0061`, true], [raw`\u{1d49c}`, raw`\ud835\udc9c`, true], ['𝒜', raw`\u{1D49C}`, true], ['a', 'b', false], ['a', 'A', false], ['é', 'e\u0301', false]]
+  const layouts = [
+    [true, (a, b) => `${a}|${b}`],
+    [true, (a, b) => `(?:${a}|${b})+`],
+    [true, (a, b) => `(${a})|(${b})`],
+    [true, (a, b) => `(?=${a})x|(?!${b})y`],
+    [true, (a, b) => `(?:(?:${a}|z)w|${b})`],
+    [true, (a, b) => `(?<outer>${a}|(?:${b}|w))`],
+    [false, (a, b) => `${a}${b}`],
+    [false, (a, b) => `(?:${a}|z)${b}`],
+    [false, (a, b) => `(?:${a}|z)(?:w|${b})`],
+    [false, (a, b) => `(?=${a})${b}`],
+    [false, (a, b) => `z|${a}(?:w|${b})`],
+    [false, (a, b) => `(?<=${a}|z)(?:${b})?`],
+  ]
+  for (const [i, [[left, right, same], [disjoint, layout]]] of [...product(names, layouts)].entries()) {
+    const pattern = layout(`(?<${left}>x)`, `(?<${right}>y)`)
+    yield literal('names', pattern, ['', 'u', 'v'][(i + Math.floor(i / layouts.length)) % 3], disjoint || !same, 'xyx')
+  }
+
+  // Every set of modifiers added, crossed with every set removed.
+  const modifiers = ['', 'i', 'm', 's', 'mi', 'si', 'sm', 'ims']
+  for (const [i, [add, remove]] of [...product(modifiers, modifiers)].entries()) {
+    const accepted = Boolean(add || remove) && ![...add].some(flag => remove.includes(flag))
+    yield literal('modifiers', `(?${add}-${remove}:^B.)c`, ['', 'u', 'v'][i % 3], accepted, 'a\nb\nc')
+  }
+}
+
+// Patterns grouped by the modes which accept them: `-` for legacy, then `u` and `v`. The modes
+// missing from a key must reject the pattern, so each one is tried three times.
+const regexpSyntax = {
+  names: {
+    text: 'xx yy k<a>x',
+    accepts: {
+      '-uv': [
+        raw`(?<a>x)\k<a>`, raw`\k<a>(?<a>x)`, raw`(?<a>x\k<a>)`, raw`(?<a>x)|\k<a>y`, raw`(?:(?<a>x)|(?<a>y))\k<a>`, raw`\k<a>(?:(?<a>x)|(?<a>y))`,
+        raw`(?<a>x)\k<\u0061>`, raw`(?<\u{61}>x)\k<a>`, raw`(?<\ud835\udc9c>x)\k<𝒜>`, raw`(?<=\k<a>(?<a>x))y`, raw`(?<a>x)\1\k<a>`, raw`(?<a>x)(?<b>\k<a>)\k<b>?`,
+        '(?<$>x)', '(?<_>x)', '(?<π>x)', raw`(?<a\u200c>x)`, raw`(?<a\u{200D}1>x)`, '(?<constructor>x)', '(?<__proto__>x)', '(?<if>x)',
+      ],
+      // Without a named group \k is an ordinary escaped letter in legacy patterns.
+      '-': [raw`\k`, raw`\k<`, raw`\k<a`, raw`\k<>`, raw`\k<a>x`, raw`(a)?\k<a>`, raw`(?:\k<1>)?`, raw`[\k]`, raw`[\k<a>]`],
+      '': [
+        raw`(?<a>x)\k`, raw`\k(?<a>x)`, raw`(?<a>x)\k<`, raw`(?<a>x)\k<a`, raw`(?<a>x)\k<>`, raw`(?<a>x)\ka`, raw`(?<a>x)\k<A>`, raw`\k<b>(?<a>x)`, raw`(?<a>x)\k<a\u0020>`, raw`(?<a>x)[\k]`, raw`[\k<a>](?<a>x)`,
+        '(?<>x)', '(?<1a>x)', '(?<a-b>x)', '(?<a b>x)', '(?< a>x)', '(?<\u200ca>x)', '(?<😀>x)', raw`(?<\x61>x)`, raw`(?<a\u{}>x)`, raw`(?<a\u{110000}>x)`, raw`(?<a\u006>x)`, raw`(?<\ud835>x)`, raw`(?<\u{d835}\u{dc9c}>x)`, raw`(?<a\u002d>x)`,
+        '(?<a>x', '(?<a', '(?<', '(?a>x)', '(?<a>x(?<a>y))', '(?<a>x|(?<a>y))', '(?<a>x)|(?<b>y)(?<b>z)', '(?:(?<a>x)|(?<a>y))(?<a>z)',
+      ],
+    },
+  },
+  properties: {
+    text: 'p{Lu} Aé1_ αΩ \u0301 👍🏽 🇳🇿 !',
+    accepts: {
+      '-uv': [
+        ...['L', 'Lu', 'Uppercase_Letter', 'LC', 'Cased_Letter', 'Nd', 'digit', 'punct', 'Combining_Mark', 'Cn', 'gc=Lu', 'General_Category=Decimal_Number', 'sc=Grek', 'Script=Greek', 'scx=Zyyy', 'Script_Extensions=Common', 'Script=Qaai', 'Any', 'ASCII', 'Assigned', 'Alpha', 'Alphabetic', 'AHex', 'IDS', 'ID_Continue', 'XIDC', 'White_Space', 'space', 'EPres', 'Emoji_Modifier', 'RI', 'Extended_Pictographic', 'Changes_When_NFKC_Casefolded'].map(name => raw`\p{${name}}`),
+        raw`\P{L}`, raw`\P{Script=Greek}`, raw`[\p{Lu}\P{ASCII}_]`, raw`[^\p{L}]`, raw`\p{Lu}{1,2}`,
+      ],
+      // An unknown property is only an escaped letter in legacy patterns.
+      '-': [
+        raw`\p`, raw`\P`, raw`\pL`, raw`\p{`, raw`\p{}`, raw`\p{L`, raw`\p{1}`, raw`\p{lu}`, raw`\p{LU}`, raw`\p{ Lu}`, raw`\p{Lu }`, raw`\p{^Lu}`, raw`\p{IsLu}`, raw`\p{uppercase_letter}`, raw`\p{Uppercase-Letter}`, raw`\p{UppercaseLetter}`,
+        raw`\p{Greek}`, raw`\p{Script}`, raw`\p{sc}`, raw`\p{Script=}`, raw`\p{Script=greek}`, raw`\p{Script=Nope}`, raw`\p{script=Greek}`, raw`\p{Script:Greek}`, raw`\p{Script==Greek}`, raw`\p{Script=Greek=Greek}`, raw`\p{=Greek}`, raw`\p{SC=Greek}`,
+        raw`\p{General_Category}`, raw`\p{gc=}`, raw`\p{gc=Greek}`, raw`\p{Block=Basic_Latin}`, raw`\p{InBasic_Latin}`, raw`\p{ASCII=Yes}`, raw`\p{Alphabetic=True}`, raw`\p{ascii}`, raw`\p{Line_Break}`, raw`\p{Other_Alphabetic}`, raw`\p{Composition_Exclusion}`,
+        raw`\P{RGI_Emoji}`, raw`\P{Basic_Emoji}`, raw`[^\p{RGI_Emoji}]`, raw`[\P{Emoji_Keycap_Sequence}]`, raw`[\p{Nope}]`, raw`\p{RGI_Emoji=Yes}`, raw`\p{rgi_emoji}`, raw`\p{\u004c}`,
+      ],
+      '-v': [
+        ...['Basic_Emoji', 'Emoji_Keycap_Sequence', 'RGI_Emoji_Modifier_Sequence', 'RGI_Emoji_Flag_Sequence', 'RGI_Emoji_Tag_Sequence', 'RGI_Emoji_ZWJ_Sequence', 'RGI_Emoji'].map(name => raw`\p{${name}}`),
+        raw`[\p{RGI_Emoji}x]`,
+      ],
+    },
+  },
+  sets: {
+    text: 'a_&-5b q{ab} abc ]',
+    accepts: {
+      '-uv': ['[]', '[^]', '[a&b]', '[a&&b]', '[a&& &&b]', '[!--b]', raw`[\-a]`, raw`[a\-]`, raw`[\[\]\(\)\{\}\/\|]`, raw`[\w\d\s]`, raw`[^\W_]`, raw`[\b]`, '[.*+?^$]', raw`[\x41-\u005a]`, raw`[\0-\x1f]`, raw`[\cA-\cZ]`],
+      // The set notation reserves these characters and doubled punctuators.
+      '-u': [
+        ...['&&', '!!', '##', '$$', '%%', '**', '++', ',,', '..', '::', ';;', '<<', '==', '>>', '??', '@@', '^^', '``', '~~'].map(pair => `[x${pair}]`),
+        '[(]', '[)]', '[{]', '[}]', '[|]', '[/]', '[[]', '[-a]', '[a-]', '[-]', '[&&a]', '[ab&&c]', '[a&&bc]', '[a-c&&b]', '[a&&b-c]', '[a&&&b]', '[[a]', '[^-a]',
+      ],
+      // A class escape cannot be the end of a range once the pattern is Unicode aware.
+      '-': [
+        raw`[\w-a]`, raw`[a-\d]`, raw`[\s-\d]`, raw`[\q{a-z}]`, raw`[\q{a(}]`, raw`[\q{ab]`, raw`[\q]`, raw`\q{ab}`, raw`[^\q{ab}]`, raw`[^\q{a|bc}]`, raw`[^\q{}]`, raw`[^[\q{ab}]]`, raw`[\Q{ab}]`, raw`[\q{\d}]`, raw`[\p{Lu}-~]`,
+      ],
+      '-v': [
+        raw`[\q{abc|d|}]`, raw`[\q{ab}\q{c}]`, raw`[\q{\-|\b}]`, raw`[^\q{a|b}]`, raw`[\w--a]`, raw`[\w--\d]`, raw`[\w--_]`, raw`[^\w--\q{ab}]`, raw`[\q{ab|c}&&a]`, raw`[^\q{ab|c}&&a]`,
+        // Nested sets. A legacy class ends at the first bracket and leaves a literal `]` behind.
+        '[[a]b[c-d]]', '[^[^a]]', '[[a][b]]', '[[[a]]]', '[[a-z]&&[aeiou]]', '[[a-z]&&b&&[a-c]]', '[[a-z]--[aeiou]]', '[[a-z]--b]',
+      ],
+      uv: ['[💩-💫]', raw`[\ud83d\ude00-\ud83d\ude02]`, raw`[\u{1F600}-\u{1F602}]`],
+      v: ['[a--b]', '[a--b--c]', raw`[\q{ab|c}--\q{ab}]`, raw`[\p{RGI_Emoji}--\q{x}]`, raw`[[a--b]&&[\w--_]]`],
+      '': ['[^a', raw`[\p{Lu}-a]`, '[[a--b]', '[b-a-c]', '[z-a&&b]', '[a&&b--c]', '[a--b&&c--d]', '[a--bc]', '[a---b]', raw`[^\p{RGI_Emoji}--\q{x}]`, raw`[^\q{ab}--\q{ab}]`, raw`[\u0062-\x61]`],
+    },
+  },
+  modifiers: {
+    text: 'aB\nb',
+    accepts: {
+      '-uv': ['(?i:b)', '(?m:^b)', '(?s:.)b', '(?i:a(?-i:B))', '(?i:(?<n>b))', '(?i:)', '(?i:a|b)+?', '(?-i:(?i:b))', '(?i:[b])', '(?i:(?=b))', raw`(a)(?i:\1)?`],
+      '': [
+        '(?-:a)', '(?-)', '(?i)', '(?i)a', '(?i', '(?i-', '(?i-m', '(?i-m)', '(?i:a', '(?-i', '(?g:a)', '(?u:a)', '(?v:a)', '(?y:a)', '(?d:a)', '(?x:a)', '(?I:a)', '(?ig:a)', '(?i-g:a)', '(?-ii:a)', '(?imi:a)', '(?i-mm:a)', '(?--i:a)', '(?i--m:a)', '(?i-m-s:a)', '(?i m:a)', '(? i:a)', '(?i :a)', '(?i=a)', '(?i!a)', '(?i<n>a)', raw`(?\u0069:a)`, '(?i:*)', '(?i::a))', '(?ı:a)',
+      ],
+    },
+  },
+  quantifiers: {
+    text: 'aaab a{1 a{,2} {}',
+    accepts: {
+      '-uv': ['a*?', 'a+?b', 'a??', 'a{0}', 'a{2}?', 'a{2,}', 'a{2,}?', 'a{2,2}', 'a{1,3}?b', 'a{00,01}', '(?:a{2}){1}', '(?:)*', '(?:a*)*b', '()+', '[a]{2}', '.{2}', raw`\u0061{2}`, raw`\{1\}`, raw`\x61+`, 'a{0,99999999999999999999}'],
+      // Legacy patterns read an incomplete quantifier as text and may repeat a lookahead.
+      '-': ['a{', 'a{1', 'a{1,', 'a{,2}', 'a{,}', 'a{}', 'a{ 1}', 'a{1 }', 'a{1, 2}', 'a{-1}', 'a{a}', 'a{1,2', 'a{1,b}', '{', '}', ']', '{}', '{,1}', 'a}', 'a{+', '(?=a)*', '(?=a)?', '(?=a){2}', '(?!b)+?', '(?!b){1,2}'],
+      '': [
+        'a{1}{2}', 'a+*', 'a???', 'a*+', 'a+??', 'a{1}*', 'a{1}??', 'a{3,2}?', 'a{99999999999999999999,1}', '^*', '^{1}', '$+', raw`\b+`, raw`\B{2}`, '(?<=a)*', '(?<!a)+', '(?<=a){2}', '(*)', '(+a)', 'a|*', 'a|{2}', '(?:+)', '(?:{1})', '(?=*)', '{1,}', '{1,2}?', '(?=a)**',
+      ],
+    },
+  },
+  escapes: {
+    text: 'aa u{1F600} \\c x1 😀 \0 A-',
+    accepts: {
+      '-uv': [
+        raw`\0`, raw`[\0]`, raw`\cA`, raw`\cz`, raw`\x41`, raw`\u0041`, raw`\t\n\v\f\r|a`, raw`\^\$\\\.\*\+\?\(\)\[\]\{\}\|\/`, raw`\b\w\B`, raw`(a)\1`, raw`\1(a)`, raw`(a\1)`, raw`(?:(a)|b)\1`, raw`(((((((((a)))))))))\9`, raw`((((((((((a))))))))))\10`,
+        raw`\ud83d\ude00`, raw`\ud83d`, raw`\ude00`, raw`\ude00\ud83d`, raw`[\ud83d]`, raw`\D\S\W`,
+        // Without a Unicode flag these braces are a quantifier or plain text after the letter.
+        raw`\u{1F600}`, raw`\u{0}`, raw`\u{00000000041}`, raw`\u{10ffff}|A`, raw`[\u{1F600}]`,
+      ],
+      '-': [
+        ...['a', 'e', 'g', 'i', 'z', 'A', 'C', 'U', 'X', '_', '!', '"', '#', '%', '&', ',', ':', ';', '<', '=', '>', '@', '`', '~', ' ', 'é', '😀', '\u200d'].map(char => `\\${char}`),
+        raw`\c`, raw`\c1`, raw`\c_`, raw`\cé`, raw`[\c]`, raw`[\c1]`, raw`[\c_]`, raw`\x`, raw`\x4`, raw`\xg1`, raw`\x{41}`, raw`[\x]`, raw`\u`, raw`\u1`, raw`\u004`, raw`\u{`, raw`\u{}`, raw`\u{g}`, raw`\u{ 41}`, raw`\u{41`, raw`\u{1_0}`, raw`\u{-1}`, raw`[\u]`,
+        raw`\00`, raw`\01`, raw`\08`, raw`\8`, raw`\9`, raw`\377`, raw`\400`, raw`[\1]`, raw`[\00]`, raw`[\8]`, raw`(a)\2`, raw`\2(a)`, raw`(?:a)\1`, raw`(a)[\1]`, raw`((((((((a))))))))\9`, raw`[\B]`, raw`[\a]`, raw`\u{110001}`,
+      ],
+      '': ['\\', 'a\\', raw`[\]`, raw`(\)`, raw`[a\]`],
+    },
+  },
 }
 
 // Every construct that can bind `item`, crossed with every way of reading it.
