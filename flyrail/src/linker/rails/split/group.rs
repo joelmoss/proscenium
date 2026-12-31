@@ -475,6 +475,33 @@ struct Page {
 #[derive(Default)]
 pub(crate) struct Development(Mutex<Option<(String, Arc<Mutex<Page>>)>>);
 
+impl Page {
+    fn fresh(&self, project: &super::Project<'_>) -> Option<Arc<BTreeMap<String, String>>> {
+        let files = self.files.as_ref()?;
+        self.cache
+            .modules
+            .iter()
+            .all(|(source, module)| module.fresh(project, source))
+            .then(|| files.clone())
+    }
+}
+
+pub(super) fn cached(
+    snapshot: &Snapshot,
+    project: &super::Project<'_>,
+    entry: &str,
+) -> Option<Arc<BTreeMap<String, String>>> {
+    let slot = {
+        let recent = snapshot.development.0.lock().unwrap();
+        let (path, slot) = recent.as_ref()?;
+        if path != entry {
+            return None;
+        }
+        slot.clone()
+    };
+    slot.lock().unwrap().fresh(project)
+}
+
 pub(super) fn development(
     snapshot: &Snapshot,
     entry: &str,
@@ -488,14 +515,8 @@ pub(super) fn development(
     };
     let mut page = slot.lock().unwrap();
     let project = snapshot.project()?;
-    if let Some(files) = &page.files
-        && page
-            .cache
-            .modules
-            .iter()
-            .all(|(source, module)| module.fresh(&project, source))
-    {
-        return Ok(files.clone());
+    if let Some(files) = page.fresh(&project) {
+        return Ok(files);
     }
     page.files = None;
     let files = Arc::new(compile_graph(

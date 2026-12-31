@@ -29,14 +29,20 @@ module Proscenium
       end
 
       def asset(entry, kind, paths: nil)
+        # Leave mixed date and ETag conditions to Action Dispatch's strict_freshness policy.
+        if @request.if_none_match && !@request.if_modified_since && @request.if_none_match != '*'
+          tag, mapped = cached_tag(entry, kind, paths)
+          if tag && @request.etag_matches?(%("#{tag}"))
+            headers = { 'etag' => %("#{tag}"), 'x-proscenium-middleware' => name }
+            headers['sourcemap'] = map_url(tag, kind, entry) if mapped
+            return [304, headers, []]
+          end
+        end
+
         body, revision = build(entry, kind, map: false, paths:)
         etag = revision.empty? ? Digest::SHA256.hexdigest(body) : revision
         result = render_response({ response: body, content_hash: %("#{etag}") }, source_map: false)
-        unless revision.empty?
-          target = "#{revision}/#{kind}#{entry}"
-          signature = Engine.signature("map\0#{target}")
-          result[1]['sourcemap'] = "#{MAPS}#{signature}/#{Rack::Utils.escape_path(target)}.map"
-        end
+        result[1]['sourcemap'] = map_url(revision, kind, entry) unless revision.empty?
         result
       end
 
@@ -57,6 +63,22 @@ module Proscenium
       end
 
       private
+
+      def cached_tag(entry, kind, paths)
+        compiler = Engine.compiler
+        return Engine::Sheets.cached_tag(compiler, paths) if paths
+
+        entry = "group:#{entry}" if %w[entry companion].include?(kind)
+        compiler.cached_tag(entry, stylesheet: %w[css companion].include?(kind))
+      rescue Engine::Compiler::Failure => e
+        raise Builder::BuildError.new(entry, e.message)
+      end
+
+      def map_url(revision, kind, entry)
+        target = "#{revision}/#{kind}#{entry}"
+        signature = Engine.signature("map\0#{target}")
+        "#{MAPS}#{signature}/#{Rack::Utils.escape_path(target)}.map"
+      end
 
       def gone = [410, { 'cache-control' => 'no-store' }, []]
 

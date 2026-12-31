@@ -31,6 +31,7 @@ module Proscenium
       attach_function :flyrail_test_module, %i[pointer string bool], Output.by_value, blocking: true
       attach_function :flyrail_asset, %i[pointer string bool pointer pointer], Output.by_value,
                       blocking: true
+      attach_function :flyrail_cached_tag, %i[pointer string bool pointer], :uint8, blocking: true
       attach_function :flyrail_stylesheet, %i[pointer string], Output.by_value, blocking: true
       attach_function :flyrail_resolve, %i[pointer string], Output.by_value, blocking: true
       attach_function :flyrail_group, %i[pointer string], Output.by_value, blocking: true
@@ -50,6 +51,12 @@ module Proscenium
 
       def test_module(entry, map:)
         JSON.parse(consume(flyrail_test_module(@snapshot, entry, map)))
+      end
+
+      def cached_tag(entry, stylesheet:)
+        digest = FFI::MemoryPointer.new(:char, 64, false)
+        status = flyrail_cached_tag(@snapshot, entry, stylesheet, digest)
+        [digest.read_string_length(64), status == 2] unless status.zero?
       end
 
       def asset(entry, stylesheet:, map:)

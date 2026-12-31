@@ -6,10 +6,19 @@ use crate::inputs::Inputs;
 use crate::styles::{Sheet, Style, Trace};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Default)]
-pub(crate) struct Cache(Mutex<HashMap<PathBuf, Arc<Node>>>);
+pub(crate) struct Cache {
+    nodes: Mutex<HashMap<PathBuf, Arc<Node>>>,
+    sheets: Mutex<HashMap<Source, Arc<Validator>>>,
+}
+
+struct Validator {
+    styles: Vec<Weak<Node>>,
+    tag: String,
+    mapped: bool,
+}
 
 struct Node {
     inputs: Inputs,
@@ -23,6 +32,42 @@ fn is_css(file: &Path) -> bool {
 }
 
 impl Cache {
+    // Re-resolve static edges, but don't parse, concatenate or map any files. The ordered
+    // list of CSS nodes determines the response even if the graph that led to them changed.
+    pub(super) fn cached_tag(&self, project: &Project<'_>, root: Source) -> Option<(String, bool)> {
+        let prior = self.sheets.lock().unwrap().get(&root)?.clone();
+        let nodes = project
+            .walk_styles(
+                root,
+                |source, file| self.lookup(project, source, file, false).ok_or(()),
+                |_| (),
+            )
+            .ok()?;
+        (nodes.len() == prior.styles.len()
+            && nodes
+                .iter()
+                .zip(&prior.styles)
+                .all(|(node, old)| old.as_ptr() == Arc::as_ptr(node)))
+        .then(|| (prior.tag.clone(), prior.mapped))
+    }
+
+    fn lookup(
+        &self,
+        project: &Project<'_>,
+        source: &Source,
+        file: &Path,
+        maps: bool,
+    ) -> Option<Arc<Node>> {
+        let node = self.nodes.lock().unwrap().get(file)?.clone();
+        ((!maps || node.css.as_ref().is_none_or(Style::is_traced))
+            && node.inputs.fresh()
+            && node
+                .jsx
+                .as_ref()
+                .is_none_or(|jsx| project.jsx_unchanged(source, jsx)))
+        .then_some(node)
+    }
+
     // Cache parsed requests, not their resolution. A newly added file can shadow the old
     // target without changing the importer. Never hold the graph lock over filesystem I/O.
     // A stylesheet is compiled again the first time that its origins are wanted.
@@ -33,15 +78,7 @@ impl Cache {
         file: &Path,
         maps: bool,
     ) -> Result<Arc<Node>, String> {
-        let cached = self.0.lock().unwrap().get(file).cloned();
-        if let Some(node) = cached
-            && (!maps || node.css.as_ref().is_none_or(Style::is_traced))
-            && node.inputs.fresh()
-            && node
-                .jsx
-                .as_ref()
-                .is_none_or(|jsx| project.jsx_unchanged(source, jsx))
-        {
+        if let Some(node) = self.lookup(project, source, file, maps) {
             return Ok(node);
         }
         let inputs = Inputs::recording();
@@ -74,7 +111,10 @@ impl Cache {
             css,
             imports,
         });
-        self.0.lock().unwrap().insert(file.to_owned(), node.clone());
+        self.nodes
+            .lock()
+            .unwrap()
+            .insert(file.to_owned(), node.clone());
         Ok(node)
     }
 }
@@ -95,9 +135,29 @@ impl Project<'_> {
     ) -> Result<Sheet, String> {
         let standalone =
             self.config.relative_modules && matches!(&root, Source::File(file) if is_css(file));
-        let nodes = self.style_nodes(root, cache, maps)?;
+        let nodes = self.style_nodes(root.clone(), cache, maps)?;
         let styles: Vec<_> = nodes.iter().filter_map(|node| node.css.as_ref()).collect();
-        Sheet::new(&styles, !standalone, maps)
+        let sheet = Sheet::new(&styles, !standalone, maps)?;
+        if self.config.signing_key.is_some() {
+            use sha2::{Digest, Sha256};
+            let mapped = !sheet.revision.is_empty();
+            let tag = if mapped {
+                sheet.revision.clone()
+            } else {
+                format!("{:x}", Sha256::digest(sheet.code.as_bytes()))
+            };
+            let validator = Validator {
+                styles: nodes.iter().map(Arc::downgrade).collect(),
+                tag,
+                mapped,
+            };
+            cache
+                .sheets
+                .lock()
+                .unwrap()
+                .insert(root, Arc::new(validator));
+        }
+        Ok(sheet)
     }
 
     // The stylesheets that `root` loads, in order. Follow only static edges. A lazy root gets its
@@ -108,6 +168,19 @@ impl Project<'_> {
         cache: &Cache,
         maps: bool,
     ) -> Result<Vec<Arc<Node>>, String> {
+        self.walk_styles(
+            root,
+            |source, file| cache.node(self, source, file, maps),
+            std::convert::identity,
+        )
+    }
+
+    fn walk_styles<E>(
+        &self,
+        root: Source,
+        mut lookup: impl FnMut(&Source, &Path) -> Result<Arc<Node>, E>,
+        error: impl Fn(String) -> E,
+    ) -> Result<Vec<Arc<Node>>, E> {
         let mut stack = vec![root];
         let mut seen = HashSet::new();
         let mut nodes = Vec::new();
@@ -118,9 +191,9 @@ impl Project<'_> {
             let Source::File(file) = &source else {
                 continue;
             };
-            let node = cache.node(self, &source, file, maps)?;
+            let node = lookup(&source, file)?;
             for request in node.imports.iter().rev() {
-                stack.push(self.target(file, request)?);
+                stack.push(self.target(file, request).map_err(&error)?);
             }
             if node.css.is_some() {
                 nodes.push(node);

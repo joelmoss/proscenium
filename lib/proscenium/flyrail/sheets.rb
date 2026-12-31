@@ -85,6 +85,18 @@ module Proscenium
         Base64.urlsafe_decode64(match[2]).force_encoding(Encoding::UTF_8).split("\0")
       end
 
+      # A group of mapped sheets is identified by its members in cascade order. When an
+      # unmapped member or an @import fallback needs a body hash, use normal revalidation.
+      def cached_tag(compiler, paths)
+        revisions = paths.map do |path|
+          tag, mapped = compiler.cached_tag(path, stylesheet: true)
+          return nil unless mapped
+
+          tag
+        end
+        [Digest::SHA256.hexdigest(revisions.join("\0")), true]
+      end
+
       def build(paths, map:)
         sheets, revisions, maps = paths.map { Flyrail.build(it, stylesheet: true, map:) }.transpose
         # An external import after a style rule is ignored. Namespaces are scoped to a sheet.

@@ -72,6 +72,29 @@ pub unsafe extern "C" fn flyrail_test_module(
     }
 }
 
+// The caller supplies 64 bytes for the hex digest. Zero is a miss, one is a body-only
+// validator, and two means the digest also identifies a source map.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_cached_tag(
+    snapshot: &Snapshot,
+    entry: *const c_char,
+    stylesheet: bool,
+    digest: *mut u8,
+) -> u8 {
+    let result = guard(|| {
+        let entry = unsafe { CStr::from_ptr(entry) }.to_str()?;
+        Ok(split::cached_tag(snapshot, entry, stylesheet))
+    });
+    let Ok(Some((tag, mapped))) = result else {
+        return 0;
+    };
+    if let Ok(bytes) = <&[u8; 64]>::try_from(tag.as_bytes()) {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), digest, 64) };
+        return 1 + u8::from(mapped);
+    }
+    0
+}
+
 // The caller supplies 65 zeroed bytes for the revision and, only on a debug request, a map
 // output slot. A module with no authored source leaves its revision empty.
 #[unsafe(no_mangle)]

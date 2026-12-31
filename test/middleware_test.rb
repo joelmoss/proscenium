@@ -307,6 +307,33 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
   end
 
   if Proscenium.flyrail?
+    it 'validates signed modules and styles before building, including HEAD and ETag lists' do
+      script = Proscenium::Flyrail.module_url('/lib/foo.js')
+      css = Proscenium::Flyrail.module_url('/lib/styles.module.css')
+      sheets = Proscenium::Flyrail::Sheets.url(%w[/lib/foo.css /lib/styles.module.css])
+      client = Rack::MockRequest.new(app)
+      verbs = %w[GET HEAD]
+      [script, css, "#{css}.css", sheets].each do |path|
+        get path
+        tag = response.headers.fetch('ETag')
+        map = response.headers['SourceMap']
+        events = []
+        ActiveSupport::Notifications.subscribed(->(*) { events << path }, 'build.proscenium') do
+          verbs.each do |verb|
+            hit = client.request(verb, path, 'HTTP_IF_NONE_MATCH' => %("old", #{tag}))
+            assert_equal 304, hit.status, path
+            assert_empty hit.body
+            assert_equal tag, hit.headers['ETag']
+            assert_equal [map], [hit.headers['SourceMap']]
+          end
+        end
+        assert_empty events
+        miss = client.get(path, 'HTTP_IF_NONE_MATCH' => '"other"')
+        assert_equal 200, miss.status
+        assert_equal response.body, miss.body
+      end
+    end
+
     %w[js css].each do |extension|
       it "rejects forged and outdated .#{extension} maps even when only lines move" do
         path = "/lib/flyrail-map-#{Process.pid}.#{extension}"
@@ -321,7 +348,8 @@ class Proscenium::MiddlewareTest < ActiveSupport::TestCase
         get old.sub('flyrail-map-', 'other-')
         assert_equal 404, response.status
         source.write("/* comment */\n#{body}")
-        get path
+        @response = Rack::MockRequest.new(app).get(path, 'HTTP_IF_NONE_MATCH' => etag)
+        assert_equal 200, response.status
         assert_equal code, response.body
         refute_equal etag, response.headers.fetch('ETag')
         current = response.headers.fetch('SourceMap')

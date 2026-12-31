@@ -99,6 +99,7 @@ struct CachedScript {
     jsx: Option<crate::emit::Jsx>,
     code: String,
     revision: String,
+    etag: String,
 }
 
 impl CachedScript {
@@ -597,6 +598,51 @@ pub(crate) fn module(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn
         .inline()?)
 }
 
+// A miss asks Rails to take the ordinary build path, including diagnostics. A hit only
+// transfers the validator and whether there is a map, never a copy of the cached body.
+pub(crate) fn cached_tag(
+    snapshot: &Snapshot,
+    entry: &str,
+    stylesheet: bool,
+) -> Option<(String, bool)> {
+    let project = snapshot.project().ok()?;
+    let grouped = entry.strip_prefix("group:");
+    let entry = grouped.unwrap_or(entry);
+    let source = project.entry(entry).ok()?;
+    if project.logical(&source).ok()? != entry {
+        return None;
+    }
+    if grouped.is_some() {
+        let files = group::cached(snapshot, &project, entry)?;
+        let url = project.module_url(entry).ok()?;
+        let key = if stylesheet { "css" } else { &url };
+        if let Some(body) = files.get(key) {
+            let map = files.get(&format!("{key}.map"));
+            return Some((group_tag(body, map), map.is_some()));
+        }
+        if !stylesheet {
+            return None;
+        }
+    }
+    if stylesheet {
+        return snapshot.sheets.cached_tag(&project, source);
+    }
+    let script = snapshot.scripts.0.lock().unwrap().get(&source)?.clone();
+    script
+        .fresh(&project, &source)
+        .then(|| (script.etag.clone(), !script.revision.is_empty()))
+}
+
+fn group_tag(body: &str, map: Option<&String>) -> String {
+    let mut hash = Sha256::new();
+    hash.update(body.as_bytes());
+    if let Some(map) = map {
+        hash.update([0]);
+        hash.update(map.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
 pub(crate) fn asset(
     snapshot: &Snapshot,
     entry: &str,
@@ -616,16 +662,7 @@ pub(crate) fn asset(
         let key = if stylesheet { "css" } else { &url };
         if let Some(body) = files.get(key) {
             let json = files.get(&format!("{key}.map"));
-            let revision = json.as_ref().map_or_else(String::new, |map| {
-                format!(
-                    "{:x}",
-                    Sha256::new()
-                        .chain_update(body.as_bytes())
-                        .chain_update([0])
-                        .chain_update(map.as_bytes())
-                        .finalize()
-                )
-            });
+            let revision = json.map_or_else(String::new, |map| group_tag(body, Some(map)));
             return Ok((body.clone(), revision, json.filter(|_| maps).cloned()));
         }
         if stylesheet {
@@ -663,6 +700,11 @@ pub(crate) fn asset(
     if cache {
         record.deps = deps;
         record.code = script.code.clone();
+        record.etag = if record.revision.is_empty() {
+            format!("{:x}", Sha256::digest(script.code.as_bytes()))
+        } else {
+            record.revision.clone()
+        };
         let revision = record.revision.clone();
         snapshot
             .scripts

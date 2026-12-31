@@ -10,15 +10,50 @@ fn signed_assets_recheck_the_file_and_import_resolution() {
     );
     let snapshot = load(&dir, r#","signing_key":"k""#);
     let read = || asset(&snapshot, "/a.js", false, false).unwrap();
+    let tag = || super::cached_tag(&snapshot, "/a.js", false);
+    assert!(tag().is_none());
     let first = read();
     assert!(first.0.contains("b.jsx.mjs"));
     assert_eq!(first, read());
+    assert_eq!(tag(), Some((first.1.clone(), true)));
     dir.write("b.js", "export {}");
+    assert!(tag().is_none());
     let second = read();
     assert!(second.0.contains("b.js.mjs"));
     assert_ne!(second.1, first.1);
     dir.write("a.js", "export const changed = 1");
+    assert!(tag().is_none());
     assert!(read().0.contains("changed"));
+}
+
+#[test]
+fn companion_validator_tracks_order_and_nested_imports() {
+    let dir = Dir::new(
+        "warm-companion",
+        &[
+            ("a.js", "import './one.css';import './two.css'"),
+            ("one.css", "@import './nested.css';"),
+            ("nested.css", ".item{color:red}"),
+            ("two.css", ".item{color:blue}"),
+        ],
+    );
+    let snapshot = load(&dir, r#","signing_key":"k""#);
+    for root in ["/a.js", "group:/a.js"] {
+        let read = || asset(&snapshot, root, true, false).unwrap();
+        let tag = || super::cached_tag(&snapshot, root, true);
+        let first = read();
+        assert_eq!(tag(), Some((first.1.clone(), true)));
+        dir.write("a.js", "import './two.css';import './one.css'");
+        assert!(tag().is_none());
+        let second = read();
+        assert_ne!(first.1, second.1);
+        assert_eq!(tag(), Some((second.1.clone(), true)));
+        dir.write("nested.css", ".item{color:green}");
+        assert!(tag().is_none());
+        assert!(read().0.contains("green"));
+        dir.write("a.js", "import './one.css';import './two.css'");
+        dir.write("nested.css", ".item{color:red}");
+    }
 }
 
 #[test]
