@@ -93,7 +93,7 @@ pub(super) struct Scripts(std::sync::Mutex<HashMap<Source, std::sync::Arc<Cached
 
 #[derive(Default)]
 struct CachedScript {
-    inputs: crate::inputs::Inputs,
+    inputs: std::sync::Arc<crate::inputs::Inputs>,
     requests: Vec<String>,
     deps: Vec<Source>,
     jsx: Option<crate::emit::Jsx>,
@@ -474,7 +474,7 @@ impl Project<'_> {
         mut record: Option<&mut CachedScript>,
     ) -> Result<Script, String> {
         let untracked = Default::default();
-        let inputs = record.as_ref().map_or(&untracked, |r| &r.inputs);
+        let inputs = record.as_ref().map_or(&untracked, |r| r.inputs.as_ref());
         let (input, css) = self.input(source, inputs)?;
         if let Some(css) = css {
             let code = if self.config.signing_key.is_some() {
@@ -733,7 +733,15 @@ pub(crate) fn asset(
     }
     let mut record = CachedScript::default();
     if cache {
-        record.inputs = crate::inputs::Inputs::recording();
+        if let Source::File(file) = &source
+            && sheets::is_css(file)
+        {
+            let facade = snapshot.sheets.facade(&project, &source, file)?;
+            let code = facade.code.clone();
+            snapshot.scripts.0.lock().unwrap().insert(source, facade);
+            return Ok((code, String::new(), None));
+        }
+        record.inputs = std::sync::Arc::new(crate::inputs::Inputs::recording());
     }
     let mut deps = Vec::new();
     let script = project.module(&source, |dep| deps.push(dep), maps, Some(&mut record))?;

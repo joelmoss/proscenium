@@ -21,17 +21,29 @@ struct Validator {
 }
 
 struct Node {
-    inputs: Inputs,
+    inputs: Arc<Inputs>,
     jsx: Option<crate::emit::Jsx>,
     css: Option<Style>,
+    facade: Option<Arc<super::CachedScript>>,
     imports: Vec<String>,
 }
 
-fn is_css(file: &Path) -> bool {
+pub(super) fn is_css(file: &Path) -> bool {
     file.extension().is_some_and(|ext| ext == "css")
 }
 
 impl Cache {
+    // Either request can arrive first. Both products must track exactly the same CSS inputs.
+    pub(super) fn facade(
+        &self,
+        project: &Project<'_>,
+        source: &Source,
+        file: &Path,
+    ) -> Result<Arc<super::CachedScript>, String> {
+        let node = self.node(project, source, file, false)?;
+        Ok(node.facade.as_ref().unwrap().clone())
+    }
+
     // Re-resolve static edges, but don't parse, concatenate or map any files. The ordered
     // list of CSS nodes determines the response even if the graph that led to them changed.
     pub(super) fn cached_tag(&self, project: &Project<'_>, root: Source) -> Option<(String, bool)> {
@@ -81,7 +93,8 @@ impl Cache {
         if let Some(node) = self.lookup(project, source, file, maps) {
             return Ok(node);
         }
-        let inputs = Inputs::recording();
+        let inputs = Arc::new(Inputs::recording());
+        let mut facade = None;
         let mut imports = Vec::new();
         let mut jsx = None;
         let css = if is_css(file) {
@@ -90,7 +103,17 @@ impl Cache {
             } else {
                 Trace::Revision
             };
-            Some(project.style(file, &inputs, trace)?.2)
+            let (_, code, style) = project.style(file, &inputs, trace)?;
+            if project.config.signing_key.is_some() {
+                use sha2::{Digest, Sha256};
+                facade = Some(Arc::new(super::CachedScript {
+                    inputs: inputs.clone(),
+                    etag: format!("{:x}", Sha256::digest(code.as_bytes())),
+                    code,
+                    ..Default::default()
+                }));
+            }
+            Some(style)
         } else {
             let (input, _) = project.read(file, &inputs)?;
             jsx = project.jsx(source, &input)?;
@@ -109,6 +132,7 @@ impl Cache {
             inputs,
             jsx,
             css,
+            facade,
             imports,
         });
         self.nodes
