@@ -80,6 +80,16 @@ fn leaves_runtime_dynamic_imports_to_the_browser() {
 }
 
 #[test]
+fn treats_strings_in_shortened_import_conditions_as_tests_not_paths() {
+    let code = dynamic("import('string'===typeof url?url:fallback,)").unwrap();
+    assert_eq!(code, "import('string'==typeof url?url:fallback)");
+    assert_eq!(
+        dynamic("import('string'===typeof url?url:'./other.js')"),
+        Err(COMPUTED.into())
+    );
+}
+
+#[test]
 fn compiles_bounded_dynamic_imports() {
     for (source, expected) in [
         ("x(import(`./a/${b}.js`))", "x(F[./a/*.js](`./a/${b}.js`))"),

@@ -47,6 +47,9 @@ impl Pattern {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Shape<'a> {
     Literal(&'a str),
+    // These describe the result, not purity: either operand can still throw or have effects.
+    Typeof,
+    Comparison(usize),
     Pure,
     Jsx,
     Name(&'a str),
@@ -124,7 +127,13 @@ impl Shape<'_> {
     fn grouped(self) -> Self {
         match self {
             Name(name) => GroupedName(name),
-            GroupedName(_) | Literal(_) | Pure | Member | PrivateAccess { .. } => self,
+            GroupedName(_)
+            | Literal(_)
+            | Typeof
+            | Comparison(_)
+            | Pure
+            | Member
+            | PrivateAccess { .. } => self,
             Destructure(p) if !p.effect => Pure,
             _ => Other,
         }
@@ -132,6 +141,20 @@ impl Shape<'_> {
 }
 
 impl<'a> Parser<'a> {
+    // Only after a complete item. A comma in an empty array slot is an elision and
+    // affects both length and iterator advancement in a binding pattern.
+    pub(super) fn separator(&mut self, close: &str) -> Result<bool> {
+        if !self.lex.eat(",")? {
+            return Ok(false);
+        }
+        if self.lex.token == close
+            && let Some(plan) = &mut self.lex.plan
+        {
+            plan.erase_from(plan.len() - 1);
+        }
+        Ok(true)
+    }
+
     pub(super) fn aggregate(&mut self) -> Result<Pattern> {
         let object = self.lex.advance()? == "{";
         let close = if object { "}" } else { "]" };
@@ -153,7 +176,7 @@ impl<'a> Parser<'a> {
                 element.item()
             };
             pattern.include(item);
-            if !self.lex.eat(",")? {
+            if !self.separator(close)? {
                 self.lex.expect(close)?;
                 break;
             }
@@ -167,7 +190,7 @@ impl<'a> Parser<'a> {
         while !self.lex.eat(")")? {
             pure &= !self.lex.eat("...")?;
             pure &= self.expression(1)?.pure();
-            if !self.lex.eat(",")? {
+            if !self.separator(")")? {
                 self.lex.expect(")")?;
                 break;
             }
@@ -198,7 +221,7 @@ impl<'a> Parser<'a> {
             count += 1;
             single = item;
             grouping &= !rest;
-            if !self.lex.eat(",")? {
+            if !self.separator(")")? {
                 self.lex.expect(")")?;
                 break;
             }

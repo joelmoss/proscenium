@@ -179,7 +179,7 @@ fn development_passes_a_key_after_a_spread_to_create_element() {
     );
     let external = snapshot(&dir, r#"{"root":".","jsx_dev":true,"external":["react"]}"#);
     let code = module(&external, "/last.jsx");
-    assert_contains(&code, "import {createElement as ");
+    assert_contains(&code, "createElement as ");
     assert_contains(&code, "from\"react\";");
     assert_contains(&code, "key:\"k\"},\"x\",p.y)");
     assert!(!code.contains("jsx-dev-runtime"), "{code}");

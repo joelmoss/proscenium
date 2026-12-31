@@ -402,7 +402,7 @@ impl<'a> Parser<'a> {
             if self.lex.eat("=")? {
                 self.expression(1)?;
             }
-            if !self.lex.eat(",")? {
+            if !self.separator(close)? {
                 self.lex.expect(close)?;
                 break;
             }
@@ -494,7 +494,7 @@ impl<'a> Parser<'a> {
                     simple = false;
                     p.expression(1)?;
                 }
-                if rest || !p.lex.eat(",")? {
+                if rest || !p.separator(")")? {
                     p.lex.expect(")")?;
                     break;
                 }

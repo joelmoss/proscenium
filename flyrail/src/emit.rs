@@ -82,6 +82,11 @@ pub(crate) enum Request<'a> {
 pub enum Text<'a> {
     Source(&'a str),
     Boolean(bool),
+    Equality {
+        original: &'a str,
+        strict: bool,
+        equal: bool,
+    },
     Integer(u32),
     Default,
     NamedInitializer {
@@ -453,7 +458,7 @@ impl<'a> Plan<'a> {
 
     fn source_at(&self, at: usize) -> &'a str {
         match self.tokens[at].text {
-            Text::Source(s) => s,
+            Text::Source(s) | Text::Equality { original: s, .. } => s,
             _ => "",
         }
     }
@@ -1100,7 +1105,7 @@ impl<'a> Plan<'a> {
             if self.link.is_some() || !self.used[group.clone()].contains(&true) {
                 continue;
             }
-            out.push_str("import {");
+            out.push_str(if compact { "import{" } else { "import {" });
             for i in group.filter(|&i| self.used[i]) {
                 if !out.ends_with('{') {
                     out.push_str(if compact { "," } else { ", " });
@@ -1178,6 +1183,7 @@ impl<'a> Plan<'a> {
                 let next = match &t.text {
                     Text::Runtime(_) => b'$',
                     Text::Boolean(_) => b'!',
+                    Text::Equality { .. } => b'=',
                     Text::Integer(_) => b'0',
                     Text::Default => b'c',
                     Text::NamedInitializer { .. } => b'=',
@@ -1282,6 +1288,20 @@ impl<'a> Plan<'a> {
                     }
                 }
                 Text::Integer(value) => write!(out, "{value}").unwrap(),
+                Text::Equality {
+                    original,
+                    strict,
+                    equal,
+                } => {
+                    if compact {
+                        out.push_str(if *equal { "==" } else { "!=" });
+                        if *strict {
+                            out.push('=');
+                        }
+                    } else {
+                        out.push_str(original);
+                    }
+                }
                 Text::Boolean(value) => out.push_str(match (compact, value) {
                     (true, true) => "!0",
                     (true, false) => "!1",

@@ -11,6 +11,16 @@ struct Scope {
     namespace: Option<String>,
 }
 
+// Export names and property keys accept IdentifierName, including keywords. Quoted
+// exports can also contain spaces, punctuation or even the empty string.
+fn export_name(code: &mut String, name: &str) {
+    if !name.is_empty() && crate::lexer::identifier_len(name, false) == name.len() {
+        code.push_str(name);
+    } else {
+        code.push_str(&quote(name));
+    }
+}
+
 impl Scope {
     fn new(module: &Module<'_>, reachable: &Reachable) -> Self {
         Self {
@@ -33,8 +43,11 @@ impl Scope {
     // Patch the compact text once. Move mapping columns by the exact number of
     // bytes introduced by preceding substitutions, never by a textual search.
     fn body<'a>(&self, module: &mut Module<'a>, code: &mut String, map: &mut SourceMap<'a>) {
-        let start = code.len();
         let unit = &mut module.unit;
+        if unit.body.is_empty() {
+            return;
+        }
+        let start = code.len();
         let mut cursor = 0;
         let mut locations = unit.locations.iter_mut().peekable();
         for patch in &unit.sites.patches {
@@ -58,7 +71,10 @@ impl Scope {
             std::mem::take(&mut unit.locations),
             start,
         );
-        code.push_str(";\n");
+        if !code.ends_with(';') {
+            code.push(';');
+        }
+        code.push('\n');
     }
 }
 
@@ -176,9 +192,18 @@ pub(super) fn emit<'a>(
             scopes[id].namespace.as_ref().unwrap()
         )
         .unwrap();
-        for (key, target) in exports {
+        for (index, (key, target)) in exports.iter().enumerate() {
+            if index > 0 {
+                code.push(',');
+            }
+            // The uncomputed spelling would set the prototype instead of defining a getter.
+            if key == "__proto__" {
+                code.push_str("[\"__proto__\"]");
+            } else {
+                export_name(&mut code, key);
+            }
             let expression = Scope::expression(&scopes, *target);
-            write!(code, "[{}]:()=>{expression},", quote(key)).unwrap();
+            write!(code, ":()=>{expression}").unwrap();
         }
         code.push_str("});");
     }
@@ -238,12 +263,19 @@ pub(super) fn emit<'a>(
     }
     if esm {
         code.push_str("export{");
-        for (key, target) in reachable[0].exports.as_ref().unwrap() {
+        for (index, (key, target)) in reachable[0].exports.as_ref().unwrap().iter().enumerate() {
             let local = Scope::expression(&scopes, *target);
             if local.starts_with('(') {
                 return Err("isolated live export needs a module boundary".into());
             }
-            write!(code, "{local} as {},", quote(key)).unwrap();
+            if index > 0 {
+                code.push(',');
+            }
+            code.push_str(&local);
+            if &local != key {
+                code.push_str(" as ");
+                export_name(&mut code, key);
+            }
         }
         code.push_str("};");
     } else {

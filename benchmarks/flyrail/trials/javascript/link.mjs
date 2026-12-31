@@ -124,6 +124,37 @@ const cases = [
       export const result = [truth(0), truth({}), inverse(''), inverse([]), test(0), test('yes'), !true, !false];`,
   }, probe: 'B.result' },
 
+  { name: 'comparison arms keep side effects, coercion, names and unordered values', files: {
+    'entry.js': `
+      const read = v => { log.push('read'); return v };
+      class Card {}
+      const object = { [Symbol.toPrimitive]() { log.push('coerced'); return 'number' } };
+      const flag = null;
+      export const result = [
+        typeof read(42) === 'number' ? true : false,
+        'undefined' !== typeof neverDeclared ? false : true,
+        (typeof read(Card) === typeof read(read)) ? false : true,
+        typeof read(42) === object, object !== typeof read(42),
+        read(0) === '0' ? false : true, read(0) == '0' ? false : true,
+        NaN < 1 ? false : true, NaN >= 1 ? true : false,
+        flag && read(1) === 1 ? true : false, typeof read(1) + '!' === 'number!',
+        read.name, Card.name
+      ]`,
+  }, probe: 'B.result', absent: ["==='number'?", "'undefined'!==typeof"] },
+
+  { name: 'trailing separators never erase an array hole or skip an iterator step', files: {
+    'entry.js': `
+      import {item,} from './values.js'
+      function collect(first, second,) { return [first, second, arguments.length,] }
+      const show = (value,) => value;
+      const sparse = [item,,];
+      function* values() { log.push('first'); yield 1; log.push('second'); yield 2 }
+      const [first,,] = values();
+      const {second,} = {second: 2,};
+      export const result = [collect(first, show(second,),), sparse.length, 1 in sparse, [,,].length, show.name,]`,
+    'values.js': `const item = 4; export {item,}`,
+  }, probe: 'B.result', absent: [',)', ',}'] },
+
   { name: 'concise returns keep objects, sequence results, directives and line breaks', pass: 'returns', files: {
     'entry.js': `
       const object = value => { return { value } };
@@ -297,6 +328,12 @@ const cases = [
     'second.js': `import * as state from './state.js'; export { state };`,
     'state.js': state,
   }, probe: `[B.same, B.read(), B.state.bump(4), B.read(), B.write(), B.state.count, B.keys, B.copied]` },
+
+  { name: 'namespace keys include prototype setters and arbitrary export names', files: {
+    'entry.js': `export * from './data.js'; import * as data from './data.js'; export {data}`,
+    'data.js': `let value = 1; export function increment() { value++ }
+      export {value as __proto__, value as class, value as "", value as "a-b", value as "1two"}`,
+  }, probe: `[B.__proto__, B.increment(), B.data.__proto__, B.class, B[''], B['a-b'], B['1two']]` },
 
   { name: 'aliases and star re-exports', files: {
     'entry.js': `

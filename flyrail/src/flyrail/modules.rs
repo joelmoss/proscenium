@@ -231,7 +231,7 @@ impl<'a> Parser<'a> {
                     // Without an alias this token is also the external name.
                     self.bind_import(name, at, Role::Fixed, Some(name))?;
                 }
-                if !self.lex.eat(",")? {
+                if !self.separator("}")? {
                     self.lex.expect("}")?;
                     break;
                 }
@@ -265,7 +265,7 @@ impl<'a> Parser<'a> {
                 keys.push(key.to_string());
             }
             self.module.export(key, at)?;
-            if !self.lex.eat(",")? {
+            if !self.separator("}")? {
                 self.lex.expect("}")?;
                 break;
             }
@@ -429,7 +429,7 @@ impl<'a> Parser<'a> {
                     return Err(self.lex.error("import attribute string"));
                 }
                 spelling(self.lex.advance()?)?;
-                if !self.lex.eat(",")? {
+                if !self.separator("}")? {
                     self.lex.expect("}")?;
                     break;
                 }

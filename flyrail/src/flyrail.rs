@@ -820,7 +820,7 @@ impl<'a> Parser<'a> {
         let argument = self.expression(1)?;
         let end = self.lex.mark();
         let mut extra = false;
-        while self.lex.eat(",")? && self.lex.token != ")" {
+        while self.separator(")")? && self.lex.token != ")" {
             if extra && kind == "dynamic" {
                 return Err(self.lex.error("at most two import arguments"));
             }
@@ -1055,6 +1055,9 @@ impl<'a> Parser<'a> {
                 }
                 let op = self.lex.advance()?;
                 let operand = self.expression(15)?;
+                if op == "typeof" {
+                    shape = Typeof;
+                }
                 if op == "!"
                     && let Some(plan) = &mut self.lex.plan
                 {
@@ -1258,10 +1261,17 @@ impl<'a> Parser<'a> {
                     }
                 }
                 "?" if min <= 2 => {
+                    let question = self.lex.mark();
                     self.lex.advance()?;
                     self.expression(1)?;
+                    let colon = self.lex.mark();
                     self.lex.expect(":")?;
                     self.value(1, allow_in)?;
+                    if let Comparison(operator) = shape
+                        && let Some(plan) = &mut self.lex.plan
+                    {
+                        plan.comparison_arms(operator, question, colon);
+                    }
                 }
                 "in" if !allow_in => break,
                 op => {
@@ -1319,6 +1329,27 @@ impl<'a> Parser<'a> {
                         if min > 0 || self.lex.token != "," {
                             break;
                         }
+                        continue;
+                    }
+                    if matches!(prec, 8 | 9)
+                        && let Some(plan) = &mut self.lex.plan
+                    {
+                        // Both sides are primitive strings. Loose equality cannot coerce either
+                        // operand, including when typeof reads an undeclared identifier.
+                        if matches!(op, "===" | "!==")
+                            && matches!(shape, Typeof | Literal(_))
+                            && matches!(rhs, Typeof | Literal(_))
+                        {
+                            plan.replace(
+                                init - 1,
+                                Text::Equality {
+                                    original: op,
+                                    strict: false,
+                                    equal: op == "===",
+                                },
+                            );
+                        }
+                        shape = Comparison(init - 1);
                         continue;
                     }
                     if shape.pure()

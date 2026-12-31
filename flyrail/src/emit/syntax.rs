@@ -97,6 +97,32 @@ impl<'a> Plan<'a> {
         values.next().is_none().then_some(value)
     }
 
+    // A comparison already yields a boolean. Invert equality directly, but never turn
+    // `<` into `>=`: both are false for NaN. Keep the original operator for readable output.
+    pub(crate) fn comparison_arms(&mut self, operator: usize, question: usize, colon: usize) {
+        let Some(yes) = self.boolean(question + 1..colon) else {
+            return;
+        };
+        if self.boolean(colon + 1..self.tokens.len()) != Some(!yes) {
+            return;
+        }
+        if !yes {
+            let op = &mut self.tokens[operator].text;
+            match op {
+                Text::Equality { equal, .. } => *equal = !*equal,
+                Text::Source(original @ ("==" | "!=" | "===" | "!==")) => {
+                    *op = Text::Equality {
+                        original,
+                        strict: original.len() == 3,
+                        equal: original.starts_with('!'),
+                    };
+                }
+                _ => return,
+            }
+        }
+        self.erase_from(question);
+    }
+
     pub fn conditional_return(
         &mut self,
         start: usize,
