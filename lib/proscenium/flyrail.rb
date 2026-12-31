@@ -77,7 +77,7 @@ module Proscenium
           @compilers.clear
           @generation = generation
         end
-        @compilers[[precompiled, external]] ||=
+        @compilers[[Rails.env, precompiled, external]] ||=
           Compiler.new(configuration(generation, precompiled:, external:))
       end
     end
