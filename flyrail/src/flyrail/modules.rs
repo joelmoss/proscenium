@@ -142,7 +142,7 @@ impl<'a> Parser<'a> {
             && let Some(plan) = &mut self.lex.plan
         {
             // An earlier var may already have declared the same export.
-            plan.preserve(name);
+            plan.preserve_export(name);
         }
         if matches!(decl, Declaration::Exported | Declaration::Default)
             && let Some(records) = self.records()
@@ -287,7 +287,7 @@ impl<'a> Parser<'a> {
         } else {
             if let Some(plan) = &mut self.lex.plan {
                 for &(name, _) in &self.module.pending[start..] {
-                    plan.preserve(name);
+                    plan.preserve_export(name);
                 }
             }
             self.end()

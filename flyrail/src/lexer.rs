@@ -57,10 +57,6 @@ impl<'a> Names<'a> {
             .is_some_and(|names| names.contains_key(name))
     }
 
-    pub fn escaped(&self) -> bool {
-        self.escaped
-    }
-
     #[cold]
     fn intern(&mut self, raw: &'a str) -> &'a str {
         let known = self.known.get_or_insert_with(|| {

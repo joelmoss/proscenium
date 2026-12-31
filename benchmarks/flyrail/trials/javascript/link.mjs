@@ -534,6 +534,24 @@ const cases = [
     'lib.js': `export function escaped() {} export function t() { return 42 }`,
   }, probe: 'B.run(9)' },
 
+  { name: 'inferred names belong to a binding, not every spelling in a module', files: {
+    'entry.js': `
+      export const handler = () => 'outer'
+      const localAlias = function explicit() { return explicit.name }
+      const classAlias = class Named {}
+      function render(handler) { return handler + handler }
+      function assign() {
+        let callback
+        function set() { callback ||= async function* () {} }
+        set()
+        return [callback.name, ((callback) => callback + 1)(3)]
+      }
+      function defaults({ action = function*() {} } = {}) { return action.name }
+      function redeclare(task) { var task = function () {}; return task.name }
+      export const result = [handler.name, render(4), localAlias(), classAlias.name,
+        assign(), defaults(), redeclare(), (class extends class {} {}).name]`,
+  }, probe: 'B.result', absent: ['localAlias', 'classAlias', 'function render(handler)'] },
+
   { name: 'preserved name survives hoisting, reexports and reassignment', files: {
     'entry.js': `import { relay } from './relay.js'; export { relay };
       import * as api from './child.js'; export const first = [relay.name, api.next === relay, relay(), api.next.name]`,

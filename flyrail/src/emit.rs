@@ -219,7 +219,10 @@ pub struct Plan<'a> {
     aliases: [Alias; 5],
     uses: [u32; 5],
     direct_eval: bool,
-    preserved: HashSet<&'a str>,
+    // Native export syntax fixes only module bindings. Catch parameters and hoisted
+    // vars, in contrast, can need the same spelling in two different scopes.
+    exports: HashSet<&'a str>,
+    catch_names: HashSet<&'a str>,
     pub bindings: usize,
     pub references: usize,
 }
@@ -262,7 +265,8 @@ impl<'a> Plan<'a> {
             aliases: [Alias::Generated; 5],
             uses: [0; 5],
             direct_eval: false,
-            preserved: HashSet::new(),
+            exports: HashSet::new(),
+            catch_names: HashSet::new(),
             bindings: 0,
             references: 0,
         })
@@ -717,9 +721,7 @@ impl<'a> Plan<'a> {
                 Text::Source("=" | "&&=" | "||=" | "??=")
             )
             && self.tokens[start - 2].role != Role::Plain
-            && let Text::Source(name) = self.tokens[start - 2].text
         {
-            self.preserved.insert(name);
             self.tokens[start - 2].flags |= INFERRED;
         }
     }
@@ -759,8 +761,14 @@ impl<'a> Plan<'a> {
         }
     }
 
-    pub fn preserve(&mut self, name: &'a str) {
-        self.preserved.insert(name);
+    pub(crate) fn preserve_export(&mut self, name: &'a str) {
+        if self.link.is_none() {
+            self.exports.insert(name);
+        }
+    }
+
+    pub(crate) fn preserve_catch(&mut self, name: &'a str) {
+        self.catch_names.insert(name);
     }
 
     pub fn move_key(&mut self, key: std::ops::Range<usize>) {
@@ -873,10 +881,6 @@ impl<'a> Plan<'a> {
     // Resolve to binding IDs first so pruning and renaming share the same lookup.
     pub fn resolve(&mut self, identifiers: &mut Names<'a>) -> Result<(), String> {
         phase!(bindings);
-        if identifiers.escaped() {
-            let preserved = std::mem::take(&mut self.preserved);
-            self.preserved = preserved.into_iter().map(|n| identifiers.get(n)).collect();
-        }
         let mut taken = 0;
         for t in &mut self.tokens {
             if let Text::Runtime(h) = t.text {
@@ -906,11 +910,6 @@ impl<'a> Plan<'a> {
                     {
                         t.flags |= MODULE;
                         t.text = Text::Source(name);
-                        // A top-level var declared inside catch can initialize the catch
-                        // parameter instead. Keep both spellings together in that case.
-                        if t.role == Role::Var && t.scope != 1 {
-                            self.preserved.insert(name);
-                        }
                         // Destructuring defaults can infer the local's original name.
                         link.isolated |= t.flags & INFERRED != 0;
                         if t.role == Role::Fixed {
@@ -992,16 +991,17 @@ impl<'a> Plan<'a> {
                 {
                     return Err(format!("duplicate binding {name} at byte {}", t.offset));
                 }
-                if t.role == Role::Fixed {
+                if t.role == Role::Fixed || t.flags & INFERRED != 0 {
                     names.keep(id);
                 }
                 id
             } else {
                 let eligible = !self.direct_eval
-                    && t.flags & MODULE == 0
+                    && t.flags & (MODULE | INFERRED) == 0
                     && !matches!(t.role, Role::Fixed | Role::Class | Role::Import)
                     && name.len() > 1
-                    && !self.preserved.contains(name);
+                    && !(target == 1 && self.exports.contains(name))
+                    && !self.catch_names.contains(name);
                 self.bindings += 1;
                 names.insert(&mut self.scopes, target, name, t.role, eligible)
             };
@@ -1046,6 +1046,11 @@ impl<'a> Plan<'a> {
                         }
                     }
                     if t.flags & MODULE == 0 {
+                        // An assignment can infer a name from a binding in an outer scope.
+                        // Only that binding must keep its name, not unrelated shadows.
+                        if t.flags & INFERRED != 0 {
+                            names.keep(slot);
+                        }
                         if names.eligible(slot) {
                             let mut inner = t.scope as usize;
                             while inner != scope {

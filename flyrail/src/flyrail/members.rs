@@ -135,6 +135,12 @@ impl<'a> Parser<'a> {
         let mut base = None;
         let mut body = 0..0;
         let named = !matches!(self.lex.token, "extends" | "{");
+        if !declaration
+            && !named
+            && let Some(plan) = &mut self.lex.plan
+        {
+            plan.keep_inferred_name(start - 1);
+        }
         if !named && declaration && decl != Declaration::Default {
             return Err(self.lex.error("class name"));
         }

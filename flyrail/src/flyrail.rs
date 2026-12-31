@@ -569,10 +569,11 @@ impl<'a> Parser<'a> {
                             return p.block_contents();
                         }
                         let role = if identifier(p.lex.token) {
+                            // In catch (x) { var x = value }, var declares a function
+                            // binding but the initializer writes to the catch binding.
+                            let name = p.lex.canonical(p.lex.token);
                             if let Some(plan) = &mut p.lex.plan {
-                                // In catch (x) { var x = value }, var declares a function
-                                // binding but the initializer writes to the catch binding.
-                                plan.preserve(p.lex.token);
+                                plan.preserve_catch(name);
                             }
                             Role::Binding
                         } else {
@@ -767,7 +768,8 @@ impl<'a> Parser<'a> {
     }
 
     fn function_body_and_name(&mut self, decl: Declaration, asynchronous: bool) -> Result<()> {
-        let kind = Kind::method(asynchronous, self.lex.eat("*")?);
+        let generator = self.lex.eat("*")?;
+        let kind = Kind::method(asynchronous, generator);
         if decl == Declaration::Expression && identifier(self.lex.token) {
             return self.scope(false, false, |p| {
                 let binds = p.lex.binding_name()? == "require";
@@ -780,6 +782,13 @@ impl<'a> Parser<'a> {
         if decl == Declaration::Expression
             || (decl == Declaration::Default && self.lex.token == "(")
         {
+            if decl == Declaration::Expression
+                && let Some(plan) = &mut self.lex.plan
+            {
+                plan.keep_inferred_name(
+                    plan.len() - 1 - usize::from(asynchronous) - usize::from(generator),
+                );
+            }
             if decl == Declaration::Default {
                 let offset = self.lex.offset();
                 if let Some(plan) = &mut self.lex.plan
@@ -941,9 +950,6 @@ impl<'a> Parser<'a> {
                 self.import_expr()?;
             }
             "function" | "class" => {
-                if let Some(plan) = &mut self.lex.plan {
-                    plan.keep_inferred_name(mark);
-                }
                 if self.lex.advance()? == "class" {
                     self.class(Declaration::Expression)?;
                 } else {
@@ -954,9 +960,6 @@ impl<'a> Parser<'a> {
             "async" => {
                 self.lex.advance()?;
                 if !self.lex.line_break && self.lex.eat("function")? {
-                    if let Some(plan) = &mut self.lex.plan {
-                        plan.keep_inferred_name(mark);
-                    }
                     self.function(Declaration::Expression, true)?;
                     shape = Pure;
                 } else if min < 16 && !self.lex.line_break && self.lex.token == "(" {

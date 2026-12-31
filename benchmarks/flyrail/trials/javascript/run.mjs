@@ -424,17 +424,26 @@ function validateLocations(input, result) {
 async function candidates(groups) {
   const files = [...groups.javascript, ...groups.jsx, expressionProbe]
   const probes = scopeProbes.map(([source], i) => ({ source, path: `scope-${i}.js` }))
-  const names = `function run() {
+  const names = `export const format = () => 'module'
+  function render(format) { return format(1) }
+  const load = async function* () {}
+  let action
+  function initialize() { action ??= class extends Object {} }
+  initialize()
+  function run() {
     const handleClick = () => 1;
     const handleChange = function () {};
     const Controller = class {};
     const Parent = class Named {};
-    return [handleClick.name, handleChange.name, Controller.name, Parent.name];
+    return [handleClick.name, handleChange.name, Controller.name, Parent.name, format.name,
+      render(n => n + 1), load.name, action.name];
   } export default run()`
   const [named] = run('flyrail', JSON.stringify([{ source: names, path: 'names.js' }]), 0, 'both')
   for (const mode of ['readable', 'compact']) {
     const mod = await import(`data:text/javascript;base64,${Buffer.from(named[mode]).toString('base64')}`)
-    assert.deepEqual(mod.default, ['handleClick', 'handleChange', 'Controller', 'Named'])
+    assert.deepEqual(mod.default, ['handleClick', 'handleChange', 'Controller', 'Named',
+      'format', 2, 'load', 'action'])
+    assert.equal(mod.format(), 'module')
   }
   const invalidModules = [
     'export {missing}; export {missing} from "other"',
