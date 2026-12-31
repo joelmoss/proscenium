@@ -55,6 +55,17 @@ pub unsafe extern "C" fn flyrail_module(snapshot: &Snapshot, entry: *const c_cha
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flyrail_import_map(snapshot: &Snapshot, roots: *const c_char) -> Output {
+    match guard(|| {
+        let roots = unsafe { CStr::from_ptr(roots) }.to_bytes();
+        split::import_map(snapshot, serde_json::from_slice(roots)?)
+    }) {
+        Ok(json) => output(json, false),
+        Err(message) => output(message, true),
+    }
+}
+
 // For a test runner outside the browser: JSON of the code and where each import leads. The entry
 // is a canonical logical path. `map` appends an inline source map to authored modules.
 #[unsafe(no_mangle)]

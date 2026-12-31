@@ -1,7 +1,7 @@
 // node benchmarks/flyrail/trials/javascript/production.mjs [mode] [rounds] [row counts...]
 // --build measures clean publication, --profile separates library loading and same-worker
 // rebuilds, --dev measures browser reloads with no precompile, --parity checks relocation.
-// --versions compares normal development with the single-page import map experiment.
+// --versions compares stable URLs with development import maps under a nonce-based CSP.
 // Set PRIVATE_MAPS=1 for both compilers to write JS and CSS maps during publication.
 import assert from 'node:assert/strict'
 import { publish } from './publish.mjs'
@@ -111,6 +111,12 @@ async function visit(client, origin, count, label = 'Item 0', row = '0') {
     if (development) {
       const stats = await (await fetch(`${origin}/__metrics`)).json()
       const mapBytes = await page.evaluate(() => document.querySelector('script[type=importmap]')?.textContent.length ?? 0)
+      if (mapBytes) {
+        assert.match(response.headers()['content-security-policy'], /nonce-/)
+        for (const asset of assets.filter(r => r.url().includes('?v='))) {
+          assert.match(asset.headers()['cache-control'] ?? '', /immutable/, asset.url())
+        }
+      }
       if (!mapBytes) assert.equal(stats.requests, initial, 'Browser and Rails asset counts differ')
       return { ready, initial, script, mapBytes, ...stats }
     }
@@ -173,7 +179,7 @@ async function reloads(root, backend, browser, count) {
         const warm = await visit(context, origin, count)
         if (trial) {
           assert.ok(warm.mapBytes > 0)
-          assert.ok(warm.requests < fresh.requests)
+          assert.equal(warm.requests, 3, 'Only the entry and two sheets should reach Rails')
         }
         writeFileSync(jsx, source.replace('Item 0', 'Updated'))
         const script = await visit(context, origin, count, 'Updated')

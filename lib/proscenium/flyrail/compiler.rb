@@ -32,6 +32,7 @@ module Proscenium
       attach_function :flyrail_asset, %i[pointer string bool pointer pointer], Output.by_value,
                       blocking: true
       attach_function :flyrail_cached_tag, %i[pointer string bool pointer], :uint8, blocking: true
+      attach_function :flyrail_import_map, %i[pointer string], Output.by_value, blocking: true
       attach_function :flyrail_stylesheet, %i[pointer string], Output.by_value, blocking: true
       attach_function :flyrail_resolve, %i[pointer string], Output.by_value, blocking: true
       attach_function :flyrail_group, %i[pointer string], Output.by_value, blocking: true
@@ -46,6 +47,7 @@ module Proscenium
       end
 
       def compile(entry) = consume(flyrail_module(@snapshot, entry))
+      def import_map(roots) = consume(flyrail_import_map(@snapshot, JSON.generate(roots)))
       def stylesheet(entry) = consume(flyrail_stylesheet(@snapshot, entry))
       def resolve(entry) = JSON.parse(consume(flyrail_resolve(@snapshot, entry)))
 

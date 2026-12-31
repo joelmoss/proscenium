@@ -18,6 +18,11 @@ module Proscenium
             paths = Engine::Sheets.verify(path)
             new(request).asset(path, 'group', paths:) if paths
           elsif (entry = Engine.verified_path(path))
+            if request.query_string == 'fragment' && Rails.env.development?
+              code = "import #{JSON.generate(path)}"
+              return [200, { 'content-type' => 'text/javascript' }, [code]]
+            end
+
             kind = request.query_string == 'group' ? 'entry' : 'js'
             new(request).asset(entry, kind)
           end
@@ -43,6 +48,10 @@ module Proscenium
         etag = revision.empty? ? Digest::SHA256.hexdigest(body) : revision
         result = render_response({ response: body, content_hash: %("#{etag}") }, source_map: false)
         result[1]['sourcemap'] = map_url(revision, kind, entry) unless revision.empty?
+        if kind == 'js' && @request.path.start_with?(Engine::PREFIX) &&
+           @request.query_string == "v=#{etag[0, 32]}"
+          result[1]['cache-control'] = 'private, max-age=31536000, immutable'
+        end
         result
       end
 

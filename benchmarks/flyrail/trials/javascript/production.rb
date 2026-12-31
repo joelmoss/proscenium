@@ -39,12 +39,19 @@ if backend == 'flyrail'
   config.flyrail_source_maps = maps
   config.compiler = :flyrail
   config.flyrail_group_entries = ARGV.include?('--group')
+  config.flyrail_versioned_modules = ARGV.include?('--versions') || !ARGV.include?('--dev')
 else
   config.esbuild_source_maps = maps ? 'external' : 'none'
 end
 config.aliases = { 'react/jsx-runtime' => '/app/runtime.js' }
 config.aliases['react/jsx-dev-runtime'] = '/app/dev-runtime.js' if Rails.env.development?
 config.precompile = Dir.glob('./app/*/index.{js,css}', base: app.config.root).to_set
+if ARGV.include?('--versions')
+  app.config.content_security_policy do |policy|
+    policy.script_src :self
+  end
+  app.config.content_security_policy_nonce_generator = ->(_) { SecureRandom.base64(16) }
+end
 app.initialize!
 app.routes.draw { get '/:page', to: 'flyrail/pages#index', constraints: { page: /catalog|board/ } }
 before = ResidentMemory.peak_bytes
@@ -65,10 +72,6 @@ if Rails.env.production? && !ARGV.include?('--serve-only')
 end
 peak = ResidentMemory.peak_bytes
 worker = app.instance
-if ARGV.include?('--versions')
-  require_relative 'versioned_modules'
-  worker = VersionedModules.new(worker)
-end
 if ARGV.include?('--dev')
   require_relative 'reload_metrics'
   worker = ReloadMetrics.new(worker)

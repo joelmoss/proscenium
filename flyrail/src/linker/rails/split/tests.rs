@@ -27,6 +27,38 @@ fn signed_assets_recheck_the_file_and_import_resolution() {
 }
 
 #[test]
+fn import_maps_are_page_local_and_optional_on_each_worker() {
+    let dir = Dir::new(
+        "pages",
+        &[
+            ("a.js", "import './shared.js';import './private.js'"),
+            ("b.js", "import './shared.js'"),
+            ("shared.js", "export const n=1"),
+            ("private.js", "export {}"),
+        ],
+    );
+    let worker = || load(&dir, r#","signing_key":"k""#);
+    let warm = worker();
+    let page = |root: &str| super::import_map(&warm, vec![root.to_owned()]).unwrap();
+    for path in ["/a.js", "/b.js", "/shared.js", "/private.js"] {
+        asset(&warm, path, false, false).unwrap();
+    }
+    assert!(page("/a.js").contains("private.js"));
+    let b = page("/b.js");
+    assert!(!b.contains("private.js"));
+    let cold = worker();
+    assert!(
+        super::import_map(&cold, vec!["/b.js".into()])
+            .unwrap()
+            .is_empty()
+    );
+    let tag = asset(&cold, "/shared.js", false, false).unwrap().1;
+    assert!(b.contains(&format!("shared.js.mjs?v={}", &tag[..32])));
+    dir.write("shared.js", "export const n=2");
+    assert!(page("/b.js").is_empty());
+}
+
+#[test]
 fn companion_validator_tracks_order_and_nested_imports() {
     let dir = Dir::new(
         "warm-companion",

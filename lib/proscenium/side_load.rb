@@ -61,6 +61,7 @@ module Proscenium
         out = []
         hints = Set.new if Proscenium.flyrail?
         roots = [] if hints && !Rails.env.production?
+        versioned = roots && Rails.env.development? && Proscenium.config.flyrail_versioned_modules
         # Independently linking two roots could evaluate a shared dependency twice.
         group = roots && Rails.env.development? && !fragments &&
                 Proscenium.config.flyrail_group_entries == true &&
@@ -80,9 +81,11 @@ module Proscenium
               out << helpers.stylesheet_link_tag(sheet, extname: false, preload_links_header: false)
             end
             path = group && assets.module_script ? "#{assets.src}?group" : assets.src
+            path = "#{path}?fragment" if versioned && fragments && assets.module_script
             opts = opts.merge(type: 'module') if assets.module_script
           end
-          opts = opts.merge(preload_links_header: false) if fragments
+          # An HTTP modulepreload can resolve the entry's imports before the map is parsed.
+          opts = opts.merge(preload_links_header: false) if fragments || versioned
 
           out << helpers.javascript_include_tag(path, extname: false, **opts)
         end
@@ -93,6 +96,14 @@ module Proscenium
             helpers.stylesheet_link_tag(href, extname: false, preload_links_header: false)
           end
           out.unshift(*links)
+          if versioned && !fragments && !group
+            json = Flyrail.compiler.import_map(roots)
+            unless json.empty?
+              nonce = request.content_security_policy_nonce
+              content = ERB::Util.json_escape(json).html_safe
+              out.unshift helpers.tag.script(content, type: 'importmap', nonce:)
+            end
+          end
         end
 
         if fragments

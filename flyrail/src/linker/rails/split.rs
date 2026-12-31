@@ -598,6 +598,46 @@ pub(crate) fn module(snapshot: &Snapshot, entry: &str) -> Result<String, Box<dyn
         .inline()?)
 }
 
+// Only advertise dependencies reached through fresh, already served modules. The browser
+// requests everything else normally, including when a different worker renders the page.
+pub(crate) fn import_map(
+    snapshot: &Snapshot,
+    roots: Vec<String>,
+) -> Result<String, Box<dyn Error>> {
+    let project = snapshot.project()?;
+    let roots: std::collections::HashSet<_> = roots
+        .iter()
+        .filter_map(|name| project.entry(name).ok())
+        .collect();
+    let mut stack: Vec<_> = roots.iter().cloned().collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut imports = std::collections::BTreeMap::new();
+    while let Some(source) = stack.pop() {
+        if !seen.insert(source.clone()) {
+            continue;
+        }
+        let hit = snapshot.scripts.0.lock().unwrap().get(&source).cloned();
+        let Some(script) = hit else { continue };
+        if !script.fresh(&project, &source) {
+            continue;
+        }
+        stack.extend(script.deps.iter().cloned());
+        // Script src bypasses import maps. A cycle back to an entry must use its stable URL.
+        if !roots.contains(&source) {
+            let url = project.module_url(&project.logical(&source)?)?;
+            let target = format!("{url}?v={}", &script.etag[..32]);
+            imports.insert(url, target);
+        }
+    }
+    if imports.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!(
+        "{{\"imports\":{}}}",
+        serde_json::to_string(&imports)?
+    ))
+}
+
 // A miss asks Rails to take the ordinary build path, including diagnostics. A hit only
 // transfers the validator and whether there is a map, never a copy of the cached body.
 pub(crate) fn cached_tag(

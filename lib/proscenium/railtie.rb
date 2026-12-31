@@ -16,6 +16,7 @@ module Proscenium
     config.proscenium.compiler = :esbuild
     config.proscenium.flyrail_source_maps = false
     config.proscenium.flyrail_group_entries = false
+    config.proscenium.flyrail_versioned_modules = true
     config.proscenium.logging = true
     config.proscenium.bundle = true
     config.proscenium.side_load = true
