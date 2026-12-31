@@ -108,6 +108,27 @@ export async function compare(browser, generate) {
     put('failure.js', `globalThis.effects.push('failed'); throw new TypeError('bad panel')`)
     const run = origin => observe(browser, origin)
     const development = await publish(root, 'flyrail', run, 'development')
+    await publish(root, 'flyrail', async origin => {
+      const page = await browser.newPage()
+      try {
+        await page.goto(`${origin}/catalog`)
+        await page.waitForFunction(() => globalThis.readState)
+        const unchanged = await page.evaluate(async () => {
+          const read = globalThis.readState
+          await globalThis.loadDetails()
+          for (const header of ['X-Fragment', 'X-Fragments']) {
+            const response = await fetch('/catalog', { headers: { [header]: 'panel' } })
+            const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
+            const entry = doc.querySelector('script[type=module][src]')
+            await import(entry.src)
+            if (globalThis.readState !== read || read() !== 1) return false
+          }
+          return true
+        })
+        assert.ok(unchanged, 'A fragment evaluated the entry twice')
+      } finally { await page.close() }
+    }, 'development')
+    await publish(root, 'flyrail', run, 'development', ['--group'])
     assert.equal(existsSync(join(root, 'public/assets')), false)
     const assets = join(root, 'public/assets')
     const maps = join(root, 'tmp/flyrail/maps')

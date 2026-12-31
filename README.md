@@ -1086,9 +1086,11 @@ rather than issuing a warning. Source maps point to the definition of an expande
 
 Flyrail groups consecutive local stylesheets without custom link options in registration
 order. In development, eager scripts share a stylesheet request when their paths fit in
-one URL. On pages with a single script entry, Flyrail also links compatible static imports
-on the first request. Multiple entries and cycles keep native module URLs so shared code
-runs only once. Static imports apply their CSS in dependency order before the entry runs. Lazy imports
+one URL. Development uses native modules by default so a fragment can import the same
+module as the initial page without running it again. For standalone pages only, the experimental
+`config.proscenium.flyrail_group_entries = true` links compatible static imports on demand
+when there is one entry. Leave it off if fragments or later scripts can import shared code.
+Static imports apply their CSS in dependency order before the entry runs. Lazy imports
 wait for their styles. Put external `@import` rules before local imports. If combining sheets
 would put an external import after style rules or inside a conditional block, Flyrail reports
 an error rather than letting the browser silently ignore it.

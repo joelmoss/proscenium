@@ -38,6 +38,7 @@ maps = ENV['PRIVATE_MAPS'] == '1'
 if backend == 'flyrail'
   config.flyrail_source_maps = maps
   config.compiler = :flyrail
+  config.flyrail_group_entries = ARGV.include?('--group')
 else
   config.esbuild_source_maps = maps ? 'external' : 'none'
 end

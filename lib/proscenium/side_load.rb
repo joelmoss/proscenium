@@ -63,6 +63,7 @@ module Proscenium
         roots = [] if hints && !Rails.env.production?
         # Independently linking two roots could evaluate a shared dependency twice.
         group = roots && Rails.env.development? && !fragments &&
+                Proscenium.config.flyrail_group_entries == true &&
                 Importer.imported.one? { |path, _| path.end_with?(*Importer::JS_EXTENSIONS) }
         Proscenium::Importer.each_javascript(delete: true) do |path, opts|
           next if opts.delete(:lazy)

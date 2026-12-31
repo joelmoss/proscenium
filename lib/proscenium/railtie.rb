@@ -15,6 +15,7 @@ module Proscenium
     config.proscenium.esbuild_source_maps = 'linked'
     config.proscenium.compiler = :esbuild
     config.proscenium.flyrail_source_maps = false
+    config.proscenium.flyrail_group_entries = false
     config.proscenium.logging = true
     config.proscenium.bundle = true
     config.proscenium.side_load = true

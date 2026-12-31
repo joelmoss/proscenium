@@ -131,7 +131,7 @@ async function reloads(root, backend, browser, count) {
           jsx_ms: script.ready, jsx_304: script.revalidated, jsx_builds: script.builds,
           css_ms: sheet.ready, css_304: sheet.revalidated, css_builds: sheet.builds }
       } finally { await context.close() }
-    }, 'development', ['--dev'])
+    }, 'development', process.env.GROUP_ENTRIES === '1' ? ['--dev', '--group'] : ['--dev'])
   } finally {
     writeFileSync(jsx, source)
     writeFileSync(css, styles)
