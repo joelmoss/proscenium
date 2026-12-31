@@ -171,12 +171,17 @@ impl Project<'_> {
         let Some(key) = &self.config.signing_key else {
             return url(logical);
         };
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         use hmac::{Hmac, Mac};
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
         mac.update(logical.as_bytes());
-        let tag = mac.finalize().into_bytes();
         let path = url(logical)?;
-        Ok(format!("/_flyrail/{tag:x}{}", &path["/_flyrail".len()..]))
+        let suffix = &path["/_flyrail".len()..];
+        let mut signed = String::with_capacity("/_flyrail/".len() + 43 + suffix.len());
+        signed.push_str("/_flyrail/");
+        URL_SAFE_NO_PAD.encode_string(mac.finalize().into_bytes(), &mut signed);
+        signed.push_str(suffix);
+        Ok(signed)
     }
 
     pub(super) fn logical(&self, source: &Source) -> Result<String, String> {

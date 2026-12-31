@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'base64'
 require 'openssl'
 
 module Proscenium
@@ -16,14 +17,19 @@ module Proscenium
     module_function
 
     def module_url(path)
-      "#{PREFIX}#{signature(path)}#{path}.mjs"
+      "#{PREFIX}#{module_signature(path)}#{path}.mjs"
     end
 
     def verified_path(url)
-      match = %r{\A/_flyrail/([0-9a-f]{64})(/.+)\.mjs\z}.match(url)
-      return unless match && Rack::Utils.secure_compare(match[1], signature(match[2]))
+      match = %r{\A/_flyrail/([\w-]{43})(/.+)\.mjs\z}.match(url)
+      return unless match && Rack::Utils.secure_compare(match[1], module_signature(match[2]))
 
       match[2]
+    end
+
+    # Each module signature appears twice in the import map. Keep all 256 bits in 43 URL characters.
+    def module_signature(path)
+      Base64.urlsafe_encode64(OpenSSL::HMAC.digest('SHA256', key, path), padding: false)
     end
 
     def signature(path) = OpenSSL::HMAC.hexdigest('SHA256', key, path)
