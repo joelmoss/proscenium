@@ -11,32 +11,61 @@ impl<'a> Parser<'a> {
         if let Some(plan) = &mut self.lex.plan {
             *previous = match token {
                 "const" | "let" | "var" => plan.declaration(start, module, *previous),
-                "export" if module => plan.declaration(start + 1, true, *previous),
+                "export" if module && plan.link.is_some() => {
+                    plan.declaration(start + 1, true, *previous)
+                }
                 _ => None,
             };
         }
         Ok(())
     }
 
-    pub(super) fn branch(&mut self, start: usize, list: bool) -> Result<()> {
-        let close = self.lex.mark().saturating_sub(1);
-        let first = self.controlled()?;
-        let alternative = self.lex.eat("else")?;
-        if list
-            && !alternative
-            && close == start + 9
-            && let Some(plan) = &mut self.lex.plan
-        {
-            plan.environment_guard(start);
-        }
-        if !alternative && !(list && first.is_some() && self.lex.token == "return") {
+    pub(super) fn branch(&mut self, mut start: usize, list: bool) -> Result<()> {
+        // A run of guards is a flat statement list, not recursively nested branches.
+        // Leave the tokens alone until a final return covers the fall-through path.
+        let mut guards = Vec::new();
+        loop {
+            let close = self.lex.mark().saturating_sub(1);
+            let first = self.controlled()?;
+            let alternative = self.lex.eat("else")?;
+            if list
+                && !alternative
+                && close == start + 9
+                && let Some(plan) = &mut self.lex.plan
+            {
+                plan.environment_guard(start);
+            }
+            if list
+                && !alternative
+                && self.lex.token == "if"
+                && let Some(yes) = first.as_ref()
+                && self
+                    .lex
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.combine_guards())
+            {
+                guards.push((start, close, yes.clone()));
+                start = self.lex.mark();
+                self.lex.advance()?;
+                self.condition()?;
+                continue;
+            }
+            if !alternative && !(list && first.is_some() && self.lex.token == "return") {
+                return Ok(());
+            }
+            let second = self.controlled()?;
+            if let (Some(yes), Some(no), Some(plan)) = (first, second, &mut self.lex.plan) {
+                let terminal = matches!(self.lex.token, "}" | "");
+                if guards.is_empty() {
+                    plan.conditional_return(start, close, yes, no, terminal);
+                } else {
+                    guards.push((start, close, yes));
+                    plan.guard_returns(&guards, no, terminal);
+                }
+            }
             return Ok(());
         }
-        let second = self.controlled()?;
-        if let (Some(yes), Some(no), Some(plan)) = (first, second, &mut self.lex.plan) {
-            plan.conditional_return(start, close, yes, no, matches!(self.lex.token, "}" | ""));
-        }
-        Ok(())
     }
 
     // Only unwrap a single simple statement. In particular, an if without an else

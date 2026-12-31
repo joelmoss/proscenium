@@ -269,6 +269,18 @@ const expressionProbe = {
 }
 
 const scopeProbes = [
+  [`const first = 1
+    const second = first + 1
+    export const publicValue = second;
+    const hidden = publicValue + 1;
+    const {value} = {value: hidden + 1};
+    function read(n) {
+      let x = n; let y = x + 1
+      if (x === 1) { return first }
+      if (y === 3) return second
+      return value
+    }
+    export default [read(1), read(2), read(3)]`, [1, 2, 4]],
   [`function choose(x, y) {
       const a = x ? x : y
       const b = x ? y : x

@@ -70,6 +70,17 @@ fn jsx_fallbacks_move_with_keys_and_shorthand_keeps_renamed_props() {
 }
 
 #[test]
+fn native_joins_stop_at_exports_and_guard_chains_require_a_fallback() {
+    let code = dynamic("const a=1; const b=2; export const c=3; const d=4; const e=5;").unwrap();
+    assert_eq!(code, "const a=1,b=2;export const c=3;const d=4,e=5");
+    let code =
+        dynamic("function f(x){if(x===1)return 'a';if(x===2)return 'b';return 'c'}").unwrap();
+    assert_eq!(code, "function f(x){return(x===1)?'a':(x===2)?'b':'c'}");
+    let code = dynamic("function f(x){if(x===1)return 'a';if(x===2)return 'b';log(x)}").unwrap();
+    assert!(code.contains("return'a';if"), "{code}");
+}
+
+#[test]
 fn leaves_runtime_dynamic_imports_to_the_browser() {
     for source in [
         "x(a=>import(a))",

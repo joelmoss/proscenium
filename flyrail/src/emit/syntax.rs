@@ -46,7 +46,8 @@ impl<'a> Plan<'a> {
             if !yes && read.flags & SEMICOLON != 0 {
                 self.terminate_before(first);
             }
-            self.tokens[question].text = Text::ShortCircuit(if yes { "||" } else { "&&" });
+            self.tokens[question].text =
+                Text::Rewrite(if yes { &["?", "||"] } else { &["?", "&&"] });
             self.tokens[first].flags |= OMIT;
             self.tokens[first + 1].flags |= OMIT;
         }
@@ -73,7 +74,7 @@ impl<'a> Plan<'a> {
         let Text::Source(keyword @ ("const" | "let" | "var")) = self.tokens[start].text else {
             return None;
         };
-        if module {
+        if module && self.link.is_some() {
             self.tokens[start].flags |= DECLARATION;
             if previous == Some(keyword) {
                 self.tokens[start].flags |= JOIN;
@@ -100,13 +101,27 @@ impl<'a> Plan<'a> {
                     .unwrap();
                 last.flags &= !SEMICOLON;
             }
-            self.tokens[start].text = Text::Source(",");
+            // Linked output has only a compact form, and the pruner needs to see a comma.
+            self.tokens[start].text = if self.link.is_some() {
+                Text::Source(",")
+            } else {
+                Text::Rewrite(match keyword {
+                    "const" => &["const", ","],
+                    "let" => &["let", ","],
+                    "var" => &["var", ","],
+                    _ => unreachable!(),
+                })
+            };
         }
         Some(keyword)
     }
 
     pub fn optimize_branches(&self) -> bool {
-        self.passes.braces || self.passes.conditional || self.passes.booleans
+        self.passes.braces || self.passes.chains || self.passes.booleans
+    }
+
+    pub(crate) fn combine_guards(&self) -> bool {
+        self.passes.chains
     }
 
     pub fn unwrap_body(&mut self, open: usize, close: usize, terminal: bool) {
@@ -184,31 +199,53 @@ impl<'a> Plan<'a> {
             }
             return;
         }
+        if self.passes.conditional {
+            self.guard_returns(&[(start, close, yes)], no, terminal);
+        }
+    }
+
+    pub(crate) fn guard_returns(
+        &mut self,
+        guards: &[(usize, usize, Range<usize>)],
+        no: Range<usize>,
+        terminal: bool,
+    ) {
         // A return accepts a sequence; a conditional arm only accepts an assignment
         // expression. Keep sequences intact, including ones exposed by group removal.
-        if !self.passes.conditional
-            || self.tokens[yes.clone()]
-                .iter()
-                .chain(&self.tokens[no.clone()])
-                .any(|t| matches!(t.text, Text::Source(",")))
+        if guards
+            .iter()
+            .map(|(_, _, yes)| yes)
+            .chain([&no])
+            .any(|range| {
+                self.tokens[range.clone()]
+                    .iter()
+                    .any(|t| matches!(t.text, Text::Source(",")))
+            })
         {
             return;
         }
-        self.tokens[start].text = Text::Generated("return");
-        for t in &mut self.tokens[close + 1..yes.start - 1] {
-            t.flags |= OMIT;
+        for (i, &(start, close, ref yes)) in guards.iter().enumerate() {
+            self.tokens[start].text = Text::Rewrite(if i == 0 {
+                &["if", "return"]
+            } else {
+                &["if", ":"]
+            });
+            for t in &mut self.tokens[close + 1..yes.start - 1] {
+                t.flags |= OMIT;
+            }
+            self.tokens[yes.start - 1].text = Text::Rewrite(&["return", "?"]);
+            self.tokens[yes.clone()]
+                .iter_mut()
+                .rev()
+                .find(|t| t.visible())
+                .unwrap()
+                .flags &= !SEMICOLON;
+            let end = guards.get(i + 1).map_or(no.start - 1, |next| next.0);
+            for t in &mut self.tokens[yes.end..end] {
+                t.flags |= OMIT;
+            }
         }
-        self.tokens[yes.start - 1].text = Text::Source("?");
-        self.tokens[yes.clone()]
-            .iter_mut()
-            .rev()
-            .find(|t| t.visible())
-            .unwrap()
-            .flags &= !SEMICOLON;
-        for t in &mut self.tokens[yes.end..no.start - 1] {
-            t.flags |= OMIT;
-        }
-        self.tokens[no.start - 1].text = Text::Source(":");
+        self.tokens[no.start - 1].text = Text::Rewrite(&["return", ":"]);
         self.erase_from(no.end);
         if !terminal {
             self.terminate_before(no.end);

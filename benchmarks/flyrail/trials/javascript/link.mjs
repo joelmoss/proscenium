@@ -92,6 +92,29 @@ const cases = [
         outer(0, 1), outer(1, 1), nested(0), nested(1), nested(2)];`,
   }, probe: 'B.result' },
 
+  { name: 'guard chains evaluate only the winning arm and stop at statement boundaries', files: {
+    'entry.js': `
+      function tier(n) {
+        if (log.push('one') && n === 1) { return 'first' }
+        if (log.push('two') && n === 2) return 'second'
+        if (n === 3) { return 'third' } else { return 'last' }
+      }
+      function sequence(n) {
+        if (n === 1) return log.push('seq'), 11
+        if (n === 2) return 22
+        return 33
+      }
+      function incomplete(n) {
+        if (n === 1) return 1
+        if (n === 2) return 2
+        log.push('other')
+        return 3
+      }
+      function outer(a,b) { if (a) if (b) return 4; if (b) return 5; return 6 }
+      export const result = [tier(1), tier(2), tier(3), tier(0), sequence(1), sequence(2), sequence(3),
+        incomplete(0), incomplete(1), outer(0,1), outer(1,1), outer(1,0)]`,
+  }, probe: 'B.result', absent: ["return'first'", "return'second'"] },
+
   { name: 'braces keep dangling else, lexical scope, labels and statement boundaries', pass: 'braces', files: {
     'entry.js': `
       function run(a, b) {

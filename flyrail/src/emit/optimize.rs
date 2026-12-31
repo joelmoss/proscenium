@@ -10,10 +10,21 @@ pub(super) struct Passes {
     pub fold: bool,
     pub declarations: bool,
     pub conditional: bool,
+    pub chains: bool,
     pub braces: bool,
     pub parentheses: bool,
     pub booleans: bool,
     pub returns: bool,
+}
+
+impl Passes {
+    pub(super) fn standalone() -> Self {
+        Self {
+            declarations: true,
+            chains: true,
+            ..Self::default()
+        }
+    }
 }
 
 static PASSES: LazyLock<Passes> = LazyLock::new(|| {
@@ -40,8 +51,9 @@ static PASSES: LazyLock<Passes> = LazyLock::new(|| {
         locals: enabled("locals"),
         fold: enabled("fold"),
         declarations: enabled("declarations"),
-        // This saved raw bytes but increased both compressed library bundles.
+        // Isolated pairs saved raw bytes but increased both compressed library bundles.
         conditional: only == "conditional",
+        chains: enabled("conditional"),
         braces: enabled("braces"),
         parentheses: enabled("parentheses"),
         booleans: enabled("booleans"),

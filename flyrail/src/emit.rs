@@ -82,7 +82,8 @@ pub(crate) enum Request<'a> {
 pub enum Text<'a> {
     Source(&'a str),
     Boolean(bool),
-    ShortCircuit(&'static str),
+    // Original and compact spellings. Borrow the pair so rewrites don't widen every token.
+    Rewrite(&'static [&'static str; 2]),
     Equality {
         original: &'a str,
         strict: bool,
@@ -239,7 +240,7 @@ impl<'a> Plan<'a> {
             operands: Vec::new(),
             jsx: &REACT,
             runtime: ["\"react/jsx-runtime\"", "\"react\""].map(Cow::Borrowed),
-            passes: Default::default(),
+            passes: optimize::Passes::standalone(),
             locals: Vec::new(),
             guards: Vec::new(),
             repeats: Vec::new(),
@@ -469,7 +470,7 @@ impl<'a> Plan<'a> {
     fn source_at(&self, at: usize) -> &'a str {
         match self.tokens[at].text {
             Text::Source(s) | Text::Equality { original: s, .. } => s,
-            Text::ShortCircuit(_) => "?",
+            Text::Rewrite([original, _]) => original,
             _ => "",
         }
     }
@@ -1207,7 +1208,7 @@ impl<'a> Plan<'a> {
                     Text::Runtime(_) => b'$',
                     Text::Boolean(_) => b'!',
                     Text::Equality { .. } => b'=',
-                    Text::ShortCircuit(op) => op.as_bytes()[0],
+                    Text::Rewrite([_, replacement]) => replacement.as_bytes()[0],
                     Text::Integer(_) => b'0',
                     Text::Default => b'c',
                     Text::NamedInitializer { .. } => b'=',
@@ -1312,7 +1313,9 @@ impl<'a> Plan<'a> {
                     }
                 }
                 Text::Integer(value) => write!(out, "{value}").unwrap(),
-                Text::ShortCircuit(op) => out.push_str(if compact { op } else { "?" }),
+                Text::Rewrite([original, replacement]) => {
+                    out.push_str(if compact { replacement } else { original })
+                }
                 Text::Equality {
                     original,
                     strict,
