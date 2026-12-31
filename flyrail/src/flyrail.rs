@@ -1263,14 +1263,26 @@ impl<'a> Parser<'a> {
                 "?" if min <= 2 => {
                     let question = self.lex.mark();
                     self.lex.advance()?;
-                    self.expression(1)?;
+                    let yes = self.expression(1)?;
                     let colon = self.lex.mark();
                     self.lex.expect(":")?;
-                    self.value(1, allow_in)?;
-                    if let Comparison(operator) = shape
-                        && let Some(plan) = &mut self.lex.plan
-                    {
-                        plan.comparison_arms(operator, question, colon);
+                    let no = self.value(1, allow_in)?;
+                    if let Some(plan) = &mut self.lex.plan {
+                        if let Comparison(operator) = shape {
+                            plan.comparison_arms(operator, question, colon);
+                        } else if let Name(_) = shape {
+                            // Only atomic alternatives: a lower-precedence assignment, arrow
+                            // or nested conditional would need parentheses after || or &&.
+                            let atom = |arm, len| {
+                                matches!(arm, Jsx | Literal(_) | Name(_))
+                                    || (arm == Pure && len == 1)
+                            };
+                            if yes == shape && atom(no, plan.len() - colon - 1) {
+                                plan.repeated_arm(question, question + 1);
+                            } else if no == shape && atom(yes, colon - question - 1) {
+                                plan.repeated_arm(question, colon + 1);
+                            }
+                        }
                     }
                 }
                 "in" if !allow_in => break,

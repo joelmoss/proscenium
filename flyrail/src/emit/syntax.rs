@@ -1,6 +1,6 @@
 //! The parser supplies complete statements and expressions. Keep token positions stable
 //! for local pruning, JSX key moves and source maps, even when punctuation disappears.
-use super::{CHECK_GAP, DECLARATION, JOIN, OMIT, Plan, SEMICOLON, Text, Token};
+use super::{Bindings, CHECK_GAP, DECLARATION, JOIN, OMIT, Plan, Role, SEMICOLON, Text, Token};
 use std::ops::Range;
 
 impl Token<'_> {
@@ -10,6 +10,48 @@ impl Token<'_> {
 }
 
 impl<'a> Plan<'a> {
+    // Keep the value token, including its original location. The normal shorthand printer
+    // restores the property key if the local is renamed or patched by the linker.
+    pub(crate) fn jsx_shorthand(&mut self, key: &str, start: usize, value: usize) {
+        if self.len() == value + 1
+            && self.tokens[value].role == Role::Reference
+            && matches!(self.tokens[value].text, Text::Source(name) if name == key)
+        {
+            for token in &mut self.tokens[start..value] {
+                token.flags |= OMIT;
+            }
+            self.shorthand();
+        }
+    }
+
+    // From the question mark up to (but not including) the repeated identifier. Delay
+    // until resolution: two reads of a global can call its getter twice.
+    pub(crate) fn repeated_arm(&mut self, question: usize, duplicate: usize) {
+        self.repeats.push(question..duplicate);
+    }
+
+    pub(super) fn fold_repeats(&mut self, names: &mut Bindings<'a>) {
+        for i in 0..self.repeats.len() {
+            let Range {
+                start: question,
+                end: duplicate,
+            } = self.repeats[i];
+            let read = &self.tokens[duplicate];
+            if read.scope == 0 || !read.visible() {
+                continue;
+            }
+            names.discard(read);
+            let yes = duplicate == question + 1;
+            let first = if yes { duplicate } else { duplicate - 1 };
+            if !yes && read.flags & SEMICOLON != 0 {
+                self.terminate_before(first);
+            }
+            self.tokens[question].text = Text::ShortCircuit(if yes { "||" } else { "&&" });
+            self.tokens[first].flags |= OMIT;
+            self.tokens[first + 1].flags |= OMIT;
+        }
+    }
+
     pub fn returned_identifier(&mut self, start: usize) {
         if self.passes.returns
             && self.tokens.len() == start + 1

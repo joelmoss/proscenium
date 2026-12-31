@@ -209,17 +209,19 @@ impl<'a> Plan<'a> {
     // JSX moves the key behind the children. Each completed declaration in the rotated
     // suffix is wholly inside the key or wholly outside it. Enclosing declarations finish later.
     pub(super) fn move_locals(&mut self, key: &Range<usize>) {
-        for guard in self.guards.iter_mut().rev() {
-            if guard.start < key.start {
-                break;
+        for ranges in [&mut self.guards, &mut self.repeats] {
+            for range in ranges.iter_mut().rev() {
+                if range.start < key.start {
+                    break;
+                }
+                let len = range.len();
+                let start = if range.start < key.end {
+                    range.start + (self.tokens.len() - key.end)
+                } else {
+                    range.start - key.len()
+                };
+                *range = start..start + len;
             }
-            let len = guard.len();
-            let start = if guard.start < key.end {
-                guard.start + (self.tokens.len() - key.end)
-            } else {
-                guard.start - key.len()
-            };
-            *guard = start..start + len;
         }
         for local in self.locals.iter_mut().rev() {
             if local.range.start < key.start {

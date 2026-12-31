@@ -47,6 +47,29 @@ fn dynamic(source: &str) -> Result<String, String> {
 }
 
 #[test]
+fn short_jsx_imports_never_capture_plain_or_escaped_names() {
+    let compact = dynamic("export default <i/>").unwrap();
+    assert!(compact.starts_with("import{jsx}from"), "{compact}");
+    for source in [
+        "const jsx=1;export default <i a={jsx}/>",
+        r"const j\u0073x=1;export default <i a={j\u0073x}/>",
+        r"export default <i a={j\u0073x}/>",
+        "export default function Item(jsx){return <i a={jsx}/>}",
+    ] {
+        let code = dynamic(source).unwrap();
+        assert!(code.starts_with("import{jsx as "), "{code}");
+    }
+}
+
+#[test]
+fn jsx_fallbacks_move_with_keys_and_shorthand_keeps_renamed_props() {
+    let code = dynamic("export default (x,y,longName)=><Item key={x?x:y} x={x} longName={longName}>{y?<i/>:y}</Item>").unwrap();
+    assert!(code.contains("{x,longName:"), "{code}");
+    assert!(code.contains("children:y&&"), "{code}");
+    assert!(code.ends_with(",x||y)"), "{code}");
+}
+
+#[test]
 fn leaves_runtime_dynamic_imports_to_the_browser() {
     for source in [
         "x(a=>import(a))",

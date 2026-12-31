@@ -82,6 +82,7 @@ pub(crate) enum Request<'a> {
 pub enum Text<'a> {
     Source(&'a str),
     Boolean(bool),
+    ShortCircuit(&'static str),
     Equality {
         original: &'a str,
         strict: bool,
@@ -147,6 +148,13 @@ const RUNTIME: [&str; 5] = [
 ];
 const CREATE_ELEMENT: usize = Helper::CreateElement as usize;
 
+#[derive(Clone, Copy)]
+enum Alias {
+    Original,
+    Short(char),
+    Generated,
+}
+
 struct Scope {
     parent: usize,
     head: u32,        // One-based slot index. Zero ends the chain.
@@ -200,14 +208,15 @@ pub struct Plan<'a> {
     passes: optimize::Passes,
     locals: Vec<optimize::Local>,
     guards: Vec<std::ops::Range<usize>>,
+    repeats: Vec<std::ops::Range<usize>>,
     replacements: Vec<u8>,
     source: &'a str,
     tokens: Vec<Token<'a>>,
     scopes: Vec<Scope>,
     current: usize,
     helpers: [Cow<'static, str>; 5],
-    aliases: [Option<char>; 5],
-    used: [bool; 5],
+    aliases: [Alias; 5],
+    uses: [u32; 5],
     direct_eval: bool,
     preserved: HashSet<&'a str>,
     pub bindings: usize,
@@ -233,6 +242,7 @@ impl<'a> Plan<'a> {
             passes: Default::default(),
             locals: Vec::new(),
             guards: Vec::new(),
+            repeats: Vec::new(),
             replacements: Vec::new(),
             source,
             tokens,
@@ -248,8 +258,8 @@ impl<'a> Plan<'a> {
             }],
             current: 0,
             helpers: ["$jsx", "$jsxs", "$fragment", "$jsxDEV", "$createElement"].map(Cow::Borrowed),
-            aliases: [None; 5],
-            used: [false; 5],
+            aliases: [Alias::Generated; 5],
+            uses: [0; 5],
             direct_eval: false,
             preserved: HashSet::new(),
             bindings: 0,
@@ -313,8 +323,8 @@ impl<'a> Plan<'a> {
     // The requests that JSX adds: the runtime module, and the package for `createElement`.
     fn implicit_requests(&self) -> [Option<String>; 2] {
         self.jsx.requests([
-            self.used[..CREATE_ELEMENT].contains(&true),
-            self.used[CREATE_ELEMENT],
+            self.uses[..CREATE_ELEMENT].iter().any(|&n| n != 0),
+            self.uses[CREATE_ELEMENT] != 0,
         ])
     }
 
@@ -324,12 +334,12 @@ impl<'a> Plan<'a> {
         }
         let implicit = self.implicit_requests();
         let records = self.link.as_mut().unwrap();
-        if self.used.contains(&true) {
+        if implicit.iter().any(Option::is_some) {
             let first = records.requests.len();
             records.requests.extend(implicit.into_iter().flatten());
             records.runtime = Some(first);
             for (i, name) in HELPERS.iter().enumerate() {
-                if self.used[i] {
+                if self.uses[i] != 0 {
                     let last = records.requests.len() - 1;
                     let dep = if i == CREATE_ELEMENT { last } else { first };
                     let import = Export::Named(dep, name.to_string());
@@ -459,6 +469,7 @@ impl<'a> Plan<'a> {
     fn source_at(&self, at: usize) -> &'a str {
         match self.tokens[at].text {
             Text::Source(s) | Text::Equality { original: s, .. } => s,
+            Text::ShortCircuit(_) => "?",
             _ => "",
         }
     }
@@ -866,7 +877,7 @@ impl<'a> Plan<'a> {
         let mut taken = 0;
         for t in &mut self.tokens {
             if let Text::Runtime(h) = t.text {
-                self.used[h as usize] = true;
+                self.uses[h as usize] += 1;
             }
             let Text::Source(mut name) = t.text else {
                 continue;
@@ -915,22 +926,31 @@ impl<'a> Plan<'a> {
             }
         }
         let mut helpers = 0;
-        if self.link.is_none() && self.used.contains(&true) {
+        if self.link.is_none() && self.uses.iter().any(|&n| n != 0) {
             let mut available = names::ALPHABET
                 .iter()
                 .copied()
                 .filter(|&b| taken & letter(b) == 0);
             for (i, name) in self.helpers.iter_mut().enumerate() {
-                if !self.used[i] {
+                if self.uses[i] == 0 {
                     continue;
                 }
                 while self.source.contains(name.as_ref()) || identifiers.contains(name) {
                     name.to_mut().push('$');
                 }
-                if !self.direct_eval
-                    && let Some(byte) = available.next()
+                if self.direct_eval {
+                    continue;
+                }
+                // ` as t` costs five bytes. Don't spend them, or reserve a letter across
+                // the module, if the original import is shorter and cannot capture a name.
+                let export = HELPERS[i];
+                if self.uses[i] <= 5 / (export.len() - 1) as u32
+                    && !self.source.contains(export)
+                    && !identifiers.contains(export)
                 {
-                    self.aliases[i] = Some(char::from(byte));
+                    self.aliases[i] = Alias::Original;
+                } else if let Some(byte) = available.next() {
+                    self.aliases[i] = Alias::Short(char::from(byte));
                     helpers |= letter(byte);
                 }
             }
@@ -1054,6 +1074,7 @@ impl<'a> Plan<'a> {
             }
         }
         phase!(bindings, RESOLVE);
+        self.fold_repeats(&mut names);
         if !self.locals.is_empty() {
             self.prune_locals(&mut names);
         }
@@ -1068,10 +1089,10 @@ impl<'a> Plan<'a> {
     }
 
     fn helper(&self, out: &mut String, index: usize, compact: bool) {
-        if compact && let Some(alias) = self.aliases[index] {
-            out.push(alias);
-        } else {
-            out.push_str(&self.helpers[index]);
+        match self.aliases[index] {
+            Alias::Original if compact => out.push_str(HELPERS[index]),
+            Alias::Short(alias) if compact => out.push(alias),
+            _ => out.push_str(&self.helpers[index]),
         }
     }
 
@@ -1102,17 +1123,19 @@ impl<'a> Plan<'a> {
             .into_iter()
             .zip(&self.runtime)
         {
-            if self.link.is_some() || !self.used[group.clone()].contains(&true) {
+            if self.link.is_some() || self.uses[group.clone()].iter().all(|&n| n == 0) {
                 continue;
             }
             out.push_str(if compact { "import{" } else { "import {" });
-            for i in group.filter(|&i| self.used[i]) {
+            for i in group.filter(|&i| self.uses[i] != 0) {
                 if !out.ends_with('{') {
                     out.push_str(if compact { "," } else { ", " });
                 }
                 out.push_str(HELPERS[i]);
-                out.push_str(" as ");
-                self.helper(&mut out, i, compact);
+                if !compact || !matches!(self.aliases[i], Alias::Original) {
+                    out.push_str(" as ");
+                    self.helper(&mut out, i, compact);
+                }
             }
             out.push_str(if compact { "}from" } else { "} from " });
             out.push_str(url);
@@ -1184,6 +1207,7 @@ impl<'a> Plan<'a> {
                     Text::Runtime(_) => b'$',
                     Text::Boolean(_) => b'!',
                     Text::Equality { .. } => b'=',
+                    Text::ShortCircuit(op) => op.as_bytes()[0],
                     Text::Integer(_) => b'0',
                     Text::Default => b'c',
                     Text::NamedInitializer { .. } => b'=',
@@ -1288,6 +1312,7 @@ impl<'a> Plan<'a> {
                     }
                 }
                 Text::Integer(value) => write!(out, "{value}").unwrap(),
+                Text::ShortCircuit(op) => out.push_str(if compact { op } else { "?" }),
                 Text::Equality {
                     original,
                     strict,

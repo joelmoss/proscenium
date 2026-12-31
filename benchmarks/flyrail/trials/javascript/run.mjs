@@ -269,6 +269,11 @@ const expressionProbe = {
 }
 
 const scopeProbes = [
+  [`function choose(x, y) {
+      const a = x ? x : y
+      const b = x ? y : x
+      return [a, b, x ? x : y ?? 9]
+    } export default [choose(0, null), choose(2, 5)]`, [[null, 0, 9], [2, 5, 2]]],
   [`function read() {
       const first = (local = later) => local + later;
       const second = (local = later + 1) => () => local + later;
@@ -386,7 +391,7 @@ function validateLocations(input, result) {
     if (input === expressionProbe) {
       const original = source.indexOf('<View.Header')
       const [at] = locations.find(([, offset]) => offset === original)
-      const helper = result[mode].match(/\bjsx as ([$\w]+)/)[1]
+      const helper = result[mode].match(/\bjsx(?: as ([$\w]+))?[,}]/)[1] ?? 'jsx'
       assert.ok(output.subarray(at).toString().startsWith(`${helper}(`))
       const offset = source.indexOf('View.Header')
       const [tag] = locations.find(([, pos]) => pos === offset)

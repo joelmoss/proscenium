@@ -124,6 +124,22 @@ const cases = [
       export const result = [truth(0), truth({}), inverse(''), inverse([]), test(0), test('yes'), !true, !false];`,
   }, probe: 'B.result' },
 
+  { name: 'repeated local reads preserve falsy values, ASI and branch precedence', files: {
+    'entry.js': `
+      export function choose(value, fallback) {
+        const left = value ? value : fallback
+        const right = value ? fallback : value
+        const mixed = value ? value : fallback ?? 7
+        return [left, right, mixed, value ? value : () => fallback, value ? 0 : value]
+      }
+      let reads = 0;
+      Object.defineProperty(globalThis, 'changing', {get() { return ++reads }})
+      export const observed = changing ? changing : 'missing'
+      const o = {get x() { return ++reads }}
+      export const member = o.x ? o.x : null`,
+  }, probe: `[B.choose(0, null), B.choose('', 3), B.choose(false, 2), B.choose(1, 2),
+    B.choose(null, 4)[3](), B.observed, B.member]` },
+
   { name: 'comparison arms keep side effects, coercion, names and unordered values', files: {
     'entry.js': `
       const read = v => { log.push('read'); return v };

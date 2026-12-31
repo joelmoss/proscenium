@@ -263,7 +263,14 @@ impl<'a> Parser<'a> {
                 } else if let Some(rest) = value.strip_prefix('{') {
                     self.lex.rest = rest;
                     self.lex.advance()?;
+                    let first = self.lex.mark();
                     self.container(false)?;
+                    if !separate
+                        && attr != "__proto__"
+                        && let Some(plan) = &mut self.lex.plan
+                    {
+                        plan.jsx_shorthand(attr, first - 2, first);
+                    }
                 } else if value.starts_with(['\'', '"']) {
                     let (text, rest) = value[1..]
                         .split_once(value.as_bytes()[0] as char)
@@ -358,7 +365,11 @@ impl<'a> Parser<'a> {
                 self.container(false)?;
             }
         }
-        if self.lex.plan.is_none() {
+        if let Some(plan) = &mut self.lex.plan {
+            if !create && children == 1 {
+                plan.jsx_shorthand("children", prefix, prefix + 1);
+            }
+        } else {
             self.jsx_imports[usize::from(create)] = true;
         }
         let end = self.lex.size - self.lex.rest.len() - 1;
