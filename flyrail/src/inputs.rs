@@ -84,10 +84,10 @@ impl State {
         let own = fs::symlink_metadata(path);
         let is_link = own.as_ref().is_ok_and(Metadata::is_symlink);
         Self {
-            own: stamp(own),
+            own: stamp(path, own),
             link: is_link.then(|| {
                 Box::new(Link {
-                    target: stamp(fs::metadata(path)),
+                    target: stamp(path, fs::metadata(path)),
                     real: path.canonicalize().ok(),
                 })
             }),
@@ -95,9 +95,9 @@ impl State {
     }
 }
 
-fn stamp(metadata: io::Result<Metadata>) -> Result<Stamp, ErrorKind> {
+fn stamp(path: &Path, metadata: io::Result<Metadata>) -> Result<Stamp, ErrorKind> {
     metadata
-        .map(|metadata| Stamp::from(&metadata))
+        .and_then(|metadata| Stamp::read(path, &metadata))
         .map_err(|error| error.kind())
 }
 
@@ -113,34 +113,59 @@ struct Stamp {
 }
 
 #[cfg(unix)]
-impl From<&Metadata> for Stamp {
-    fn from(metadata: &Metadata) -> Self {
+impl Stamp {
+    fn read(_: &Path, metadata: &Metadata) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
-        Self {
+        Ok(Self {
             device: metadata.dev(),
             inode: metadata.ino(),
             size: metadata.size(),
             modified: (metadata.mtime(), metadata.mtime_nsec()),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }
+        })
     }
 }
 
+// Windows can report the same last-write time for consecutive equal-length edits. Without
+// Unix change times, check regular file contents too. State::of tracks symlink targets separately.
 #[cfg(not(unix))]
+use PortableStamp as Stamp;
+
+#[cfg(any(not(unix), test))]
 #[derive(PartialEq)]
-struct Stamp {
+struct PortableStamp {
     kind: fs::FileType,
-    size: u64,
     modified: Option<std::time::SystemTime>,
+    digest: Option<[u8; 32]>,
 }
 
-#[cfg(not(unix))]
-impl From<&Metadata> for Stamp {
-    fn from(metadata: &Metadata) -> Self {
-        Self {
+#[cfg(any(not(unix), test))]
+impl PortableStamp {
+    fn read(path: &Path, metadata: &Metadata) -> io::Result<Self> {
+        use sha2::{Digest, Sha256};
+        let digest = if metadata.is_file() {
+            let mut hash = Sha256::new();
+            io::copy(&mut fs::File::open(path)?, &mut hash)?;
+            Some(hash.finalize().into())
+        } else {
+            None
+        };
+        Ok(Self {
             kind: metadata.file_type(),
-            size: metadata.len(),
             modified: metadata.modified().ok(),
-        }
+            digest,
+        })
     }
+}
+
+#[test]
+fn portable_stamps_notice_same_size_edits_with_identical_timestamps() {
+    let dir = crate::styles::tests::Dir::new("stamp", &[("leaf.js", "show(42)")]);
+    let path = dir.0.join("leaf.js");
+    let metadata = fs::metadata(&path).unwrap();
+    let read = || PortableStamp::read(&path, &metadata).unwrap();
+    let before = read();
+    assert!(before == read());
+    dir.write("leaf.js", "show(43)");
+    assert!(before != read());
 }
