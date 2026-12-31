@@ -56,6 +56,21 @@ jobs:
           pnpm exec playwright install --with-deps chromium
       - run: bin/test-flyrail
 
+  # The Ubuntu job above runs these tests as part of bin/test-flyrail.
+  flyrail-native:
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup default 1.100.1
+      - run: cargo test --locked --manifest-path flyrail/Cargo.toml --features rails --lib
+
   go-test:
     timeout-minutes: 15
     strategy:
