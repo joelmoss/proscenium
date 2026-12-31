@@ -1,6 +1,7 @@
 // node benchmarks/flyrail/trials/javascript/production.mjs [mode] [rounds] [row counts...]
 // --build measures clean publication, --profile separates library loading and same-worker
 // rebuilds, --dev measures browser reloads with no precompile, --parity checks relocation.
+// --versions compares normal development with the single-page import map experiment.
 // Set PRIVATE_MAPS=1 for both compilers to write JS and CSS maps during publication.
 import assert from 'node:assert/strict'
 import { publish } from './publish.mjs'
@@ -12,9 +13,10 @@ import { buildSync } from 'esbuild'
 import { chromium } from 'playwright'
 
 const mode = process.argv[2]?.startsWith('--') ? process.argv[2] : null
-assert.ok([null, '--parity', '--build', '--profile', '--dev'].includes(mode))
+assert.ok([null, '--parity', '--build', '--profile', '--dev', '--versions'].includes(mode))
 const parity = mode === '--parity'
-const development = mode === '--dev'
+const versions = mode === '--versions'
+const development = mode === '--dev' || versions
 const privateMaps = process.env.PRIVATE_MAPS === '1'
 const [rounds = 3, ...sizes] = process.argv.slice(mode ? 3 : 2).map(Number)
 if (!sizes.length) sizes.push(100, 400)
@@ -66,6 +68,18 @@ function generate(root, count) {
     }
     ui.render([${rows.map(i => `ui.runtime.jsx(Row${i}, {open}, ${i})`).join(',')}])
     performance.mark('ready')`)
+  if (versions) {
+    put('app/catalog/state.js', `import './index.js'
+      globalThis.instances = (globalThis.instances ?? 0) + 1
+      export let clicks = 0
+      export function click() { clicks++ }`)
+    put('app/catalog/details.js', `import {click} from './state.js'
+      export const details = id => { click(); return 'Details for ' + id }`)
+    const entry = readFileSync(join(root, 'app/catalog/index.js'), 'utf8')
+    put('app/catalog/index.js', `${entry}
+      import {clicks} from './state.js'
+      globalThis.readClicks = () => clicks`)
+  }
 }
 
 async function visit(client, origin, count, label = 'Item 0', row = '0') {
@@ -96,8 +110,9 @@ async function visit(client, origin, count, label = 'Item 0', row = '0') {
     const initial = assets.length
     if (development) {
       const stats = await (await fetch(`${origin}/__metrics`)).json()
-      assert.equal(stats.requests, initial, 'Browser and Rails asset counts differ')
-      return { ready, initial, script, ...stats }
+      const mapBytes = await page.evaluate(() => document.querySelector('script[type=importmap]')?.textContent.length ?? 0)
+      if (!mapBytes) assert.equal(stats.requests, initial, 'Browser and Rails asset counts differ')
+      return { ready, initial, script, mapBytes, ...stats }
     }
     const compressed = await Promise.all(assets.map(async r => gzipSync(await r.body()).length))
     await page.locator('button').last().click()
@@ -109,29 +124,70 @@ async function visit(client, origin, count, label = 'Item 0', row = '0') {
   } finally { await page.close() }
 }
 
+// Check the cycle and a lazy module sharing state with a fragment. A module can also be
+// a fragment's entry, so exercise both import() and the browser's direct script loader.
+async function checkIdentity(context, origin) {
+  const page = await context.newPage()
+  page.setDefaultTimeout(5000)
+  try {
+    await page.goto(`${origin}/catalog`)
+    await page.locator('button').first().click()
+    await page.waitForFunction(() => document.title === 'Details for 0')
+    const identity = await page.evaluate(async () => {
+      const read = globalThis.readClicks
+      const imports = JSON.parse(document.querySelector('script[type=importmap]').textContent).imports
+      const state = Object.keys(imports).find(url => url.endsWith('/state.js.mjs'))
+      for (const header of ['X-Fragment', 'X-Fragments']) {
+        const html = await (await fetch('/catalog', { headers: { [header]: 'panel' } })).text()
+        const doc = new DOMParser().parseFromString(html, 'text/html')
+        await import(doc.querySelector('script[type=module][src]').src)
+      }
+      const shared = await import(state)
+      return { same: read === globalThis.readClicks, clicks: read(), lazy: shared.clicks, instances: globalThis.instances, state }
+    })
+    const { state, ...result } = identity
+    assert.deepEqual(result, { same: true, clicks: 1, lazy: 1, instances: 1 })
+    await page.addScriptTag({ type: 'module', url: origin + state + '?fragment' })
+    const wrapped = await page.evaluate(() => globalThis.instances)
+    assert.equal(wrapped, 1, 'The fragment wrapper evaluated a shared dependency twice')
+    await page.addScriptTag({ type: 'module', url: origin + state })
+    return { wrapped, direct: await page.evaluate(() => globalThis.instances) }
+  } finally { await page.close() }
+}
+
 // One fresh context against a warm worker, then reuse its HTTP cache across edits.
 async function reloads(root, backend, browser, count) {
+  const trial = backend === 'versioned'
+  const flags = ['--dev']
+  if (trial) flags.push('--versions')
+  if (!versions && process.env.GROUP_ENTRIES === '1') flags.push('--group')
   const jsx = join(root, 'app/catalog/row0.jsx')
   const css = join(root, 'app/catalog/row0.module.css')
   const source = readFileSync(jsx, 'utf8'), styles = readFileSync(css, 'utf8')
   try {
-    return await publish(root, backend, async origin => {
+    return await publish(root, trial ? 'flyrail' : backend, async origin => {
       const cold = await visit(browser, origin, count)
       const context = await browser.newContext()
       try {
         const fresh = await visit(context, origin, count)
         const warm = await visit(context, origin, count)
+        if (trial) {
+          assert.ok(warm.mapBytes > 0)
+          assert.ok(warm.requests < fresh.requests)
+        }
         writeFileSync(jsx, source.replace('Item 0', 'Updated'))
         const script = await visit(context, origin, count, 'Updated')
         writeFileSync(css, styles.replace('--row: 0', '--row: edited'))
         const sheet = await visit(context, origin, count, 'Updated', 'edited')
+        if (trial) console.log('State instances after fragment script src:', await checkIdentity(context, origin))
         return { initial: cold.initial, cold_ms: cold.ready, fresh_ms: fresh.ready,
+          warm_requests: warm.requests, map_bytes: warm.mapBytes, jsx_requests: script.requests, css_requests: sheet.requests,
           warm_ms: warm.ready, warm_script_ms: warm.script, warm_304: warm.revalidated,
           warm_builds: warm.builds, warm_build_sum_ms: warm.build_ms, warm_build_max_ms: warm.longest_ms,
           jsx_ms: script.ready, jsx_304: script.revalidated, jsx_builds: script.builds,
           css_ms: sheet.ready, css_304: sheet.revalidated, css_builds: sheet.builds }
       } finally { await context.close() }
-    }, 'development', process.env.GROUP_ENTRIES === '1' ? ['--dev', '--group'] : ['--dev'])
+    }, 'development', flags)
   } finally {
     writeFileSync(jsx, source)
     writeFileSync(css, styles)
@@ -213,7 +269,7 @@ try {
     try {
       generate(root, count)
       console.log({ count })
-      const results = { esbuild: [], flyrail: [] }
+      const results = versions ? { flyrail: [], versioned: [] } : { esbuild: [], flyrail: [] }
       for (let i = 0; i < rounds; i++) {
         const order = Object.keys(results)
         for (const backend of i % 2 ? order.reverse() : order) {

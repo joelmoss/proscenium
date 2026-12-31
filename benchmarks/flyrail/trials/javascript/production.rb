@@ -65,6 +65,10 @@ if Rails.env.production? && !ARGV.include?('--serve-only')
 end
 peak = ResidentMemory.peak_bytes
 worker = app.instance
+if ARGV.include?('--versions')
+  require_relative 'versioned_modules'
+  worker = VersionedModules.new(worker)
+end
 if ARGV.include?('--dev')
   require_relative 'reload_metrics'
   worker = ReloadMetrics.new(worker)
