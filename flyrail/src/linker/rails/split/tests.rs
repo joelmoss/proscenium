@@ -3,6 +3,52 @@ use crate::styles::tests::Dir;
 use std::path::Path;
 
 #[test]
+fn wide_graph_keeps_import_order_and_the_first_diagnostic_across_workers() {
+    let dir = Dir::new("wide-graph", &[("shared.js", "globalThis.shared++")]);
+    let mut entry = String::new();
+    for i in (0..16).rev() {
+        entry.push_str(&format!("import './row{i}.js';"));
+        dir.write(
+            &format!("row{i}.js"),
+            &format!("import './shared.js';import './row{i}.css';show({i})"),
+        );
+        dir.write(&format!("row{i}.css"), &format!(".row{{--n:{i}}}"));
+    }
+    dir.write("main.js", &entry);
+    let snapshot = |workers| {
+        let snapshot = load(&dir, r#","relative_modules":true,"source_maps":true"#);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        snapshot.cache.lock().unwrap().pool = Some(pool);
+        snapshot
+    };
+    let compile = |snapshot: &Snapshot| {
+        group::compile(snapshot, vec!["/main.js".into()]).map_err(|e| e.to_string())
+    };
+    let warm = snapshot(4);
+    let first = compile(&warm).unwrap();
+    assert_eq!(first, compile(&snapshot(1)).unwrap());
+    let css = first
+        .iter()
+        .find(|(name, _)| name.ends_with(".css"))
+        .unwrap()
+        .1;
+    assert!(css.find("--n:15").unwrap() < css.find("--n:0").unwrap());
+    dir.write("row7.js", "import './shared.js';show('changed')");
+    let edited = compile(&warm).unwrap();
+    assert_ne!(edited, first);
+    assert_eq!(edited, compile(&snapshot(1)).unwrap());
+
+    dir.write("row15.js", "import './missing-first.js'");
+    dir.write("row0.js", "import './missing-last.js'");
+    let error = compile(&warm).unwrap_err();
+    assert!(error.contains("missing-first"), "{error}");
+    assert_eq!(error, compile(&snapshot(1)).unwrap_err());
+}
+
+#[test]
 fn signed_assets_recheck_the_file_and_import_resolution() {
     let dir = Dir::new(
         "warm-script",

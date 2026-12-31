@@ -6,6 +6,7 @@ use crate::{
     flyrail,
     linker::{Binding, Records, Sites, Unit, assemble_ordered},
 };
+use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     error::Error,
@@ -13,7 +14,8 @@ use std::{
 
 #[derive(Default)]
 pub(crate) struct Cache {
-    modules: HashMap<Source, Cached>,
+    pub(super) pool: Option<rayon::ThreadPool>,
+    modules: HashMap<Source, Box<Cached>>,
     groups: HashMap<String, (Vec<String>, Option<BTreeSet<String>>, Script)>,
 }
 
@@ -35,7 +37,6 @@ struct Cached {
     opaque: bool,
     // A link consumes the Unit. Keep the names for warm builds whose other consumers changed.
     named: Vec<(usize, String)>,
-    unchanged: bool,
 }
 
 impl Cached {
@@ -62,37 +63,12 @@ impl Cached {
                     _ => false,
                 })
     }
-}
 
-impl Cache {
-    fn reuse(
-        &mut self,
-        project: &super::Project<'_>,
-        source: &Source,
-        mut enqueue: impl FnMut(Source),
-    ) -> bool {
-        if let Some(old) = self.modules.get_mut(source)
-            && old.fresh(project, source)
-        {
-            old.unchanged = true;
-            for dep in &old.deps {
-                enqueue(dep.clone());
-            }
-            return true;
-        }
-        false
-    }
-
-    fn module(
-        &mut self,
+    fn load(
         project: &super::Project<'_>,
         source: &Source,
         development: bool,
-        mut enqueue: impl FnMut(Source),
-    ) -> Result<(), String> {
-        if self.reuse(project, source, &mut enqueue) {
-            return Ok(());
-        }
+    ) -> Result<Box<Self>, String> {
         let inputs = crate::inputs::Inputs::recording();
         let mut style = None;
         let (mut input, css) = if development
@@ -145,11 +121,7 @@ impl Cache {
         let eligible = unit.is_some();
         // Only commit speculative edges if the whole module can be linked. A native fallback
         // discovers its own dependencies, possibly including computed imports.
-        if eligible {
-            for dep in &deps {
-                enqueue(dep.clone());
-            }
-        } else {
+        if !eligible {
             requests.clear();
             deps.clear();
             lazy_urls.clear();
@@ -162,8 +134,7 @@ impl Cache {
                         .map_err(|e| format!("{}: {request}: {e}", input.path))?;
                     let url = project.module_url(&project.logical(&dep)?)?;
                     requests.push(std::mem::replace(request, url));
-                    deps.push(dep.clone());
-                    enqueue(dep);
+                    deps.push(dep);
                 }
             }
             std::mem::take(&mut input.source)
@@ -173,55 +144,47 @@ impl Cache {
             project.emit(
                 source,
                 &input,
-                |dep| {
-                    deps.push(dep.clone());
-                    enqueue(dep);
-                },
+                |dep| deps.push(dep),
                 Some(&mut requests),
                 maps.then_some(&mut locations),
             )?
         };
-        self.modules.insert(
-            source.clone(),
-            Cached {
-                opaque: unit.as_ref().is_some_and(|u| {
-                    !u.records.stars.is_empty()
-                        || u.records
-                            .imports
-                            .values()
-                            .chain(u.records.exports.values())
-                            .any(|binding| matches!(binding, Binding::Namespace(_)))
-                }),
-                runtime: unit.as_ref().and_then(|u| u.records.runtime),
-                named: unit
-                    .iter()
-                    .flat_map(|u| u.records.imports.values().chain(u.records.exports.values()))
-                    .filter_map(|binding| match binding {
-                        Binding::Named(index, name) => Some((*index, name.clone())),
-                        _ => None,
-                    })
-                    .collect(),
-                unit,
-                jsx,
-                native: None,
-                inputs,
-                raw: if locations.is_empty() {
-                    String::new()
-                } else {
-                    input.source
-                },
-                locations,
-                requests,
-                deps,
-                lazy_urls,
-                code,
-                css,
-                style,
-                eligible,
-                unchanged: false,
+        Ok(Box::new(Self {
+            opaque: unit.as_ref().is_some_and(|u| {
+                !u.records.stars.is_empty()
+                    || u.records
+                        .imports
+                        .values()
+                        .chain(u.records.exports.values())
+                        .any(|binding| matches!(binding, Binding::Namespace(_)))
+            }),
+            runtime: unit.as_ref().and_then(|u| u.records.runtime),
+            named: unit
+                .iter()
+                .flat_map(|u| u.records.imports.values().chain(u.records.exports.values()))
+                .filter_map(|binding| match binding {
+                    Binding::Named(index, name) => Some((*index, name.clone())),
+                    _ => None,
+                })
+                .collect(),
+            unit,
+            jsx,
+            native: None,
+            inputs,
+            raw: if locations.is_empty() {
+                String::new()
+            } else {
+                input.source
             },
-        );
-        Ok(())
+            locations,
+            requests,
+            deps,
+            lazy_urls,
+            code,
+            css,
+            style,
+            eligible,
+        }))
     }
 }
 
@@ -543,72 +506,119 @@ fn compile_graph(
     let project = snapshot.project()?;
     let mut previous = std::mem::take(&mut cache.groups);
     let mut ids = HashMap::new();
-    let mut pending = VecDeque::new();
+    let mut pending = Vec::new();
     for name in entries {
         let source = project.entry(&name)?;
         if !ids.contains_key(&source) {
             ids.insert(source.clone(), ids.len());
-            pending.push_back((source, None::<usize>));
+            pending.push((source, None::<usize>));
         }
     }
     let entry_count = ids.len();
     let mut roots: HashSet<_> = (0..ids.len()).collect();
     let mut queue: VecDeque<_> = (0..ids.len()).collect();
     let mut nodes: Vec<Node> = Vec::new();
-    while let Some((file, parent)) = pending.pop_front() {
-        let path = project.module_url(&project.logical(&file)?)?;
-        let id = nodes.len();
-        let mut deps = Vec::new();
-        let loaded = cache.module(&project, &file, development, |dep: Source| {
-            let next = ids.len();
-            let dep = *ids.entry(dep).or_insert_with_key(|key| {
-                pending.push_back((key.clone(), Some(id)));
-                next
-            });
-            deps.push(dep);
-        });
-        // Group discovery can reach a broken lazy dependency. Keep its failure at import()
-        // rather than preventing the eager entry from running.
-        if development && loaded.is_err() {
-            return Ok(BTreeMap::new());
-        }
-        loaded.map_err(|error| {
-            let mut chain = vec![error];
-            let mut current = parent;
-            while let Some(p) = current {
-                chain.push(nodes[p].path.clone());
-                current = nodes[p].parent;
+    // Read one breadth-first layer concurrently. Only the ordered pass assigns IDs, picks
+    // the first diagnostic and mutates the cache. Do not start a pool in the Rails server.
+    let mut layer = Vec::new();
+    let mut results = Vec::new();
+    while !pending.is_empty() {
+        std::mem::swap(&mut pending, &mut layer);
+        let discover = |(file, _): &(Source, Option<usize>)| {
+            let path = project.module_url(&project.logical(file)?)?;
+            let loaded = if cache
+                .modules
+                .get(file)
+                .is_some_and(|old| old.fresh(&project, file))
+            {
+                Ok(None)
+            } else {
+                Cached::load(&project, file, development).map(Some)
+            };
+            Ok::<_, String>((path, loaded))
+        };
+        if development || layer.len() < 8 {
+            results.extend(layer.iter().map(discover));
+        } else {
+            // Filesystem contention outweighs extra workers beyond four on the Rails
+            // catalog. Reuse the pool on rebuilds without configuring Rayon's global pool.
+            if cache.pool.is_none() {
+                let workers = std::thread::available_parallelism()?.get().min(4);
+                cache.pool = Some(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(workers)
+                        .build()?,
+                );
             }
-            chain.reverse();
-            chain.join(" -> ")
-        })?;
-        let cached = &cache.modules[&file];
-        // Each lazy target needs its own native namespace, even if also imported eagerly.
-        // Keep these edges out of static postorder, including for a warm cache hit.
-        for target in deps.drain(..cached.lazy_urls.len()) {
-            if development && target == 0 {
+            cache.pool.as_ref().unwrap().install(|| {
+                layer
+                    .par_iter()
+                    .map(discover)
+                    .collect_into_vec(&mut results);
+            });
+        }
+        for ((file, parent), result) in layer.drain(..).zip(results.drain(..)) {
+            let (path, loaded) = result?;
+            let id = nodes.len();
+            // Group discovery can reach a broken lazy dependency. Keep its failure at import()
+            // rather than preventing the eager entry from running.
+            if development && loaded.is_err() {
                 return Ok(BTreeMap::new());
             }
-            if roots.insert(target) {
-                queue.push_back(target);
+            let replacement = loaded.map_err(|error| {
+                let mut chain = vec![error];
+                let mut current = parent;
+                while let Some(p) = current {
+                    chain.push(nodes[p].path.clone());
+                    current = nodes[p].parent;
+                }
+                chain.reverse();
+                chain.join(" -> ")
+            })?;
+            let unchanged = replacement.is_none();
+            if let Some(module) = replacement {
+                cache.modules.insert(file.clone(), module);
             }
+            let cached = &cache.modules[&file];
+            let mut deps = Vec::with_capacity(cached.deps.len());
+            for dep in &cached.deps {
+                let target = if let Some(&target) = ids.get(dep) {
+                    target
+                } else {
+                    let next = ids.len();
+                    ids.insert(dep.clone(), next);
+                    pending.push((dep.clone(), Some(id)));
+                    next
+                };
+                deps.push(target);
+            }
+            // Each lazy target needs its own native namespace, even if also imported eagerly.
+            // Keep these edges out of static postorder, including for a warm cache hit.
+            for target in deps.drain(..cached.lazy_urls.len()) {
+                if development && target == 0 {
+                    return Ok(BTreeMap::new());
+                }
+                if roots.insert(target) {
+                    queue.push_back(target);
+                }
+            }
+            nodes.push(Node {
+                path,
+                file,
+                eligible: cached.eligible,
+                runtime: cached.runtime,
+                opaque: cached.opaque,
+                unchanged,
+                css: if project.config.relative_modules || development {
+                    None
+                } else {
+                    cached.css.clone()
+                },
+                deps,
+                parents: Vec::new(),
+                parent,
+            });
         }
-        nodes.push(Node {
-            path,
-            file,
-            eligible: cached.eligible,
-            runtime: cached.runtime,
-            opaque: cached.opaque,
-            unchanged: cached.unchanged,
-            css: if project.config.relative_modules || development {
-                None
-            } else {
-                cached.css.clone()
-            },
-            deps,
-            parents: Vec::new(),
-            parent,
-        });
     }
     for id in 0..nodes.len() {
         for index in 0..nodes[id].deps.len() {
