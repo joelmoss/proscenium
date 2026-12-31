@@ -1007,7 +1007,7 @@ impl<'a> Plan<'a> {
                 names.bind(t, slot);
             }
         }
-        for t in &mut self.tokens {
+        for (index, t) in self.tokens.iter_mut().enumerate() {
             // Most declarations already have their binding ID. A var can also
             // refer to a parameter or a catch binding at its initialization site.
             if !matches!(t.role, Role::Reference | Role::Var) {
@@ -1050,6 +1050,15 @@ impl<'a> Plan<'a> {
                                 self.scopes[inner].inherits = true;
                                 inner = self.scopes[inner].parent;
                             }
+                        }
+                        // Within the function body itself, a later statement cannot bypass
+                        // the declaration. This isn't true of a switch clause or a closure.
+                        if role == Role::Lexical
+                            && t.scope as usize == scope
+                            && self.scopes[scope].body
+                            && t.flags & (WRITE | SHORTHAND | OMIT) == 0
+                        {
+                            names.direct_read(slot, index);
                         }
                         names.bind(t, slot);
                     }

@@ -64,6 +64,7 @@ static PASSES: LazyLock<Passes> = LazyLock::new(|| {
 pub(super) struct Local {
     pub(super) range: Range<usize>,
     binding: usize,
+    constant: bool,
 }
 
 impl Token<'_> {
@@ -205,17 +206,55 @@ impl<'a> Plan<'a> {
             self.local(
                 after_keyword - 1 - usize::from(asynchronous),
                 after_keyword + usize::from(generator),
+                false,
             );
         }
     }
 
-    pub fn local(&mut self, start: usize, binding: usize) {
+    pub fn local(&mut self, start: usize, binding: usize, constant: bool) {
         if self.passes.locals {
             self.locals.push(Local {
                 range: start..self.tokens.len(),
                 binding,
+                constant,
             });
         }
+    }
+
+    // Substitute only a complete primitive initializer. Leave the old declaration for the
+    // normal reachability pass, which also handles comma lists, ASI and directive boundaries.
+    fn inline_constant(&mut self, local: &Local, names: &mut Bindings<'a>, read: usize) {
+        if read < local.range.end || self.tokens[read].flags & OMIT != 0 {
+            return;
+        }
+        let mut values = self.tokens[local.binding + 2..local.range.end]
+            .iter()
+            .filter(|t| t.flags & OMIT == 0);
+        let Some(value) = values.next() else { return };
+        if values.next().is_some() {
+            return;
+        }
+        let replacement = match value.text {
+            // Unlike !0 and !1, the keywords can be exponentiation bases and callees.
+            Text::Boolean(true) => Text::Generated("true"),
+            Text::Boolean(false) => Text::Generated("false"),
+            _ => {
+                let Some(n) = value.integer() else { return };
+                // `1.toString()` is an invalid numeric literal.
+                if matches!(
+                    self.tokens.get(read + 1).map(|t| &t.text),
+                    Some(Text::Source("."))
+                ) {
+                    return;
+                }
+                Text::Integer(n)
+            }
+        };
+        let token = &mut self.tokens[read];
+        names.discard(token);
+        token.text = replacement;
+        token.role = Role::Plain;
+        token.flags |= CHECK_GAP;
     }
 
     // JSX moves the key behind the children. Each completed declaration in the rotated
@@ -260,6 +299,11 @@ impl<'a> Plan<'a> {
         for (index, local) in locals.iter().enumerate() {
             let slot = self.tokens[local.binding].slot();
             debug_assert_ne!(slot, 0);
+            if local.constant
+                && let Some(read) = names.only_read(slot)
+            {
+                self.inline_constant(local, names, read);
+            }
             by_slot[slot] = index;
         }
         let mut stack: Vec<usize> = Vec::new();

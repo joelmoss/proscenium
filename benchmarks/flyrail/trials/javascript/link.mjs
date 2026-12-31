@@ -833,6 +833,28 @@ const cases = [
   }, reference: { 'entry.jsx': `export const view = { type: 'p', key: 8, props: { onClick: () => 12 } }` },
     probe: '[B.view.key, B.view.props.onClick()]', absent: ['unused-key', 'unused-event'] },
 
+  { name: 'single-use constants preserve the value and the original use context', files: {
+    'entry.js': `
+      function price(count) {
+        const week = 7 * 24, rate = 1250
+        const amount = count * rate
+        const flag = false
+        const base = true
+        const digits = 35
+        const name = 4
+        const twice = 12
+        let changed = 3
+        changed++
+        return [week, amount, !flag, base ** 2, digits.toString(36), {name}, twice + twice, changed]
+      }
+      function write() { const value = 1; value++ }
+      function before() { return later; const later = 42 }
+      function closure() { return read(); const later = 3; function read() { return later } }
+      function jump() { switch(1) { case 0: const missed = 4; case 1: return missed } }
+      function error(fn) { try { return fn() } catch(e) { return e.name } }
+      export const result = [price(3), error(write), error(before), error(closure), error(jump)]`,
+  }, probe: 'B.result', absent: ['=168', '=1250'] },
+
   { name: 'integer folding, short circuits and inferred names', files: {
     'entry.js': `
       const __proto__ = () => 2;

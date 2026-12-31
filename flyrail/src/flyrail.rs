@@ -718,7 +718,7 @@ impl<'a> Parser<'a> {
                     && decl == Declaration::Nested
                     && let Some(plan) = &mut self.lex.plan
                 {
-                    plan.local(mark, mark + 1);
+                    plan.local(mark, mark + 1, keyword == "const");
                 }
             }
             if in_loop && matches!(self.lex.token, "of" | "in") {

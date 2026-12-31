@@ -11,6 +11,7 @@ struct Binding<'a> {
     name: &'a str,
     next: u32,
     uses: u32,
+    direct_read: u32,
     role: Role,
     eligible: bool,
 }
@@ -68,6 +69,7 @@ impl<'a> Bindings<'a> {
             name,
             next: scope.head,
             uses: 0,
+            direct_read: 0,
             role,
             eligible,
         });
@@ -90,6 +92,16 @@ impl<'a> Bindings<'a> {
     pub fn bind(&mut self, token: &mut Token<'_>, id: u32) {
         token.scope = id;
         self.slots[id as usize - 1].uses += u32::from(token.flags & OMIT == 0);
+    }
+
+    pub fn direct_read(&mut self, id: u32, index: usize) {
+        self.slots[id as usize - 1].direct_read = u32::try_from(index).unwrap_or(0);
+    }
+
+    pub fn only_read(&self, id: usize) -> Option<usize> {
+        let binding = &self.slots[id - 1];
+        // One declaration and one live read. Index zero cannot follow the declaration.
+        (binding.uses == 2 && binding.direct_read != 0).then_some(binding.direct_read as usize)
     }
 
     pub fn discard(&mut self, token: &Token<'_>) {
