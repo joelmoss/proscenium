@@ -855,6 +855,24 @@ const cases = [
       export const result = [price(3), error(write), error(before), error(closure), error(jump)]`,
   }, probe: 'B.result', absent: ['=168', '=1250'] },
 
+  { name: 'known guards discard only unreachable code and keep var bindings and scopes', files: {
+    'entry.js': `
+      function choose() {
+        const trace = false
+        if (trace) { log.push('unused-trace') }
+        if (true) { log.push('first') } else { var missing = log.push('unused-init') }
+        if (1 === 2) { var other = log.push('unused-other') } else { log.push('second') }
+        if (0) { log.push('unused-zero') } else { const hidden = 42; log.push(hidden) }
+        if (false) { function nested() { var local = 1 } }
+        if (false || log.push('condition')) { log.push('effect') }
+        if ('0' == 0) { log.push('coerced') }
+        if (false) { var late = 1 }
+        return [missing, other, typeof hidden, typeof local, late]
+      }
+      function block(x = 1) { if (false) { log.push('unused-block') } 'use strict'; return x }
+      export const result = [choose(), block()]`,
+  }, probe: 'B.result', absent: ['unused-trace', 'unused-init', 'unused-other', 'unused-zero', 'unused-block'] },
+
   { name: 'integer folding, short circuits and inferred names', files: {
     'entry.js': `
       const __proto__ = () => 2;

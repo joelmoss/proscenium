@@ -162,7 +162,9 @@ const site = {
   'order/main.js': `import './red.css'; import './view.jsx'
     const local = process => { process.env.NODE_ENV = 'local'; return process.env.NODE_ENV }
     if (process.env.NODE_ENV !== 'production') { globalThis.deadGuardMarker = true }
-    if (process.env.NODE_ENV === 'production') { globalThis.liveGuard = true }
+    if ('production' === process.env.NODE_ENV) { globalThis.liveGuard = true }
+    else { globalThis.deadGuardMarker = true }
+    if (false) { globalThis.deadGuardMarker = true } else { globalThis.liveGuard &&= true }
     if (process.env.NODE_ENV === 'development') { var hoisted = deadGuardMarker(), another = 1 }
     globalThis.hoisted = [hoisted, another]
     function numeric() { if (process.env.NODE_ENV === 'production') { return 1 } return 2 }

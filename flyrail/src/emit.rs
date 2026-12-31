@@ -208,7 +208,7 @@ pub struct Plan<'a> {
     runtime: [Cow<'static, str>; 2],
     passes: optimize::Passes,
     locals: Vec<optimize::Local>,
-    guards: Vec<std::ops::Range<usize>>,
+    guards: Vec<optimize::Guard>,
     repeats: Vec<std::ops::Range<usize>>,
     replacements: Vec<u8>,
     source: &'a str,
@@ -333,6 +333,7 @@ impl<'a> Plan<'a> {
         if self.direct_eval {
             return Err("direct eval can access unrewritten import names".into());
         }
+        self.fold_guards();
         let implicit = self.implicit_requests();
         let records = self.link.as_mut().unwrap();
         if implicit.iter().any(Option::is_some) {
@@ -599,6 +600,7 @@ impl<'a> Plan<'a> {
         mut resolve: impl FnMut(Request<'_>) -> Result<String, String>,
         locations: Option<&mut Vec<[usize; 2]>>,
     ) -> Result<String, String> {
+        self.fold_guards();
         for (i, request) in self.implicit_requests().into_iter().enumerate() {
             if let Some(request) = request {
                 let url = resolve(Request::Literal(&request))?;

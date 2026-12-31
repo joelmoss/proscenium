@@ -193,11 +193,38 @@ fn folds_guards() {
             "if (proscenium.env.API !== 'https://x.test') { a() } b()",
             ";b()",
         ),
+        ("if (proscenium.env.NOPE === 'undefined') { a() }", ";"),
         (
-            "if (proscenium.env.NOPE === 'undefined') { a() }",
-            "if((void 0)==='undefined'){a()}",
+            "if (proscenium.env.PRECOMPILED) { a() } else { b() }",
+            "{a()}",
+        ),
+        (
+            "if (!proscenium.env.PRECOMPILED) { a() } else { b() }",
+            "{b()}",
+        ),
+        (
+            "if ('test' === process.env.NODE_ENV) { a() } else { b() }",
+            "{a()}",
+        ),
+        (
+            "if (proscenium.env['API'] !== 'https://x.test') { a() } else { b() }",
+            "{b()}",
+        ),
+        ("if (0) { var a=b() } else { c() } x(a)", "var a;{c()}x(a)"),
+        (
+            "if (true) { a() } else { var b=c() } x(b)",
+            "{a()}var b;x(b)",
         ),
     ]);
+}
+
+#[test]
+fn an_unreachable_await_still_makes_a_native_module_async() {
+    let code = native("if (false) { await a() } else { b() }").unwrap();
+    assert!(
+        code.contains("if(!1)") && code.contains("await a()") && code.contains("b()"),
+        "{code}"
+    );
 }
 
 #[test]

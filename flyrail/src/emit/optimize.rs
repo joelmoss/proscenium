@@ -67,7 +67,49 @@ pub(super) struct Local {
     constant: bool,
 }
 
+pub(super) struct Guard {
+    range: Range<usize>,
+    // Relative to the `if`, so moving a JSX key only moves the range.
+    body: usize,
+    alternative: usize,
+}
+
+#[derive(PartialEq)]
+enum Scalar<'a> {
+    Bool(bool),
+    Number(u32),
+    String(&'a str),
+    Null,
+    Undefined,
+}
+
+impl Scalar<'_> {
+    fn truthy(&self) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::Number(n) => *n != 0,
+            Self::String(s) => !s.is_empty(),
+            Self::Null | Self::Undefined => false,
+        }
+    }
+}
+
 impl Token<'_> {
+    fn scalar(&self) -> Option<Scalar<'_>> {
+        Some(match &self.text {
+            Text::Boolean(b) => Scalar::Bool(*b),
+            Text::Generated("true") | Text::Source("true") => Scalar::Bool(true),
+            Text::Generated("false") | Text::Source("false") => Scalar::Bool(false),
+            Text::Source("null") => Scalar::Null,
+            Text::Generated("(void 0)") => Scalar::Undefined,
+            Text::Quoted(value) => Scalar::String(value),
+            Text::Source(s) if s.starts_with(['"', '\'']) && !s.contains('\\') => {
+                Scalar::String(&s[1..s.len() - 1])
+            }
+            _ => Scalar::Number(self.integer()?),
+        })
+    }
+
     fn integer(&self) -> Option<u32> {
         match self.text {
             Text::Integer(n) => Some(n),
@@ -77,68 +119,98 @@ impl Token<'_> {
     }
 }
 
+// Only a whole, effect-free test counts. In particular, don't evaluate a comparison by
+// coercing an object, or assume that an identifier called `undefined` is the global.
+fn guard_value(test: &[Token<'_>]) -> Option<bool> {
+    let mut tokens = test.iter().filter(|t| t.flags & OMIT == 0);
+    let first = tokens.next()?;
+    let left = if matches!(first.text, Text::Source("!")) {
+        Scalar::Bool(!tokens.next()?.scalar()?.truthy())
+    } else {
+        first.scalar()?
+    };
+    let Some(operator) = tokens.next() else {
+        return Some(left.truthy());
+    };
+    let equal = match operator.text {
+        Text::Source("===") => true,
+        Text::Source("!==") => false,
+        Text::Equality { equal, .. } => equal,
+        _ => return None,
+    };
+    let right = tokens.next()?.scalar()?;
+    tokens.next().is_none().then_some((left == right) == equal)
+}
+
 impl<'a> Plan<'a> {
-    pub fn environment_guard(&mut self, start: usize) {
-        if (self.native || self.passes.fold)
-            && self.tokens[start + 2].environment_root()
-            && matches!(self.tokens[start + 7].text, Text::Source("===" | "!=="))
-            && matches!(self.tokens[start + 10].text, Text::Source("{"))
+    pub(crate) fn guard(&mut self, start: usize, close: usize, after_first: usize) {
+        if !(self.native || self.passes.fold)
+            || !matches!(self.tokens[close + 1].text, Text::Source("{"))
+            || (after_first < self.len()
+                && !matches!(self.tokens[after_first + 1].text, Text::Source("{")))
         {
-            self.guards.push(start..self.tokens.len());
+            return;
         }
+        self.guards.push(Guard {
+            range: start..self.len(),
+            body: close + 1 - start,
+            alternative: after_first - start,
+        });
     }
 
-    // Only a complete, braced if without an else in a statement list. Keep the scope
-    // (and avoid introducing a directive); a dead var still hoists outside its block.
-    pub(super) fn fold_environment_guards(&mut self) {
-        for range in &self.guards {
-            let tokens = &mut self.tokens[range.clone()];
-            // A pair of returns may already have replaced the entire if with one expression.
+    // Run after binding resolution, local propagation and Rails environment substitution.
+    // Both arms must be blocks in a statement list. Restore the live braces even if a
+    // previous pass unwrapped them: they protect lexical scope and directive boundaries.
+    pub(super) fn fold_guards(&mut self) {
+        for guard in &self.guards {
+            let tokens = &mut self.tokens[guard.range.clone()];
             if tokens[0].flags & OMIT != 0 || !matches!(tokens[0].text, Text::Source("if")) {
                 continue;
             }
-            let Text::Quoted(actual) = &tokens[2].text else {
+            let Some(take_first) = guard_value(&tokens[2..guard.body - 1]) else {
                 continue;
             };
-            let Text::Source(literal) = tokens[8].text else {
-                continue;
+            let first = guard.body..guard.alternative;
+            let second = (guard.alternative + 1).min(tokens.len())..tokens.len();
+            let (live, dead) = if take_first {
+                (first, second)
+            } else {
+                (second, first)
             };
-            let Some(value) = literal.get(1..literal.len().saturating_sub(1)) else {
-                continue;
-            };
-            if !literal.starts_with(['"', '\'']) || value.contains('\\') {
+            let body = &tokens[dead.clone()];
+            let hoist = body.iter().any(|t| t.role == Role::Var);
+            // A nested function or catch can own a different var. An unevaluated top-level
+            // await still makes a native module asynchronous.
+            if (hoist
+                && body[1..]
+                    .iter()
+                    .any(|t| matches!(t.text, Text::Source("{"))))
+                || (self.native && body.iter().any(|t| matches!(t.text, Text::Source("await"))))
+            {
                 continue;
             }
-            let equal = matches!(tokens[7].text, Text::Source("==="));
-            if (value == actual) == equal {
-                for token in &mut tokens[..10] {
-                    token.flags |= OMIT;
-                }
-                tokens[10].flags &= !OMIT;
-                tokens.last_mut().unwrap().flags &= !OMIT;
-            } else {
-                // In a flat body every var belongs to this function. Retain the original
-                // binding tokens (including their link slots) but not their initializers.
-                // Nested blocks can contain other functions or a catch binding.
-                let body = &tokens[11..tokens.len() - 1];
-                let hoist = body.iter().any(|t| t.role == Role::Var);
-                if hoist && body.iter().any(|t| matches!(t.text, Text::Source("{"))) {
-                    continue;
-                }
+            for token in &mut tokens[..guard.body] {
+                token.flags |= OMIT;
+            }
+            if guard.alternative < tokens.len() {
+                tokens[guard.alternative].flags |= OMIT;
+            }
+            if live.is_empty() {
                 tokens[0].text = Text::Generated(";");
-                for token in &mut tokens[1..] {
-                    token.flags |= OMIT;
-                }
-                if hoist {
-                    for i in 11..tokens.len() - 1 {
-                        if tokens[i].role == Role::Var {
-                            let prefix = &mut tokens[i - 1];
-                            prefix.flags = 0;
-                            prefix.role = Role::Plain;
-                            prefix.text = Text::Generated("var ");
-                            tokens[i].flags = tokens[i].flags & super::MODULE | SEMICOLON;
-                        }
-                    }
+                tokens[0].flags = 0;
+            } else {
+                tokens[live.start].flags &= !OMIT;
+                tokens[live.end - 1].flags &= !OMIT;
+            }
+            for i in dead {
+                tokens[i].flags |= OMIT;
+                if hoist && tokens[i].role == Role::Var {
+                    // Keep the original binding (including its link slot), not the initializer.
+                    let prefix = &mut tokens[i - 1];
+                    prefix.flags = 0;
+                    prefix.role = Role::Plain;
+                    prefix.text = Text::Generated("var ");
+                    tokens[i].flags = tokens[i].flags & super::MODULE | SEMICOLON;
                 }
             }
         }
@@ -260,33 +332,41 @@ impl<'a> Plan<'a> {
     // JSX moves the key behind the children. Each completed declaration in the rotated
     // suffix is wholly inside the key or wholly outside it. Enclosing declarations finish later.
     pub(super) fn move_locals(&mut self, key: &Range<usize>) {
-        for ranges in [&mut self.guards, &mut self.repeats] {
-            for range in ranges.iter_mut().rev() {
-                if range.start < key.start {
-                    break;
-                }
-                let len = range.len();
-                let start = if range.start < key.end {
-                    range.start + (self.tokens.len() - key.end)
-                } else {
-                    range.start - key.len()
-                };
-                *range = start..start + len;
-            }
-        }
-        for local in self.locals.iter_mut().rev() {
-            if local.range.start < key.start {
-                break;
-            }
-            let len = local.range.len();
-            let offset = local.binding - local.range.start;
-            let start = if local.range.start < key.end {
-                local.range.start + (self.tokens.len() - key.end)
+        let end = self.tokens.len();
+        let shift = |range: &mut Range<usize>| {
+            let len = range.len();
+            let start = if range.start < key.end {
+                range.start + (end - key.end)
             } else {
-                local.range.start - key.len()
+                range.start - key.len()
             };
-            local.range = start..start + len;
-            local.binding = start + offset;
+            *range = start..start + len;
+        };
+        for guard in self
+            .guards
+            .iter_mut()
+            .rev()
+            .take_while(|g| g.range.start >= key.start)
+        {
+            shift(&mut guard.range);
+        }
+        for range in self
+            .repeats
+            .iter_mut()
+            .rev()
+            .take_while(|r| r.start >= key.start)
+        {
+            shift(range);
+        }
+        for local in self
+            .locals
+            .iter_mut()
+            .rev()
+            .take_while(|l| l.range.start >= key.start)
+        {
+            let offset = local.binding - local.range.start;
+            shift(&mut local.range);
+            local.binding = local.range.start + offset;
         }
     }
 

@@ -27,13 +27,13 @@ impl<'a> Parser<'a> {
         loop {
             let close = self.lex.mark().saturating_sub(1);
             let first = self.controlled()?;
+            let after_first = self.lex.mark();
             let alternative = self.lex.eat("else")?;
             if list
                 && !alternative
-                && close == start + 9
                 && let Some(plan) = &mut self.lex.plan
             {
-                plan.environment_guard(start);
+                plan.guard(start, close, after_first);
             }
             if list
                 && !alternative
@@ -55,6 +55,12 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
             let second = self.controlled()?;
+            if list
+                && alternative
+                && let Some(plan) = &mut self.lex.plan
+            {
+                plan.guard(start, close, after_first);
+            }
             if let (Some(yes), Some(no), Some(plan)) = (first, second, &mut self.lex.plan) {
                 let terminal = matches!(self.lex.token, "}" | "");
                 if guards.is_empty() {

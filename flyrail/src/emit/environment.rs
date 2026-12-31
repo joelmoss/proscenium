@@ -128,7 +128,6 @@ impl<'a> Plan<'a> {
                 next.flags |= CHECK_GAP;
             }
         }
-        self.fold_environment_guards();
         Ok(())
     }
 
