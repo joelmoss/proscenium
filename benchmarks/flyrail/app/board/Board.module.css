@@ -1,0 +1,27 @@
+@layer base, variants;
+
+@layer base {
+  :global(body) {
+    margin: 0;
+    background: #f1f5f9;
+    color: #0f172a;
+    font-family: system-ui, sans-serif;
+  }
+
+  .board {
+    padding: 24px;
+  }
+
+  .content {
+    display: flex;
+    gap: 16px;
+    align-items: flex-start;
+  }
+
+  .columns {
+    display: grid;
+    flex: 1;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+  }
+}

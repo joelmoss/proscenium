@@ -5,14 +5,12 @@ require 'concurrent/map'
 
 module Proscenium
   class Importer < ActiveSupport::CurrentAttributes
-    JS_EXTENSIONS = %w[.tsx .ts .jsx .js].freeze
+    JS_EXTENSIONS = %w[.tsx .ts .jsx .js .mjs].freeze
     CSS_EXTENSIONS = %w[.module.css .css].freeze
 
-    # The readable suffix of a CSS module class name, by absolute path - or by URL, for a remote
-    # module, which has no file. It is a pure function of that identity, but `import` runs once per
-    # class name a view emits and `relative_path_from` is most of its cost, so it is built once per
-    # file for the life of the process.
+    # Views import once per class name. Compute the readable suffix only once per module.
     SUFFIXES = Concurrent::Map.new
+    Script = Data.define(:src, :stylesheet, :preloads, :module_script)
 
     # Holds the JS and CSS files to include in the current request.
     #
@@ -32,31 +30,33 @@ module Proscenium
       #   or a URL, which has no file on disk. Should be the actual asset file, eg. app.css,
       #   some/component.js.
       # @return [String|nil] the digest of the imported file path if a css module (*.module.css).
+      # @raise [Proscenium::Error] if Flyrail serves production and the file was not precompiled.
       #
       # @api public: an extension point for component gems (README, "Extending Proscenium").
       def import(filepath, sideloaded: false, **)
         self.imported ||= {}
 
-        if filepath.end_with?('.module.css')
-          manifest_path, non_manifest_path, abs_path = Resolver.resolve(filepath, as_array: true)
-          filepath = Array(manifest_path || non_manifest_path)[0]
+        manifest_path, url_path, abs_path = Resolver.resolve(filepath, as_array: true)
+        outputs = Array(Manifest.page_outputs(url_path, manifest_path) || url_path)
 
-          # A URL has no file on disk, so the URL is the module's identity. Taken after the
-          # reassignment above, so the digest and the suffix cache below agree on it. An entry the
-          # stylesheet got as a plain file has no digest of its own.
-          digest = imported.dig(filepath, :digest) ||
-                   Utils.css_module_digest(abs_path.presence || filepath)
+        if filepath.end_with?('.module.css')
+          filepath = outputs.first
+
+          # Taken after the reassignment above, so the digest and the suffix cache below agree on
+          # it. An entry the stylesheet got as a plain file has no digest of its own.
+          identity = css_module_identity(filepath, url_path, abs_path)
+          digest = imported.dig(filepath, :digest) || Utils.css_module_digest(identity)
           store(filepath, sideloaded, **, digest:)
 
           transformed_path = ''
           # Mirrors ConfigT#ShouldMinify - the suffix exists whenever identifiers are not
           # minified, and a class name the stylesheet does not define is worse than a long one.
-          if Proscenium.config.debug || !Rails.env.production?
-            # Keyed and built from the file's path under the app, or from the URL when there is
-            # no file: `Pathname.new('').relative_path_from(Rails.root)` raises.
-            identity = abs_path.presence || filepath
+          if Proscenium.config.debug || !Rails.env.production? || Proscenium.flyrail?
+            # Flyrail uses a logical URL. Only esbuild needs the file relative to the app root.
             transformed_path = SUFFIXES.compute_if_absent(identity) do
-              relative = if abs_path.present?
+              relative = if Proscenium.flyrail?
+                           identity.delete_prefix('/')
+                         elsif abs_path.present?
                            Utils.css_module_relative_path(abs_path)
                          else
                            identity
@@ -68,7 +68,7 @@ module Proscenium
 
           "#{digest}#{transformed_path}"
         else
-          Array(Resolver.resolve(filepath)).each { |fp| store(fp, sideloaded, **) }
+          outputs.each { |fp| store(fp, sideloaded, **) }
         end
       end
 
@@ -166,6 +166,21 @@ module Proscenium
         delete ? imported.delete_if(&blk) : imported.each(&blk)
       end
 
+      # @api public: custom tag renderers pass the path yielded by each_javascript.
+      def javascript_assets(path)
+        unless Proscenium.flyrail? && path.start_with?('/') && !path.start_with?('//')
+          return Script.new(path, nil, [], false)
+        end
+
+        if Rails.env.production?
+          sheet, imports = Manifest[[:flyrail, path]]
+          Script.new(path, sheet, imports || [], true)
+        else
+          src = Flyrail.module_url(path)
+          Script.new(src, "#{src}.css", [], true)
+        end
+      end
+
       def css_imported?
         imported&.keys&.any? { |x| x.end_with?(*CSS_EXTENSIONS) }
       end
@@ -179,6 +194,14 @@ module Proscenium
       end
 
       private
+
+      # What a CSS module's class names are derived from. It must be what the compiler uses for the
+      # stylesheet, or the style silently does not apply. Flyrail uses the logical URL, never the
+      # published one, so the names do not depend on where the app or its gems are installed.
+      # esbuild uses the absolute path, or the URL for a remote module, which has no file.
+      def css_module_identity(filepath, url_path, abs_path)
+        Proscenium.flyrail? ? url_path : abs_path.presence || filepath
+      end
 
       # Keyed by the resolved path, never the path given: a sideload passes an absolute file
       # system path. A repeat import merges its options in, later ones winning key by key, and does

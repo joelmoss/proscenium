@@ -2,9 +2,17 @@
 
 require 'test_helper'
 require 'proscenium/runtime/server'
+require 'open3'
 require 'timeout'
 
 class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
+  FLYRAIL = Proscenium.flyrail?
+
+  # For what only the esbuild backend does: bundling, separate maps and the build cache.
+  def self.esbuild_it(...)
+    it(...) unless FLYRAIL
+  end
+
   let(:server) { Proscenium::Runtime::Server.new(watch: nil) }
 
   def request(name, **args)
@@ -22,6 +30,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
       assert_equal Proscenium.root.join('lib/proscenium/runtime/bun.js').to_s, config[:pluginPath]
       assert_includes config[:rubyGems].keys, 'proscenium'
       assert_equal 'test', config[:environment]
+      assert_equal FLYRAIL, config[:flyrail]
     end
   end
 
@@ -30,8 +39,11 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
       reply = request('resolve', path: 'pkg')
 
       assert reply[:ok]
-      assert_equal '/node_modules/pkg/index.js', reply[:urlPath]
-      assert_equal Rails.root.join('node_modules/pkg/index.js').to_s, reply[:absPath]
+      file = Rails.root.join('node_modules/pkg/index.js')
+      # Flyrail names a pnpm package by the file behind the link.
+      file = file.realpath if FLYRAIL
+      assert_equal file.to_s, reply[:absPath]
+      assert_equal file.to_s.delete_prefix(Rails.root.to_s), reply[:urlPath]
     end
 
     it 'resolves an app url path' do
@@ -96,13 +108,14 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
     # Parity: an app module is whatever the app serves, byte for byte. Nothing about how it is
     # built is decided by the daemon.
     it 'returns exactly what rails serves' do
-      reply = request('build', path: '/lib/import_absolute_module.js')
+      # Flyrail serves a map separately, but gives it to the runner inline.
+      reply = request('build', path: '/lib/import_absolute_module.js', sourcemap: !FLYRAIL)
 
       assert reply[:ok]
       assert_equal served('/lib/import_absolute_module.js'), reply[:code]
     end
 
-    it 'reports the imports it still contains, already resolved' do
+    esbuild_it 'reports the imports it still contains, already resolved' do
       reply = unbundled { request('build', path: '/lib/import_absolute_module.js') }
 
       # Unbundled, so the import survives. Whatever the app serves is what comes back; only the
@@ -152,7 +165,8 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
       reply = request('build', path: '/test/js/resolution.test.js')
 
       assert reply[:ok]
-      assert_includes reply[:code], '//# sourceMappingURL=data:application/json;base64,'
+      assert_match %r{//# sourceMappingURL=data:application/json;(charset=utf-8;)?base64,},
+                   reply[:code]
       refute_includes reply[:code], 'sourceMappingURL=resolution.test.js.map'
     end
 
@@ -184,7 +198,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
       assert_match(/includes_error\.js/, reply[:error])
     end
 
-    it 'serves a repeated build from cache' do
+    esbuild_it 'serves a repeated build from cache' do
       first = request('build', path: '/lib/foo.js')
       second = request('build', path: '/lib/foo.js')
 
@@ -205,7 +219,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
 
     # A source map is written under no name of its own, but its contents track the file it
     # describes - so it is keyed on that file rather than going uncached.
-    it 'caches a source map against its source file' do
+    esbuild_it 'caches a source map against its source file' do
       first = request('build', path: '/lib/foo.js.map')
       second = request('build', path: '/lib/foo.js.map')
 
@@ -237,7 +251,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
     # The first build waits on a gate until every request is parked, so the four overlap whatever
     # the scheduler does. Closing the gate releases every waiter, so a broken lock fails rather
     # than hangs.
-    it 'builds a module once for concurrent requests' do
+    esbuild_it 'builds a module once for concurrent requests' do
       builds = 0
       gate = Queue.new
       original = server.method(:serve_or_build)
@@ -259,7 +273,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
       assert_equal 1, builds
     end
 
-    it 'caches the source map variants of one module separately' do
+    esbuild_it 'caches the source map variants of one module separately' do
       with_map = request('build', path: '/test/js/resolution.test.js', sourcemap: true)
       without_map = request('build', path: '/test/js/resolution.test.js', sourcemap: false)
 
@@ -273,7 +287,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
 
     # A failure is not a value, so the same mtime builds again - otherwise a file fixed within the
     # filesystem's mtime resolution would keep failing until it was touched again.
-    it 'retries a failed build at an unchanged mtime, and recovers once the file is fixed' do
+    esbuild_it 'retries a failed build at an unchanged mtime, and recovers once it is fixed' do
       path = Rails.root.join('tmp/cache_retry.js')
       FileUtils.mkdir_p path.dirname
       builds = 0
@@ -305,7 +319,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
 
     # A build that raises never stores a value, and the lock it built under used to sit apart from
     # the cache, so nothing pruned it: every re-save of a broken file under `--watch` leaked one.
-    it 'keeps one cache entry for a file that keeps failing to build' do
+    esbuild_it 'keeps one cache entry for a file that keeps failing to build' do
       path = Rails.root.join('tmp/cache_broken.js')
       FileUtils.mkdir_p path.dirname
 
@@ -321,6 +335,113 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
         assert_equal(1, cache.keys.count { |k| k.first == '/tmp/cache_broken.js' })
       ensure
         FileUtils.rm_f path
+      end
+    end
+  end
+
+  if FLYRAIL
+    describe 'with flyrail' do
+      let(:dir) { Rails.root.join("lib/bun_server_#{Process.pid}") }
+
+      before { dir.mkpath }
+      after { dir.rmtree }
+
+      it 'maps a signed import to its file, and builds it by its signed URL' do
+        spec, hit = import_of('/lib/import_absolute_module.js', '/lib/foo4.js')
+
+        assert_equal({ urlPath: spec, absPath: Rails.root.join('lib/foo4.js').realpath.to_s }, hit)
+
+        reply = request('build', path: spec)
+
+        assert_nil reply[:error]
+        assert_equal request('build', path: '/lib/foo4.js')[:code], reply[:code]
+      end
+
+      it 'inlines a map of the authored source' do
+        code = request('build', path: '/lib/foo.js')[:code]
+        map = JSON.parse(code[/sourceMappingURL=data:[^,]+,(\S+)/, 1].unpack1('m'))
+
+        assert_equal [Rails.root.join('lib/foo.js').read], map['sourcesContent']
+      end
+
+      it 'gives each generated module a stable file of its own' do
+        spec, css = import_of('/lib/import_css_module.js', '/lib/styles.module.css')
+        _, i18n = import_of('/lib/bun_fixtures/i18n.js', '/@proscenium/i18n')
+
+        assert css[:materialised]
+        assert_equal spec, css[:urlPath]
+        [css, i18n].each do |hit|
+          assert_equal '.js', File.extname(hit[:absPath])
+          assert_path_exists hit[:absPath]
+        end
+        refute_equal css[:absPath], i18n[:absPath]
+        assert_equal css, import_of('/lib/import_css_module.js', '/lib/styles.module.css').last
+      end
+
+      it 'exposes the same css module class names as the css_module helper' do
+        expected = Proscenium::CssModule::Transformer.class_names('/lib/styles', :@myClass).first
+        spec, = import_of('/lib/import_css_module.js', '/lib/styles.module.css')
+
+        assert_includes request('build', path: spec)[:code], expected.delete_prefix('myClass')
+      end
+
+      it 'compiles an edit made within the same mtime' do
+        file = dir.join('edit.js')
+        time = Time.now
+        codes = %w[before after].map do |word|
+          file.write("console.log('#{word}')")
+          File.utime(time, time, file)
+          request('build', path: "/lib/#{dir.basename}/edit.js", sourcemap: false)[:code]
+        end
+
+        assert_includes codes.first, 'before'
+        assert_includes codes.last, 'after'
+      end
+
+      it 'reports a signed module that does not compile' do
+        dir.join('entry.js').write("import './broken.js'")
+        dir.join('broken.js').write('console.log(')
+        base = "/lib/#{dir.basename}"
+        spec, = import_of("#{base}/entry.js", "#{base}/broken.js")
+
+        reply = request('build', path: spec)
+
+        refute reply[:ok]
+        assert_match(/BuildError.*broken\.js/, reply[:error])
+      end
+
+      it 'refuses a URL whose signature does not match' do
+        signed = Proscenium::Flyrail.module_url('/lib/foo.js')
+
+        [signed.sub('foo', 'foo2'), "#{signed}.map"].each do |path|
+          reply = request('build', path:)
+
+          refute reply[:ok]
+          assert_match(/is not a signed module/, reply[:error])
+        end
+      end
+
+      # In a process of its own, because another test may have loaded the library in this one.
+      it 'never loads the Go library' do
+        script = <<~RUBY
+          require './config/environment'
+          require 'proscenium/runtime/server'
+          server = Proscenium::Runtime::Server.new(watch: nil)
+          ask = ->(op, path) { server.handle('id' => 1, 'op' => op, 'path' => path) }
+          ask['resolve', 'pkg'].fetch(:ok) or abort 'resolve failed'
+          ask['build', '/test/js/resolution.test.js'].fetch(:ok) or abort 'entry failed'
+          reply = ask['build', '/lib/import_css_module.js']
+          reply.fetch(:imports).each_key { ask['build', it].fetch(:ok) or abort 'import failed' }
+          ask['build', '/constants.rjs'].fetch(:ok) or abort 'rjs failed'
+          ask['build', '/lib/includes_error.js'].fetch(:ok) and abort 'expected an error'
+          ask['build', '/lib/no_such_file.js'].fetch(:ok) and abort 'expected an error'
+          ask['resolve', 'no-such-package'].fetch(:ok) and abort 'expected an error'
+          abort 'Go was loaded' unless Proscenium::Builder.autoload?(:Request)
+        RUBY
+        output, status = Open3.capture2e({ 'RAILS_ENV' => 'test' }, RbConfig.ruby, '-e', script,
+                                         chdir: Rails.root.to_s)
+
+        assert_predicate status, :success?, output
       end
     end
   end
@@ -378,7 +499,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
   # `Rails.application.call`, which reads the same live config the daemon does, so both sides of
   # the equality move together. Code splitting is the one such setting, covered below.
   describe 'parity with what rails serves' do
-    it 'serves an app module byte for byte' do
+    esbuild_it 'serves an app module byte for byte' do
       %w[/lib/foo.js /lib/import_absolute_module.js /lib/import_css_module.js].each do |path|
         assert_equal served(path), request('build', path: path)[:code], path
       end
@@ -387,7 +508,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
     # The one that bites. Minification decides the *shape* of a CSS module class name
     # (internal/plugin/css.go appends a path-derived suffix when identifiers are not minified), so
     # a daemon that forced `Minify: false` would hand tests class names the app never emits.
-    it 'exposes the same css module class names as the css_module helper' do
+    esbuild_it 'exposes the same css module class names as the css_module helper' do
       expected = Proscenium::CssModule::Transformer.class_names('/lib/styles', :@myClass).first
       digest = expected.delete_prefix('myClass')
 
@@ -397,7 +518,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
       refute_includes code, "#{digest}_lib-styles-module"
     end
 
-    it 'follows the app\'s own bundle setting' do
+    esbuild_it 'follows the app\'s own bundle setting' do
       path = '/lib/import_absolute_module.js'
 
       bundled = request('build', path: path)[:code]
@@ -457,7 +578,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
       reply = request('build', path: '/lib/not_utf8.js')
 
       refute reply[:ok]
-      assert_match(%r{/lib/not_utf8\.js .*not valid UTF-8}, reply[:error])
+      assert_match(%r{/lib/not_utf8\.js .*valid UTF-8}, reply[:error])
     ensure
       file&.delete
     end
@@ -484,7 +605,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
       reply = request('build', path: '/vendor/not_utf8.js')
 
       refute reply[:ok]
-      assert_match(%r{/vendor/not_utf8\.js .*not valid UTF-8}, reply[:error])
+      assert_match(%r{/vendor/not_utf8\.js .*valid UTF-8}, reply[:error])
     ensure
       file&.delete
     end
@@ -700,7 +821,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
 
         assert replies[1]['ok']
         assert_equal '/lib/foo.js', replies[2]['urlPath']
-        assert_includes replies[3]['code'], 'console.log("/lib/foo.js")'
+        assert_match %r{console\.log\(['"]/lib/foo\.js['"]\)}, replies[3]['code']
       ensure
         client&.close
         srv.handle({ 'id' => 99, 'op' => 'shutdown' })
@@ -726,7 +847,7 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
     it "restores the app's own setting on shutdown" do
       was = Proscenium.config.code_splitting
 
-      started { refute Proscenium.config.code_splitting, 'start did not turn splitting off' }
+      started { assert_equal FLYRAIL && was, Proscenium.config.code_splitting }
 
       # Left set, this decides the build settings of every test that runs after this one.
       assert_equal was, Proscenium.config.code_splitting
@@ -749,6 +870,14 @@ class Proscenium::Runtime::ServerTest < ActiveSupport::TestCase
   ensure
     srv.handle('id' => 99, 'op' => 'shutdown')
     refute_nil thread&.join(5), 'server thread did not terminate after shutdown'
+  end
+
+  # The import of `target`, a logical path, that a build of `path` reports.
+  def import_of(path, target)
+    reply = request('build', path:)
+
+    assert_nil reply[:error]
+    reply[:imports].find { |spec, _| Proscenium::Flyrail.verified_path(spec) == target }
   end
 
   # What a browser would get for this path, through the same middleware stack.

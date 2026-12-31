@@ -50,9 +50,19 @@ class Proscenium::ContextWiringTest < ActiveSupport::TestCase
   end
 
   it "resolves the gem's dependency from the context Ruby mapped" do
-    result = Proscenium::Builder.build_to_string("node_modules/@rubygems/#{GEM}/index.js",
-                                                 root: @root, RubyGems: { GEM => GEM_ROOT })
-
-    assert_includes result[:response], 'ms from the context'
+    entry = "node_modules/@rubygems/#{GEM}/index.js"
+    if Proscenium.flyrail?
+      config = JSON.parse(Proscenium::Flyrail.configuration(Proscenium::Resolver.generation))
+      config['root'] = @root
+      config['gems'] = { GEM => GEM_ROOT }
+      compiler = Proscenium::Flyrail::Compiler.new(JSON.generate(config))
+      imports = compiler.test_module("/#{entry}", map: false).fetch('imports')
+      assert_includes imports.values,
+                      "#{@root}/.proscenium/packages/#{GEM}/node_modules/ms/index.js"
+    else
+      result = Proscenium::Builder.build_to_string(entry, root: @root,
+                                                          RubyGems: { GEM => GEM_ROOT })
+      assert_includes result[:response], 'ms from the context'
+    end
   end
 end

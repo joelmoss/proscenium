@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>CSS Module identities</title>
+    <link rel="icon" href="data:,">
+    <% @links.each do |link| %>
+      <%= stylesheet_link_tag link, extname: false, preload_links_header: false %>
+    <% end %>
+    <script type="module" src="<%= @script %>"></script>
+  </head>
+  <body>
+    <main>
+      <% @classes.each do |side, name| %>
+        <span id="rails-<%= side %>" class="<%= name %>">&#xea60; <%= side %></span>
+      <% end %>
+      <div id="root"></div>
+    </main>
+  </body>
+</html>

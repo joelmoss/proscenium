@@ -24,6 +24,21 @@ module ActiveSupport
       Proscenium::Manifest.reset!
     end
 
+    # Runs the block as a production app using Flyrail, with `manifest` loaded. The library is never
+    # opened, so the block must not resolve a path that needs the compiler.
+    def with_flyrail_production(manifest)
+      env = Rails.env
+      compiler = Proscenium.config.compiler
+      Rails.env = 'production'
+      Proscenium.config.compiler = :flyrail
+      Proscenium::Manifest.manifest = manifest
+      yield
+    ensure
+      Rails.env = env
+      Proscenium.config.compiler = compiler
+      Proscenium::Manifest.reset!
+    end
+
     # Runs the block as though on Windows, or not. For code whose Windows branch only converts a
     # path's spelling, so it can be exercised on every platform from a literal Windows-form path.
     # Plain singleton surgery rather than Minitest::Mock, which this suite does not load.

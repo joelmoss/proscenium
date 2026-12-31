@@ -5,6 +5,11 @@ require 'test_helper'
 class Proscenium::ResolverTest < ActiveSupport::TestCase
   let(:subject) { Proscenium::Resolver }
 
+  def package_file(name)
+    file = Rails.root.join('node_modules/pkg', name)
+    Proscenium.flyrail? ? file.realpath : file
+  end
+
   # Points the manifest at a temporary one built from `outputs`, a Hash of output path (under
   # public/assets) to entry point, without loading it.
   def with_manifest(outputs)
@@ -68,7 +73,8 @@ class Proscenium::ResolverTest < ActiveSupport::TestCase
     end
 
     test 'bare specifier (NPM package)' do
-      assert_equal '/node_modules/pkg/index.js', subject.resolve('pkg')
+      assert_equal package_file('index.js').to_s.delete_prefix(Rails.root.to_s),
+                   subject.resolve('pkg')
     end
 
     test 'absolute file system path' do
@@ -121,7 +127,8 @@ class Proscenium::ResolverTest < ActiveSupport::TestCase
     end
 
     it 'resolves css module from file:* npm install' do
-      assert_equal '/node_modules/pkg/one.module.css', subject.resolve('pkg/one.module.css')
+      assert_equal package_file('one.module.css').to_s.delete_prefix(Rails.root.to_s),
+                   subject.resolve('pkg/one.module.css')
     end
 
     it 'resolves css module from @rubygems/* and file:* npm install' do
@@ -210,8 +217,8 @@ class Proscenium::ResolverTest < ActiveSupport::TestCase
         manifest_path, non_manifest_path, abs_path = subject.resolve('pkg', as_array: true)
 
         assert_nil manifest_path
-        assert_equal '/node_modules/pkg/index.js', non_manifest_path
-        assert_equal Rails.root.join('node_modules/pkg/index.js').to_s, abs_path
+        assert_equal package_file('index.js').to_s.delete_prefix(Rails.root.to_s), non_manifest_path
+        assert_equal package_file('index.js').to_s, abs_path
       end
 
       test 'absolute file system path' do
@@ -244,8 +251,9 @@ class Proscenium::ResolverTest < ActiveSupport::TestCase
                                                                      as_array: true)
 
         assert_nil manifest_path
-        assert_equal '/node_modules/pkg/one.module.css', non_manifest_path
-        assert_equal Rails.root.join('node_modules/pkg/one.module.css').to_s, abs_path
+        assert_equal package_file('one.module.css').to_s.delete_prefix(Rails.root.to_s),
+                     non_manifest_path
+        assert_equal package_file('one.module.css').to_s, abs_path
       end
 
       it 'resolves css module from @rubygems/* and file:* npm install' do

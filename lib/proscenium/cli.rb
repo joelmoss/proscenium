@@ -14,10 +14,9 @@ module Proscenium
   # the app's own package manager. It runs under `bundle exec` and reads the bundle in process.
   #
   # Load isolation is a contract in both directions, tested in test/cli/load_isolation_test.rb.
-  # Nothing under lib/proscenium/cli/ may require `proscenium` itself, ActiveSupport, Rails, FFI or
-  # the engine library: only the plain-Ruby model the engine shares with it (bundled_gems and
-  # contexts/) and these files. And that model loads nothing of cli/, so a change to the package
-  # manager, install or verify cannot break the engine.
+  # Package management loads only the plain Ruby model (bundled_gems and contexts/). Only the
+  # module compatibility check needs FFI, never Rails or an app. The model loads nothing of
+  # cli/, so a change to the package manager, install or verify cannot break the engine.
   module CLI
     USAGE = <<~TEXT
       Usage: bundle exec proscenium <command> [options]
@@ -31,6 +30,7 @@ module Proscenium
         inspect [gem]      Show which gems install NPM dependencies, and any problems
         doctor [gem]       The same as inspect
         gem check [path]   For gem authors: check a gem's package.json and gemspec
+        check CONFIG ENTRY...  Check module compatibility with the bundled Flyrail compiler
 
       install options:
         --frozen                        Change nothing you commit; fail if anything is out of date
@@ -79,6 +79,9 @@ module Proscenium
         reporter.result(Proscenium::VERSION, event: 'version', version: Proscenium::VERSION)
       when nil
         reporter.result(USAGE, event: 'help')
+      when 'check'
+        require_relative 'cli/check'
+        return Check.call(args.drop(1), reporter)
       when 'install'
         return Install.new(project_root, reporter, **install_options(args.drop(1))).call
       when 'inspect', 'doctor'

@@ -1,0 +1,11 @@
+// Benchmark experiment only: this package is never shipped with Proscenium. Build it from this
+// folder, keeping the compiler's store and the library out of the checkout:
+//
+//   ~/.blood/bin/blood --db "$OUT/db" build flyrail_blood --emit cdylib --release \
+//     -o "$OUT/libflyrail_blood.dylib"
+Package {
+    name: "flyrail_blood"
+    version: "0.0.0"
+    caps: []
+    ffi: Ffi { symbols: ["flyrail_compile"] }
+}

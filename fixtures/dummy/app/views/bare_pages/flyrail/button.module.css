@@ -1,0 +1,12 @@
+.action {
+  background: #174985;
+  border: 0;
+  border-radius: .375rem;
+  color: white;
+  font: inherit;
+  padding: .625rem 1rem;
+}
+
+.action:disabled {
+  background: #506378;
+}

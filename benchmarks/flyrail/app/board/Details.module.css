@@ -1,0 +1,42 @@
+@layer base, variants;
+
+@layer base {
+  .details {
+    position: sticky;
+    top: 24px;
+    display: grid;
+    gap: 12px;
+    width: 280px;
+    padding: 20px;
+    border-top: 4px solid #7c3aed;
+    background: white;
+
+    & h2,
+    & p {
+      margin: 0;
+    }
+  }
+
+  .id {
+    color: #475569;
+    font-size: 12px;
+  }
+
+  .facts {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 8px 16px;
+    margin: 0;
+
+    & dd {
+      margin: 0;
+    }
+  }
+
+  .control {
+    @mixin control from url('../shared.css');
+    border: 1px solid #64748b;
+    background: #f8fafc;
+    font: inherit;
+  }
+}

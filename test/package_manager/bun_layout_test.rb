@@ -2,17 +2,19 @@
 
 require 'test_helper'
 require 'json'
+require_relative '../support/flyrail_layout'
 require_relative '../support/subprocess'
 require 'tmpdir'
 require 'proscenium/contexts/projection'
 require_relative 'stage_a/bundle'
 
-# What Bun does with registered contexts, built through the engine (#154): the only test that
+# What Bun does with registered contexts, built through the compiler (#154): the only test that
 # builds against a real Bun-installed tree, under both linkers. stage_a_widget_a needs ms 2.0.0 and
 # stage_a_widget_b ms 2.1.3; the app declares ms 2.1.3 and React, which both widgets take as a
 # peer. Contexts are written with the shipped projection, as `proscenium install` writes them.
 #
 # Runs only with STAGE_A=1: it needs Bun and the network. The package-manager CI job sets it.
+# FLYRAIL=1 tests Flyrail instead of esbuild.
 class Proscenium::BunLayoutTest < ActiveSupport::TestCase
   WIDGETS = %w[stage_a_widget_a stage_a_widget_b].freeze
   DIR = Dir.mktmpdir('bun_layout')
@@ -62,11 +64,12 @@ class Proscenium::BunLayoutTest < ActiveSupport::TestCase
 
   def version(path) = JSON.parse(File.read(File.join(path, 'package.json')))['version']
 
+  def contexts(app) = WIDGETS.to_h { [it, File.join(app, '.proscenium/packages', it)] }
+
   def build(linker, gem, bundle:)
     app = self.class.app(linker)
-    contexts = WIDGETS.to_h { [it, File.join(app, '.proscenium/packages', it)] }
     overrides = { RubyGems: self.class.roots, Bundle: bundle, Aliases: {}, External: [],
-                  Precompile: [], DependencyContexts: contexts }
+                  Precompile: [], DependencyContexts: contexts(app) }
     entry = "node_modules/@rubygems/#{gem}/index.js"
     Proscenium::Builder.build_to_string(entry, root: app, **overrides)[:response]
   end
@@ -92,7 +95,7 @@ class Proscenium::BunLayoutTest < ActiveSupport::TestCase
     assert_equal '2.1.3', version(b)
   end
 
-  # The module paths esbuild names in a bundled build, for each widget under each linker.
+  # The files each widget's ms and React imports lead to under each linker.
   EXPECTED = {
     'hoisted' => {
       'stage_a_widget_a' => %w[.proscenium/packages/stage_a_widget_a/node_modules/ms/index.js
@@ -107,21 +110,47 @@ class Proscenium::BunLayoutTest < ActiveSupport::TestCase
     }
   }.freeze
 
-  EXPECTED.each do |linker, widgets|
-    it "bundles each widget's own ms and the app's one React (#{linker})" do
-      widgets.each do |gem, expected|
-        code = build(linker, gem, bundle: true)
-        modules = code.scan(%r{^// (\S+/(?:ms|react)/index\.js)$}).flatten
+  if Proscenium.flyrail?
+    VERSIONS = { 'stage_a_widget_a' => %w[2.0.0 18.3.1],
+                 'stage_a_widget_b' => %w[2.1.3 18.3.1] }.freeze
 
-        assert_equal expected.sort, modules.sort, gem
+    EXPECTED.each do |linker, widgets|
+      it "imports each widget's own ms and the app's one React (#{linker})" do
+        app = self.class.app(linker)
+        layout = FlyrailLayout.new(app, roots: self.class.roots, contexts: contexts(app))
+
+        widgets.each do |gem, expected|
+          assert_equal expected.sort, layout.imports(gem), gem
+          assert_equal VERSIONS.fetch(gem), expected.map { layout.version(it) }, gem
+        end
+      end
+
+      it "refuses the CommonJS of both ms versions and React (#{linker})" do
+        app = self.class.app(linker)
+        layout = FlyrailLayout.new(app, roots: self.class.roots, contexts: contexts(app))
+
+        widgets.values.flatten.uniq.each do |path|
+          assert_match(%r{\A/#{Regexp.escape(path)}: FLYRAIL001: CommonJS}, layout.refusal(path))
+        end
       end
     end
-  end
+  else
+    EXPECTED.each do |linker, widgets|
+      it "bundles each widget's own ms and the app's one React (#{linker})" do
+        widgets.each do |gem, expected|
+          code = build(linker, gem, bundle: true)
+          modules = code.scan(%r{^// (\S+/(?:ms|react)/index\.js)$}).flatten
 
-  it 'imports the nested copy from under the context when unbundling (hoisted)' do
-    code = build('hoisted', 'stage_a_widget_a', bundle: false)
+          assert_equal expected.sort, modules.sort, gem
+        end
+      end
+    end
 
-    assert_includes code, '"/.proscenium/packages/stage_a_widget_a/node_modules/ms/index.js"'
+    it 'imports the nested copy from under the context when unbundling (hoisted)' do
+      code = build('hoisted', 'stage_a_widget_a', bundle: false)
+
+      assert_includes code, '"/.proscenium/packages/stage_a_widget_a/node_modules/ms/index.js"'
+    end
   end
 
   # simple-git-hooks is on Bun's default trusted list, and its postinstall writes a Git hook.

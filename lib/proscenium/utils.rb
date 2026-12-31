@@ -20,14 +20,14 @@ module Proscenium
 
     # Returns a short digest for the given `value`, intended for CSS module class name suffixes.
     #
-    # @param value [#to_s] The value to create the digest from. This will usually be the absolute
-    #   file system file path.
+    # @param value [#to_s] The value to create the digest from: the module's logical URL, with its
+    #   leading slash, for Flyrail, and usually its absolute file system path for esbuild.
     # @return [String] digest of the given value.
     def css_module_digest(value)
       Digest::SHA1.hexdigest(value.to_s)[..7]
     end
 
-    # The path a CSS module's class-name suffix is built from: the file's path under the app root.
+    # esbuild uses the file's path under the app root. Flyrail uses the logical URL instead.
     #
     # Where there is no such path - a gem on another drive than the app, which is RubyInstaller's
     # default - it is the absolute path itself. relative_path_from raised there, and failed every
@@ -48,7 +48,8 @@ module Proscenium
     #
     # This is a port of `CssLocalAppendice` in esbuild-internal, which builds the class names in the
     # stylesheet. The two must agree byte for byte or the style silently does not apply, so change
-    # them together (test/css_module_suffixes.json is checked against both). The rules: drop the
+    # them together (see test/css_module_suffixes.json). Flyrail's `class_suffix`
+    # follows the same rules (test/css_module/flyrail_suffixes.json). The rules: drop the
     # file extension, turn `/`, `\` and `.` into `-`, turn any other character outside
     # `A-Z a-z 0-9 - _` into `_`, and start with `_` if the result would start with a digit.
     #
@@ -56,7 +57,8 @@ module Proscenium
     # ASCII-8BIT, where each byte of a multibyte character would become a `_` of its own. A byte
     # that is not valid UTF-8 becomes one `_`, as it does in Go.
     #
-    # @param path [#to_s] path of the CSS module file, relative to the app root.
+    # @param path [#to_s] path of the CSS module file, relative to the app root, or its logical URL
+    #   without the leading slash.
     # @return [String]
     def css_module_suffix(path)
       path.to_s

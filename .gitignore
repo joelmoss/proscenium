@@ -27,6 +27,7 @@
 /pkg/
 /spec/reports/
 /tmp/
+/benchmarks/flyrail/node_modules/
 .DS_Store
 meta.json
 *.h

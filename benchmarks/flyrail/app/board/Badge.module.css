@@ -1,0 +1,22 @@
+@layer base, variants;
+
+/* The base selector is the more specific one, so only the layer order lets a variant win. */
+@layer base {
+  span.badge {
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    color: #0f172a;
+    font-size: 12px;
+  }
+}
+
+@layer variants {
+  .priority_medium {
+    background: #fef3c7;
+  }
+
+  .priority_high {
+    background: #fee2e2;
+  }
+}

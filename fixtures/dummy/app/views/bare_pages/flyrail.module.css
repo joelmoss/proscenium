@@ -1,0 +1,7 @@
+.panel {
+  margin: 10vh auto;
+  max-width: 32rem;
+  padding: 1rem;
+  font: 1rem/1.5 system-ui, sans-serif;
+  color: #16324f;
+}

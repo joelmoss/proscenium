@@ -81,6 +81,75 @@ class Proscenium::ManifestTest < ActiveSupport::TestCase
     end
   end
 
+  # Boot loads the manifest before assets:precompile can replace it, so a manifest from the other
+  # backend may only fail once a page needs it.
+  describe 'a manifest loaded by a production Flyrail app' do
+    def load_manifest(data)
+      dir = Pathname.new(Dir.mktmpdir('manifest'))
+      orig = Proscenium.config.manifest_path
+      Proscenium.config.manifest_path = dir.join('.manifest.json')
+      Proscenium.config.manifest_path.write(data.to_json)
+      with_flyrail_production({}) do
+        Proscenium::Manifest.load!
+        yield
+      end
+    ensure
+      Proscenium.config.manifest_path = orig if orig
+      FileUtils.rm_rf(dir) if dir
+    end
+
+    let(:outputs) do
+      { "#{Rails.root}/public/assets/x-1.js" => { entryPoint: "#{Rails.root}/app/x.js" } }
+    end
+
+    it 'loads one written by esbuild, and refuses its outputs when a page needs them' do
+      load_manifest({ outputs: }) do
+        found = Proscenium::Manifest['/app/x.js']
+        assert_equal ['/assets/x-1.js'], found
+
+        error = assert_raises(Proscenium::Error) do
+          Proscenium::Manifest.page_outputs('/app/x.js', found)
+        end
+        assert_match(/written by esbuild.*assets:precompile/, error.message)
+      end
+    end
+
+    # Earlier Flyrail builds recorded absolute paths, which may name another directory.
+    it 'loads one written by an older Flyrail, and refuses its outputs when a page needs them' do
+      group = { "#{Rails.root}/public/assets/styles/g.css" => { stylesheets: %w[a.css b.css] } }
+      load_manifest({ flyrail: true, outputs: outputs.merge(group) }) do
+        error = assert_raises(Proscenium::Error) do
+          Proscenium::Manifest.page_outputs('/app/x.js', nil)
+        end
+        assert_match(/older Flyrail build.*assets:precompile/, error.message)
+      end
+    end
+
+    it 'reads the logical paths of one written by Flyrail' do
+      outputs = {
+        'assets/modules/x-1.js' => { entryPoint: '/app/x.js',
+                                     flyrailSheet: 'styles/x.css',
+                                     modulepreload: ['modules/dep.js'] },
+        'assets/modules/g-1.js' => { entryPoint: '/node_modules/@rubygems/gem1/index.js' },
+        'assets/modules/p-1.js' => { entryPoint: '/node_modules/pkg/index.js' },
+        'assets/styles/g.css' => { stylesheets: %w[a.css b.css] }
+      }
+      load_manifest({ flyrail: Proscenium::Manifest::FLYRAIL_FORMAT, outputs: }) do
+        manifest = Proscenium::Manifest
+
+        assert_equal ['/assets/modules/x-1.js'], manifest.page_outputs('/app/x.js', nil)
+        assert_equal ['/assets/styles/x.css', ['/assets/modules/dep.js']],
+                     manifest[[:flyrail, '/assets/modules/x-1.js']]
+        assert_equal ['/assets/modules/g-1.js'], manifest['@rubygems/gem1/index.js']
+        assert_equal ['/assets/modules/g-1.js'],
+                     manifest.page_outputs('/node_modules/@rubygems/gem1/index.js', nil)
+        assert_equal ['/assets/modules/p-1.js'], manifest['/node_modules/pkg/index.js']
+        assert_equal [%w[/assets/styles/a.css /assets/styles/b.css], '/assets/styles/g.css'],
+                     manifest[[:stylesheets, '/assets/styles/a.css']]
+      end
+    end
+  end
+
   describe '.load! with a gem entry point' do
     around do |test|
       @dir = Pathname.new(Dir.mktmpdir('manifest'))

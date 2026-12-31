@@ -1,0 +1,65 @@
+[package]
+name = "flyrail-js"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# Benchmark only: adds the `oxc` engine to the CLI.
+comparison = [
+    "dep:oxc_allocator",
+    "dep:oxc_ast",
+    "dep:oxc_ast_visit",
+    "dep:oxc_codegen",
+    "dep:oxc_diagnostics",
+    "dep:oxc_mangler",
+    "dep:oxc_parser",
+    "dep:oxc_semantic",
+    "dep:oxc_span",
+    "dep:oxc_str",
+    "dep:oxc_syntax",
+    "dep:oxc_transformer",
+]
+profile = []
+css-bench = ["rails"]
+rails = ["dep:sha1", "dep:roxmltree", "dep:serde_yaml_ng", "dep:base64", "dep:hmac", "dep:sha2"]
+
+[[example]]
+name = "css"
+required-features = ["css-bench"]
+
+[dependencies]
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+base64 = { version = "=0.23.1", optional = true }
+memchr = "2"
+roxmltree = { version = "=0.21.3", optional = true }
+serde_yaml_ng = { version = "=0.10.0", optional = true }
+oxc_allocator = { version = "=0.165.1", optional = true }
+oxc_ast = { version = "=0.165.1", optional = true }
+oxc_ast_visit = { version = "=0.165.1", optional = true }
+oxc_codegen = { version = "=0.165.1", default-features = false, optional = true }
+oxc_diagnostics = { version = "=0.165.1", optional = true }
+oxc_mangler = { version = "=0.165.1", optional = true }
+oxc_parser = { version = "=0.165.1", default-features = false, optional = true }
+oxc_semantic = { version = "=0.165.1", optional = true }
+oxc_span = { version = "=0.165.1", optional = true }
+oxc_str = { version = "=0.165.1", optional = true }
+oxc_syntax = { version = "=0.165.1", optional = true }
+oxc_transformer = { version = "=0.165.1", optional = true }
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+sha1 = { version = "0.10", optional = true }
+unicode-id-start = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.7", features = ["fs"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

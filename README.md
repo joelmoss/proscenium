@@ -413,11 +413,17 @@ Your browsers dev tools should pick this up and automatically load the source ma
 
 ## SVG
 
+Flyrail imports a local SVG as a string from JavaScript and as a React component from JSX.
+It never downloads an SVG to compile a component. Save the file beside the component and use
+`import Logo from "./logo.svg"`. For a remote image, use `<img src="https://example.org/logo.svg" />`.
+
 You can import SVG from JS(X), which will bundle the SVG source code. Additionally, if importing from JSX or TSX, the SVG source code will be rendered as a JSX/TSX component.
 
 That component is compiled with esbuild's default JSX runtime, React, even when a `tsconfig.json` or `jsconfig.json` names another `jsxImportSource`, so importing an SVG from JSX needs `react` installed.
 
-When bundling, the SVG is read as markup, never as code, whether it is local or imported by URL. Its text and attribute values are kept as plain strings, so an expression such as `{proscenium.env.API_KEY}` inside an SVG stays literal text, and anything after the root element is ignored. The SVG is still rendered into the page as-is, so only import SVGs from sources you trust.
+The esbuild backend also accepts SVG imports by URL. Both compilers read SVG as markup and keep
+text and attribute values as strings. For example, `{proscenium.env.API_KEY}` inside an SVG stays
+literal text. Only import SVGs from sources you trust.
 
 ## Environment Variables
 
@@ -445,6 +451,12 @@ console.log(proscenium.env.RAILS_ENV === "development"); // console.log(true)
 The `RAILS_ENV` and `NODE_ENV` environment variables will always automatically be declared for you.
 
 In addition to this, Proscenium also provides a `process.env.NODE_ENV` variable, which is set to the same value as `proscenium.env.RAILS_ENV`. It is provided to support the community's existing tooling, which often relies on this variable.
+
+With Flyrail, all three names use the Rails environment, including `test`. Use
+`proscenium.env.PRECOMPILED` to distinguish published assets (`true`) from assets compiled on
+demand (`false`). Use direct property access such as `proscenium.env.PUBLIC_API_URL`. Flyrail
+substitutes `undefined` for a missing or undeclared name and does not expose an environment object.
+Restart the Rails process after changing the list or its values.
 
 Environment variables are particularly powerful in aiding [tree shaking](#tree-shaking).
 
@@ -572,6 +584,10 @@ config.proscenium.code_splitting = false
 ```
 
 ### `__filename` and `__dirname`
+
+These constants are available only with the esbuild backend. Flyrail does not inject them.
+Use explicit names for components whose identity must match the server's HTML. `import.meta.url`
+identifies the served module, which can contain several source files in production.
 
 Proscenium provides Node.js-style `__filename` and `__dirname` constants in your JavaScript and TypeScript files. These are replaced at build time with the root-relative path of the current file and its directory respectively.
 
@@ -841,12 +857,14 @@ bun test
 
 ### What you test is what you ship
 
-Every module you import is fetched through your application's own middleware stack, by a single
-`rails runner` process the preload starts for the run and talks to over a Unix socket. Not rebuilt
-with settings of the test harness's choosing - actually served, the same way a browser request is.
-So your `config.proscenium` settings apply as-is: bundling, minification, code splitting, aliases,
-externals and environment variables are whatever your app is configured to use. `.rjs` files are
-rendered by your own routes.
+The preload starts one `rails runner` process for the test run and talks to it over a Unix socket.
+Rails renders `.rjs` files through your routes.
+
+With Flyrail, the runner uses the same compiler as Rails for test files and their imports.
+Bun supplies `bun:*` and `node:*`. Flyrail returns JavaScript for CSS Modules without inserting
+stylesheets into a page. Use a browser test to check the cascade.
+
+With esbuild, the runner fetches application modules through your middleware stack.
 
 The test file itself is the one exception, because no browser ever requests one: it is built
 directly rather than served, with its output read as a string instead of written, code splitting
@@ -932,11 +950,11 @@ You can define import aliases via the `config.proscenium.aliases` config option.
 ```ruby
 config.proscenium.aliases = {
   "utils": "/lib/utils.js",
-  "components": "/app/components"
+  "components/header": "/app/components/header.jsx"
 }
 ```
 
-You can then import using the alias:
+Aliases match the whole import specifier. You can then import using the alias:
 
 ```js
 import utils from "utils";
@@ -967,6 +985,11 @@ Rails.configuration.proscenium.precompile = Set[
 
 This will bundle, code split, tree shake, and compile all your JS, TS, JSX, TSX and CSS files and place them in the `public/assets` directory, ready to be served in production.
 
+By default, esbuild writes source maps beside the files and links to them from the compiled
+code. Set `config.proscenium.esbuild_source_maps = 'none'` to omit the maps or use `'external'`
+to omit only the links. External maps still contain source code and remain publicly accessible
+if you serve that directory.
+
 ## Extending Proscenium
 
 Gems that bring side loading and CSS modules to other component libraries, such as
@@ -981,6 +1004,7 @@ only with a note in the release.
 | `Proscenium::SideLoad.merge_options(base, override, receiver)` | Merges side load options as Proscenium does for views: a new Hash, keys symbolized at every depth, any `css`/`js` Proc evaluated against `receiver`. |
 | `Proscenium::Importer.import(path, sideloaded: false, **options)` | Imports one asset for the current request, once, merging repeat options (later ones win). A truthy `sideloaded` sends a `sideload.proscenium` notification. |
 | `Proscenium::Importer.each_stylesheet(delete: false)`, `each_javascript(delete: false)` | Yield each imported stylesheet or script with its options, for an app that writes its own tags. `delete: true` also removes each one from the imports, so it is written only once. |
+| `Proscenium::Importer.javascript_assets(path)` | Pass the path from `each_javascript`. Emit `preloads` as module preload links and `stylesheet` if present, then use `src` for the script and `type="module"` when `module_script` is true. |
 | `Proscenium::Importer.sideload(path, **options)` | Imports the script and stylesheet beside the Ruby file at `path`, an absolute `Pathname` (anything else raises `ArgumentError`). Does nothing when side loading is off, or `js:` and `css:` are both `false`. `lazy: true` imports a script but writes no tag for it, for a component that loads it itself. |
 | `Proscenium::CssModule` | Included into a component, against its `css_module_path`: `css_module` transforms every name, `class_names` only `@`-prefixed ones and paths (a name with a `/`, such as `/lib/users@name`), and the private `cssm` is the component's `Transformer`. |
 | `Proscenium::CssModule::Path` | Extended by a component class: `css_module_path` is the `.module.css` beside its source file, else the nearest ancestor's. |
@@ -1026,13 +1050,103 @@ Because Proscenium uses esbuild extensively, some of these docs are taken direct
 
 ## Development
 
-Before doing anything else, you will need compile a local version of the Go binary. This is because the Go binary is not checked into the repo. To compile the binary, run:
+When working from a source checkout, install Go and Rust, then build both native compilers:
 
 ```bash
 bundle exec rake compile:local
 ```
 
+### Trying Flyrail in development
+
+Proscenium's platform gems include Flyrail, an experimental alternative to esbuild.
+You don't need another gem or a Rust toolchain. To try it, set the compiler in
+`config/application.rb` and restart Rails:
+
+```ruby
+config.proscenium.compiler = :flyrail
+```
+
+The default is `:esbuild`. Use the same setting in every environment, including the one
+where you run `assets:precompile`.
+
+To try the dummy app from a source checkout, run `bundle exec rake compile:flyrail` after
+changing the Rust code, then start Rails:
+
+```sh
+cd fixtures/dummy
+FLYRAIL=1 bin/rails server
+```
+
+Visit `/flyrail` and click "Load details". Rails serves the page and compiles each requested
+module in the same process. You don't need a watcher, an asset server or a precompile step.
+The trial serves native ES modules and CSS, including CSS Modules. Flyrail compiles
+stylesheets in Rust and leaves CSS nesting for the browser. It resolves local imports,
+rebases URLs and expands Proscenium mixins. A missing or malformed mixin fails the build
+rather than issuing a warning. Source maps point to the definition of an expanded declaration.
+
+Flyrail groups consecutive local stylesheets without custom link options in registration
+order. In development, eager scripts share a stylesheet request when their paths fit in
+one URL. Development uses native modules by default so a fragment can import the same
+module as the initial page without running it again. For standalone pages only, the experimental
+`config.proscenium.flyrail_group_entries = true` links compatible static imports on demand
+when there is one entry. Leave it off if fragments or later scripts can import shared code.
+Static imports apply their CSS in dependency order before the entry runs. Lazy imports
+wait for their styles. Put external `@import` rules before local imports. If combining sheets
+would put an external import after style rules or inside a conditional block, Flyrail reports
+an error rather than letting the browser silently ignore it.
+
+In development and test, Rails sends a `SourceMap` header for JavaScript and CSS. Flyrail
+builds the map only when a debugger requests it. If you edit the source before the request,
+Rails returns `410 Gone` for the old map. Reload the page to get the new one.
+
+Production omits maps unless you set `config.proscenium.flyrail_source_maps = true`.
+The maps contain source code. Keep `tmp/flyrail/maps` private. Its `latest.json` lists
+each asset path and its map file. Keep `builds/<build>.json` and the files it names to
+debug an older build, even if only comments changed between builds.
+
+Flyrail leaves HTTP and HTTPS aliases for the browser to load. Local imports can omit the
+`.json` extension. Use a literal or a template with a fixed directory and extension when
+Flyrail should include a lazy module in the production build.
+
+Flyrail takes JavaScript and JSX, not TypeScript. For a CommonJS dependency, choose an ES
+module or configure an explicit alias. Flyrail does not replace dependencies for you.
+Use `new URL("./asset", import.meta.url)` for a URL relative to the served module, not
+`__dirname` or `__filename`.
+
+Remove esbuild overrides for `bundle`, `code_splitting`, `debug` and `esbuild_source_maps`
+before switching. Flyrail groups production modules automatically and keeps dynamic imports
+lazy. Each `external` pattern can contain at most one `*`.
+
+For production, set `config.proscenium.precompile` as
+described above and run `RAILS_ENV=production bin/rails assets:precompile`. Flyrail groups
+the scripts together where their imports allow it. Each chunk's URL depends on its content
+and imports. Rails preloads static dependencies. Flyrail also publishes groups of up to 16 stylesheets in path
+order. Rails uses a group only when the page requests all its members consecutively in
+that order without custom link options. Otherwise it uses individual files. Serve the output as static
+files. Rebuild the manifest when switching compilers. If a page requests a local entry missing
+from the Flyrail manifest, Rails reports which file to add to `config.proscenium.precompile`.
+
+To precompile a gem entry, use a pattern such as `@rubygems/widgets/app/components/**/*.js`
+or `node_modules/@rubygems/widgets/app/components/**/*.js`. Both search the installed gem.
+
+Flyrail uses logical asset paths for CSS Module classes and manifest entries. You can move
+a precompiled app to another directory without changing its class names or rebuilding its
+assets. Recompile once when upgrading from a build that used absolute paths.
+
+Production does not compile missing files on demand. Unsupported modules fail rather than
+falling back to esbuild. Remove the setting to use esbuild again.
+
 ### Running tests
+
+Run `bin/test-flyrail` from the repository root to check the compiler, Rails integration,
+Bun and Chromium. It builds the native library and CLI from this checkout. You need Rust,
+Ruby with the bundle installed, Bun and Node.js. Install the browser harness once:
+
+```sh
+cd benchmarks/flyrail
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm exec playwright install chromium
+```
 
 We have tests for both Ruby and Go. To run the Ruby tests:
 

@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Flyrail</title>
+    <% sideload_assets js: { type: 'module' } %>
+    <%= include_assets %>
+  </head>
+  <body>
+    <main class="<%= css_module :panel %>">
+      <h1>Flyrail</h1>
+      <button type="button" disabled>Load details</button>
+      <p role="status"></p>
+    </main>
+  </body>
+</html>

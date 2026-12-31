@@ -10,6 +10,14 @@
 name: release
 
 on:
+  pull_request:
+    paths:
+      - 'flyrail/**'
+      - 'lib/proscenium/flyrail/**'
+      - 'Rakefile'
+      - 'proscenium.gemspec'
+      - 'bin/verify-*'
+      - '.github/workflows/release.yml'
   push:
     tags: ['v*']
   workflow_dispatch:
@@ -156,6 +164,7 @@ jobs:
       - run: bundle install --jobs 4
         env:
           BUNDLE_FROZEN: 'true'
+      - run: rustup default 1.100.1
       - run: bundle exec rake "build:${{ matrix.platform }}"
       - uses: actions/upload-artifact@v7
         with:
@@ -164,7 +173,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
-    timeout-minutes: 30
+    timeout-minutes: 60
     needs: platforms
     if: '!inputs.verify_publisher'
     runs-on: ubuntu-latest
@@ -241,6 +250,7 @@ jobs:
       - run: bundle install --jobs 4
         env:
           BUNDLE_FROZEN: 'true'
+      - run: rustup default 1.100.1
       - run: bundle exec rake "build:${{ matrix.platform }}"
       - name: The gem must carry the DLL
         shell: bash

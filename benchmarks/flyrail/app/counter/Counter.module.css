@@ -1,0 +1,25 @@
+.counter {
+  display: grid;
+  gap: 16px;
+  justify-items: center;
+  max-width: 360px;
+  margin: 48px auto;
+  font-family: system-ui, sans-serif;
+}
+
+.value {
+  color: #1d4ed8;
+  font-size: 48px;
+  font-variant-numeric: tabular-nums;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+
+  & button {
+    border: 1px solid #64748b;
+    background: #f8fafc;
+    font: inherit;
+  }
+}

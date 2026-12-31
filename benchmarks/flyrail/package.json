@@ -1,0 +1,18 @@
+{
+  "name": "flyrail-benchmarks",
+  "private": true,
+  "packageManager": "pnpm@10.34.6",
+  "dependencies": {
+    "match-sorter": "8.1.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@swc/core": "1.16.32",
+    "esbuild": "0.28.2",
+    "lightningcss": "1.33.0",
+    "oxc-minify": "0.165.1",
+    "playwright": "1.66.1",
+    "terser": "5.51.4"
+  }
+}

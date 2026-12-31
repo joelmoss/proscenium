@@ -1,0 +1,27 @@
+@layer base, variants;
+
+@layer base {
+  .column {
+    padding: 12px;
+    border-radius: 12px;
+    background: #e2e8f0;
+
+    & h2 {
+      margin: 0 0 12px;
+      font-size: 16px;
+    }
+  }
+
+  .count {
+    color: #475569;
+    font-weight: 400;
+  }
+
+  .list {
+    display: grid;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+}

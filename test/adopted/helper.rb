@@ -11,9 +11,11 @@ require_relative '../package_manager/stage_a/bundle'
 # subprocess: its own Gemfile sets Bundler.root, which the engine reads contexts from, and this
 # suite's own bundle (or an Appraisal gemfile) would set it elsewhere.
 #
-# Runs only with STAGE_A=1: setting it up runs pnpm, as the package-manager CI job can.
+# Runs only with STAGE_A=1: setting it up runs pnpm, as the package-manager CI job can. With
+# FLYRAIL=1 the app uses Flyrail instead of esbuild (fixtures/adopted/config/application.rb).
 module Adopted
   ROOT = File.expand_path('../../fixtures/adopted', __dir__)
+  FLYRAIL = ENV['FLYRAIL'] == '1'
 
   module_function
 
@@ -21,7 +23,7 @@ module Adopted
     # Frozen, so installing never rewrites the committed lock, and Bundler checks every gem
     # against the checksums it holds.
     env = { 'BUNDLE_GEMFILE' => File.join(ROOT, 'Gemfile'), 'RAILS_ENV' => 'test',
-            'BUNDLE_FROZEN' => 'true' }
+            'BUNDLE_FROZEN' => 'true', 'FLYRAIL' => FLYRAIL ? '1' : nil }
     # CI installs gems into a bundle path; the fixture's gems are the same versions.
     path = Bundler.settings[:path]
     env['BUNDLE_PATH'] = File.expand_path(path, Bundler.root) if path
@@ -52,16 +54,18 @@ module Adopted
 
   # A command's stdout, stderr and status, run in the fixture app outside this suite's bundle,
   # with Subprocess's deadline.
-  def capture(*command)
-    Bundler.with_unbundled_env { Subprocess.capture(*command, env:, chdir: ROOT) }
+  def capture(*command, rails_env: 'test')
+    Bundler.with_unbundled_env do
+      Subprocess.capture(*command, env: env.merge('RAILS_ENV' => rails_env), chdir: ROOT)
+    end
   end
 
   # Boots the app, evaluates `code` and returns its value, round-tripped through JSON, with the
   # process's stderr (the Rails log).
-  def run(code)
+  def run(code, rails_env: 'test')
     script = "require './config/environment'\n" \
              "result = begin\n#{code}\nend\n$stdout.write(JSON.generate(result))\n"
-    out, err, status = capture(RbConfig.ruby, '-e', script)
+    out, err, status = capture(RbConfig.ruby, '-e', script, rails_env:)
     raise "the adopted app failed:\n#{err}" unless status.success?
 
     [JSON.parse(out), err]

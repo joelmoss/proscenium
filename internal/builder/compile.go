@@ -69,6 +69,21 @@ func compile(cfg *types.ConfigT) (bool, string) {
 		)
 	}
 
+	var sourcemap esbuild.SourceMap
+	switch cfg.CompileSourcemap {
+	case "", "linked":
+		sourcemap = esbuild.SourceMapLinked
+	case "external":
+		sourcemap = esbuild.SourceMapExternal
+	case "none":
+		sourcemap = esbuild.SourceMapNone
+	default:
+		return compileError(
+			"Invalid source map mode",
+			fmt.Sprintf("The `esbuild_source_maps` configuration option must be linked, external or none. Got %q.", cfg.CompileSourcemap),
+		)
+	}
+
 	// Delete old compiled assets.
 	os.RemoveAll(outputPath)
 
@@ -106,7 +121,7 @@ func compile(cfg *types.ConfigT) (bool, string) {
 		Bundle:                      true,
 		Conditions:                  []string{cfg.Environment.String(), "proscenium"},
 		Write:                       true,
-		Sourcemap:                   esbuild.SourceMapLinked,
+		Sourcemap:                   sourcemap,
 		LegalComments:               esbuild.LegalCommentsNone,
 		Target:                      esbuild.ES2022,
 		Metafile:                    true,

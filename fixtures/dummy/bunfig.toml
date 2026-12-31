@@ -1,2 +1,2 @@
 [test]
-preload = ["./test/proscenium.preload.js"]
+preload = ["react/jsx-runtime", "./test/proscenium.preload.js"]

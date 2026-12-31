@@ -53,6 +53,9 @@ for run in 1 2 3 4 5; do
   echo "run $run: loaded, called into Go, exited cleanly"
 done
 
+# Check the Rust compiler in the same installed Proscenium gem, not a separate build.
+ruby -I "$lib" "$(dirname "$0")/verify-flyrail"
+
 # The CLI ships in every gem as plain Ruby, and must run without Rails, which is not installed
 # here (C37): loading the engine would fail with a LoadError rather than pass unnoticed.
 exe=$(ruby -e 'print File.join(Gem::Specification.find_by_name("proscenium").full_gem_path, "exe", "proscenium")')

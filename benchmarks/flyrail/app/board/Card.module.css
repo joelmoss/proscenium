@@ -1,0 +1,43 @@
+@layer base, variants;
+
+@layer base {
+  .card {
+    @mixin control from url('../shared.css');
+    display: grid;
+    gap: 8px;
+    width: 100%;
+    border: 1px solid #cbd5e1;
+    background: white;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+
+    &:hover {
+      border-color: #1d4ed8;
+
+      & .title {
+        color: #1d4ed8;
+      }
+    }
+  }
+
+  .title {
+    font-size: 14px;
+  }
+
+  .meta {
+    display: flex;
+    justify-content: space-between;
+    color: #475569;
+    font-size: 12px;
+  }
+}
+
+@layer variants {
+  .card {
+    :global(.compact) & {
+      padding: 4px;
+    }
+  }
+}

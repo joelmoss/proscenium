@@ -1,0 +1,47 @@
+body {
+  margin: 0;
+  color: #1f2933;
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+
+#root {
+  max-width: 40rem;
+  margin-inline: auto;
+  padding: 2rem 1rem;
+}
+
+.toggle {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  padding: 12px 16px;
+  border: 1px solid #9aa5b1;
+  border-radius: 6px;
+  background: #f5f7fa;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+
+  &::after {
+    content: "+" / "";
+  }
+
+  &[aria-expanded="true"] {
+    background: #dceefb;
+
+    &::after {
+      content: "\2212" / "";
+    }
+  }
+
+  &:focus-visible {
+    outline: 3px solid #2680c2;
+    outline-offset: 2px;
+  }
+}
+
+.panel {
+  padding: 4px 16px;
+  border-left: 4px solid #2680c2;
+}

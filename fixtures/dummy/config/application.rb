@@ -16,6 +16,11 @@ Bundler.require(*Rails.groups)
 module Dummy
   class Application < Rails::Application
     config.load_defaults Rails::VERSION::STRING.to_f
+    config.proscenium.compiler = :flyrail if ENV['FLYRAIL'] == '1'
+    # React 18 ships a CommonJS runtime. The Bun fixture preloads it before the compiler plugin.
+    if config.proscenium.compiler == :flyrail && Rails.env.test?
+      config.proscenium.external << 'react/jsx-runtime'
+    end
 
     # Configuration for the application, engines, and railties goes here.
     #
