@@ -66,7 +66,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.4'
-      - uses: rubygems/configure-rubygems-credentials@v2.1.0
+      - uses: rubygems/configure-rubygems-credentials@v2.2.0
       - name: A scoped credential was issued
         run: |
           ruby -e '
@@ -146,7 +146,7 @@ jobs:
       # No caches in a job that builds or publishes a gem. This workflow runs on tags, and a
       # poisoned cache entry would end up in what gets published. BUNDLE_FROZEN keeps what
       # bundler-cache gave these jobs: an install that refuses to differ from Gemfile.lock.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ./go.mod
           cache: false
@@ -179,7 +179,7 @@ jobs:
           # everything that runs in between - xgo, docker, bundler, the gems' own build - could
           # read it. Nothing here needs to talk to git after the clone.
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ./go.mod
           cache: false
@@ -202,7 +202,7 @@ jobs:
       # task, which must move with go.mod's go line.
       - run: go install src.techknowlogick.com/xgo@v1.9.0
       # Emulation for any target whose architecture is not this runner's. Cheap when unused.
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
       - run: bundle exec rake "build:${{ matrix.platform }}"
       - uses: actions/upload-artifact@v7
         with:
@@ -231,7 +231,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ./go.mod
           cache: false
@@ -356,7 +356,7 @@ jobs:
           echo "::error::local gem index never came up"; cat /tmp/index.log; exit 1
       # Emulated for any architecture that is not the runner's, which is how the arm64 leg runs
       # on an x86-64 runner.
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
       - env:
           DOCKER_PLATFORM: ${{ matrix.platform }}
         run: bin/verify-gem "${{ matrix.image }}" "${{ needs.platforms.outputs.version }}" "${{ matrix.expect }}"
@@ -436,7 +436,7 @@ jobs:
       # Pinned to a commit, not a tag. This is the only job that can publish a gem, and a tag can
       # be repointed by whoever owns the action. Everything else in these workflows stays on a
       # version tag, where a compromise would be annoying rather than catastrophic.
-      - uses: rubygems/configure-rubygems-credentials@dc5a8d8553e6ee01fc26761a49e99e733d17954a # v2.1.0
+      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
       # `rake push` skips any gem RubyGems already has at this version, so re-running a failed
       # release finishes it instead of failing on everything that already went up.
       - run: bundle exec rake push

@@ -1,6 +1,6 @@
 # Coding standards
 
-Review rules for the judgement calls no linter makes. RuboCop, golangci-lint and jactionlint
+Review rules for the judgement calls no linter makes. RuboCop, golangci-lint and arbitre
 cover the rest (see Linting in AGENTS.md).
 
 ## A rename, move or deletion reaches the whole repo

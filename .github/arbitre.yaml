@@ -1,6 +1,6 @@
-# jactionlint (https://github.com/jdx/jactionlint) on the default profile, which adds the security
-# and policy rules to what actionlint checks. CI runs it in main.yml's jactionlint job.
-# See https://jactionlint.jdx.dev/rules for all rule IDs.
+# arbitre (https://github.com/jdx/arbitre) on the default profile, which adds the security
+# and policy rules to what actionlint checks. CI runs it in main.yml's arbitre job.
+# See https://arbitre.jdx.dev/rules for all rule IDs.
 profile: default
 
 rules:

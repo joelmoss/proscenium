@@ -63,7 +63,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ./go.mod
       - run: go test ./test ./internal/...
@@ -106,7 +106,7 @@ jobs:
 
           persist-credentials: false
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ./go.mod
 
@@ -203,7 +203,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ./go.mod
 
@@ -352,7 +352,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ./go.mod
 
@@ -402,7 +402,7 @@ jobs:
 
           persist-credentials: false
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ./go.mod
 
@@ -452,7 +452,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ./go.mod
 
@@ -460,26 +460,19 @@ jobs:
       # and a branch nobody touched should not go red because upstream shipped. The action verifies
       # .golangci.yml against its schema before running, so a config the local binary accepts but
       # this version does not fails here rather than silently linting nothing.
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@v10
         with:
-          version: v2.15.0
+          version: v2.16.0
 
-  # Lints these workflows with the rules and ignores in .github/jactionlint.yaml. Pinned like
-  # golangci-lint: a jactionlint release can add a rule, and a branch nobody touched should not go
-  # red because upstream shipped. It runs shellcheck on `run:` scripts, which ubuntu-latest has.
-  jactionlint:
+  # Lints these workflows with the rules and ignores in .github/arbitre.yaml, and annotates the
+  # lines at fault. Pinned like golangci-lint: an arbitre release can add a rule, and a branch nobody
+  # touched should not go red because upstream shipped. The action installs the arbitre release it is
+  # tagged with, and that runs shellcheck on `run:` scripts, which ubuntu-latest has.
+  arbitre:
     timeout-minutes: 10
     runs-on: ubuntu-latest
-    env:
-      GOWORK: off
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: ./go.mod
-
-      - run: go install github.com/jdx/jactionlint/v2/cmd/jactionlint@v2.4.0
-      - run: jactionlint
+      - uses: jdx/arbitre@v3.3.0

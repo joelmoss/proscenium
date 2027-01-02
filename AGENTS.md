@@ -131,7 +131,8 @@ bin/console
 ```bash
 bundle exec rubocop
 golangci-lint run
-jactionlint # the workflows, against .github/jactionlint.yaml
+arbitre # the workflows, against .github/arbitre.yaml
+arbitre update # lists the actions with a newer release
 ```
 
 ## Testing
@@ -172,8 +173,9 @@ jactionlint # the workflows, against .github/jactionlint.yaml
 - `.github/workflows/audit.yml` runs bundler-audit over `Gemfile.lock`, `gemfiles/*.lock` and
   `fixtures/adopted/Gemfile.lock`, and govulncheck over `./internal/...`, daily. A red run means an
   advisory, not a broken branch
-- jactionlint lints the workflows on its default profile, pinned by `go install ...@v<version>` in
-  main.yml. `unpinned-uses` is off, and each ignore in `.github/jactionlint.yaml` carries its reason
+- arbitre (jactionlint until its v3) lints the workflows on its default profile, pinned by the tag of
+  `jdx/arbitre` in main.yml. `unpinned-uses` is off, and each ignore in `.github/arbitre.yaml` carries
+  its reason
 
 ## Go Package Structure
 

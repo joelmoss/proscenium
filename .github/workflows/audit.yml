@@ -57,11 +57,11 @@ jobs:
 
       # From go.mod, the same Go the release builds with, so this reports the standard library the
       # published gems carry and not whatever is newest.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ./go.mod
 
-      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       # Not `.`: main() is empty and the library is entered through cgo exports, which govulncheck
       # does not treat as roots, so it would trace nothing and pass. Every exported function under
